@@ -30,6 +30,13 @@ public:
     // Records all of it into an SDL command buffer. False: SDL could not begin
     // one of the passes (SDL_GetError); the rest is there.
     bool replay(SDL_GPUCommandBuffer *commands) const;
+    // The same work with fewer render passes (sdlgpu_arrange.cpp). False: `to`
+    // is not to be used.
+    bool arrangeInto(GpuCommands &to) const;
+    // Whole operations of another list.
+    void append(const uint8_t *operations, size_t bytes) {
+        m_bytes.insert(m_bytes.end(), operations, operations + bytes);
+    }
 
     enum class Op : uint32_t {
         BeginRenderPass, EndRenderPass, BeginCopyPass, EndCopyPass, BindPipeline, SetViewport, SetScissor,

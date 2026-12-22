@@ -130,6 +130,7 @@ private:
     std::condition_variable m_queued, m_performed;
     std::deque<Job> m_jobs;
     std::vector<GpuWork> m_spare; // done and emptied; they keep their memory
+    GpuCommands m_arranged;       // of the job being made
     std::atomic<uint64_t> m_finished{0u};
     uint64_t m_submitted = 0u; // by submit()
     uint64_t m_made = 0u;      // passed on to the driver

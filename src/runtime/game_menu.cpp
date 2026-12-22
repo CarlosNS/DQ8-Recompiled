@@ -1,5 +1,6 @@
 #include "game_menu.h"
 
+#include "effects.h"
 #include "game_config.h"
 #include "game_menu_screen.h"
 #include "save_slots.h"
@@ -390,6 +391,24 @@ private:
                                {"off", {"Off", "Aucune", "Apagadas", "Aus", "Spente"}}};
             shadows.apply = [](const std::string &value) { setShadowMode(shadowModeOf(value)); };
             m_rows.push_back(std::move(shadows));
+        }
+
+        if (effectsOptionKnown()) {
+            Row effects;
+            effects.page = 3;
+            effects.label = {"Picture effects", "Effets d'image", "Efectos de imagen", "Bildeffekte",
+                             "Effetti dell'immagine"};
+            effects.help = {"Simple leaves out the glow and the blur: much faster in battles.",
+                            "Simples : sans halo ni flou, bien plus rapide en combat.",
+                            "Sencillos quita el brillo y el desenfoque: mucho más rápido en combate.",
+                            "Einfach: ohne Leuchten und Unschärfe, im Kampf viel schneller.",
+                            "Semplici: senza bagliore né sfocatura, molto più veloce in battaglia."};
+            effects.key = "effects";
+            effects.fallback = "full";
+            effects.choices = {{"full", {"Full", "Complets", "Completos", "Voll", "Completi"}},
+                               {"simple", {"Simple", "Simples", "Sencillos", "Einfach", "Semplici"}}};
+            effects.apply = [](const std::string &value) { setSimpleEffects(value == "simple"); };
+            m_rows.push_back(std::move(effects));
         }
 
         Row threads;

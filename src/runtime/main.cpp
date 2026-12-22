@@ -23,6 +23,7 @@
 #include "ps2_runtime.h"
 #include "ThreadPlacement.h"
 #include "disc_extract.h"
+#include "effects.h"
 #include "game_config.h"
 #include "game_menu.h"
 #include "perf_monitor.h"
@@ -669,6 +670,11 @@ int main(int argc, char **argv)
     {
         if (const char *shadows = std::getenv("DQ8_SHADOWS"))
             dq8::setShadowMode(dq8::shadowModeOf(shadows));
+    }
+    if (dq8::installEffectsOption(runtime))
+    {
+        if (const char *effects = std::getenv("DQ8_EFFECTS"))
+            dq8::setSimpleEffects(std::string(effects) == "simple");
     }
 
     if (tracePrintf)

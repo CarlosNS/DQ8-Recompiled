@@ -20,6 +20,15 @@ inline constexpr uint32_t kVuBoundsComparisons[3] = {0x0013DFA0u, 0x0013DFF0u, 0
 inline constexpr uint32_t kBeginShadows = 0x001481E0u;
 inline constexpr uint32_t kEndShadows = 0x001472B0u;
 inline constexpr uint32_t kShadowDraws[5] = {0x0016C7E0u, 0x0016C940u, 0x0016CAC0u, 0x001787D0u, 0x00288330u};
+// What goes over the finished picture (effects.cpp): the glow, and the three
+// parts of the blur with the picture before it.
+inline constexpr uint32_t kPictureEffects[4] = {0x0018A270u, 0x00189E60u, 0x00189EC0u, 0x00189E90u};
+// The function that copies the screen for objects seen through (0x188D60)
+// lists those objects and draws the screen into the copy; where both return to.
+inline constexpr uint32_t kListObjects = 0x0016DE50u;
+inline constexpr uint32_t kScreenCopyListed = 0x00188DACu;
+inline constexpr uint32_t kDrawScreen = 0x001418B0u;
+inline constexpr uint32_t kScreenCopyDrawn = 0x00188E94u;
 // No PAL counterpart of the NTSC-U debug-printf wrapper was found; 0 = none.
 inline constexpr uint32_t kDebugPrintfWrapper = 0u;
 inline constexpr uint32_t kBattleLogWrapper = 0x003292F0u;
@@ -43,6 +52,11 @@ inline constexpr uint32_t kVuBoundsComparisons[3] = {0x0013F660u, 0x0013F6B0u, 0
 inline constexpr uint32_t kBeginShadows = 0u; // not located on this disc: no shadows option
 inline constexpr uint32_t kEndShadows = 0u;
 inline constexpr uint32_t kShadowDraws[5] = {};
+inline constexpr uint32_t kPictureEffects[4] = {}; // not located either
+inline constexpr uint32_t kListObjects = 0u;
+inline constexpr uint32_t kScreenCopyListed = 0u;
+inline constexpr uint32_t kDrawScreen = 0u;
+inline constexpr uint32_t kScreenCopyDrawn = 0u;
 inline constexpr uint32_t kDebugPrintfWrapper = 0x00146E20u;
 inline constexpr uint32_t kBattleLogWrapper = 0x00321620u;
 inline constexpr uint32_t kOverlayArenaStart = 0x00461C80u;

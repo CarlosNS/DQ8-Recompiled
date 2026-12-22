@@ -47,6 +47,15 @@ bool threadAllowed(SDL_GPUDevice *device) {
 #endif
 }
 
+// DQ8_GFX_ARRANGE=0: the passes in the order the game asked for them.
+bool arrangesPasses() {
+    static const bool arranges = [] {
+        const char *value = std::getenv("DQ8_GFX_ARRANGE");
+        return !(value && std::strcmp(value, "0") == 0);
+    }();
+    return arranges;
+}
+
 // Adds the time it lives to a total.
 class Timed {
 public:
@@ -174,7 +183,8 @@ bool GpuSubmitter::perform(Job &job) {
         {
             Timed timed(gpuSubmissionTimes().recording);
             submitted = work.early.replay(commands);
-            submitted = work.main.replay(commands) && submitted;
+            const bool arranged = arrangesPasses() && work.main.arrangeInto(m_arranged);
+            submitted = (arranged ? m_arranged : work.main).replay(commands) && submitted;
         }
         {
             Timed timed(gpuSubmissionTimes().gpu);
