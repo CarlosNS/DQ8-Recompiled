@@ -159,6 +159,18 @@ void dumpTexture(const GsTextureKey &key,
                  static_cast<unsigned long long>(opaque));
 }
 
+template <typename Call>
+void forEachPage(const GsPageSet &pages, Call call) {
+#ifdef __GLIBCXX__
+    for (size_t page = pages._Find_first(); page < pages.size(); page = pages._Find_next(page))
+        call(static_cast<uint32_t>(page));
+#else
+    for (size_t page = 0u; page < pages.size(); ++page)
+        if (pages.test(page))
+            call(static_cast<uint32_t>(page));
+#endif
+}
+
 // FNV-1a. Not cryptographic, and does not need to be: a texture pack holds
 // thousands of entries, not billions.
 constexpr uint64_t kHashSeed = 1469598103934665603ull;
@@ -313,12 +325,14 @@ void GsTextureCache::endFrame() {
 void GsTextureCache::invalidate(const GsPageSet &pages, InvalidationSource source, uint32_t lanes) {
     (void)source;
     // Mapping pages to texels belongs at consumption, not at each of the
-    // movie's 896 tiny writes. Bitsets merge those writes without a page walk.
-    for (auto &[key, entry] : m_entries) {
-        if ((gsByteLanes(key.psm) & lanes) != 0u)
-            entry.dirtyPages |= entry.texelPages & pages;
-        entry.clutDirty = entry.clutDirty || (entry.clutPages & pages).any();
-    }
+    // movie's 896 tiny writes.
+    ++m_writes;
+    forEachPage(pages, [&](uint32_t page) {
+        if ((lanes & kGsColorBytes) != 0u)
+            m_colorWritten[page] = m_writes;
+        if ((lanes & kGsHighByte) != 0u)
+            m_highWritten[page] = m_writes;
+    });
     const auto overwritten = [&](const UploadName &name) {
         return (gsByteLanes(name.psm) & lanes) != 0u && (name.pages & pages).any();
     };
@@ -505,9 +519,25 @@ bool GsTextureCache::changeAffectsQueue(const GSDrawState &state, uint64_t queue
 
 // Turns the pages written since the last use into the texels to refresh.
 bool GsTextureCache::findDirty(const GsTextureKey &key, Entry &entry, std::string &error) {
-    if (entry.dirtyPages.any()) {
-        entry.dirty.merge(regionForPages(key, entry.dirtyPages));
-        entry.dirtyPages.reset();
+    if (entry.seenWrites != m_writes) {
+        const uint32_t lanes = gsByteLanes(key.psm);
+        const auto writtenSince = [&](uint32_t page, uint32_t bytes) {
+            return ((bytes & kGsColorBytes) != 0u && m_colorWritten[page] > entry.seenWrites) ||
+                   ((bytes & kGsHighByte) != 0u && m_highWritten[page] > entry.seenWrites);
+        };
+        GsPageSet written;
+        bool any = false;
+        for (const uint16_t page : entry.texelPages) {
+            if (writtenSince(page, lanes)) {
+                written.set(page);
+                any = true;
+            }
+        }
+        if (any)
+            entry.dirty.merge(regionForPages(key, written));
+        for (const uint16_t page : entry.clutPages)
+            entry.clutDirty = entry.clutDirty || writtenSince(page, kGsAllBytes);
+        entry.seenWrites = m_writes;
     }
     if (entry.clutDirty) {
         if (!resolveSource(key, {}, error))
@@ -534,8 +564,13 @@ SDL_GPUTexture *GsTextureCache::acquire(const GSDrawState &state, uint64_t queue
         Entry entry{};
         if (!build(key, entry, error))
             return nullptr;
-        markTexelPages(key, entry.texelPages);
-        markClutPages(key, entry.clutPages);
+        GsPageSet pages;
+        markTexelPages(key, pages);
+        forEachPage(pages, [&](uint32_t page) { entry.texelPages.push_back(static_cast<uint16_t>(page)); });
+        pages.reset();
+        markClutPages(key, pages);
+        forEachPage(pages, [&](uint32_t page) { entry.clutPages.push_back(static_cast<uint16_t>(page)); });
+        entry.seenWrites = m_writes;
         found = m_entries.emplace(key, std::move(entry)).first;
     }
 
@@ -647,6 +682,35 @@ uint64_t GsTextureCache::readTexels(const GsTextureKey &key, const GsRegion &reg
         row += static_cast<size_t>(width) * (indexed ? 1u : 4u);
     }
     return partOf(key, hashBytes(hashShape(key.width, key.rows, key.psm), m_raw.data(), m_raw.size()));
+}
+
+std::optional<uint64_t> GsTextureCache::nameBlocks(const GsTextureKey &key) {
+    static const bool disabled = std::getenv("DQ8_GFX_READ_UPLOADS") != nullptr;
+    const uint32_t psm = key.psm & 0x3fu;
+    uint32_t blockWidth = 16u, blockHeight = 8u;
+    switch (psm) {
+    case GS_PSM_T4: blockWidth = 32u; blockHeight = 16u; break;
+    case GS_PSM_T8: blockHeight = 16u; break;
+    case GS_PSM_CT16:
+    case GS_PSM_CT16S: break;
+    default: return std::nullopt;
+    }
+    // Part of a block would name the texture after its neighbours too.
+    if (disabled || key.width % blockWidth != 0u || key.rows % blockHeight != 0u || !m_vram.attached())
+        return std::nullopt;
+    if (!m_vram.held().empty()) {
+        // One that waits whole, in its texels' order, is read as it is.
+        if (uploadedTexelBytes(psm) != 0u && m_vram.held().texture(psm, key.tbp0, key.tbw, key.width, key.rows))
+            return std::nullopt;
+        m_vram.settle(psm, key.tbp0, key.tbw, 0u, 0u, key.width, key.rows);
+    }
+    constexpr uint32_t kBlockBytes = 256u;
+    uint64_t hash = hashShape(key.width, key.rows, key.psm) ^ kHashB;
+    for (uint32_t y = 0u; y < key.rows; y += blockHeight)
+        for (uint32_t x = 0u; x < key.width; x += blockWidth)
+            hash = hashBlocks(hash, m_vram.data() + size_t(gsBlockAt(psm, key.tbp0, key.tbw, x, y)) * kBlockBytes,
+                              kBlockBytes);
+    return partOf(key, hashEnd(hash, m_vram.data(), size_t(key.width) * key.rows / 16u * 16u));
 }
 
 // Expands the texels readTexels left in m_raw to RGBA8 at `out`.
@@ -769,6 +833,17 @@ uint64_t GsTextureCache::hashClutWindow(const GsTextureKey &key) const {
                                  : (sixteenBitClut ? 512u : 256u);
     settleClut(key);
     uint64_t clutHash = hashStep(hashStep(kHashSeed, key.cpsm), key.csm);
+    const uint32_t psm = key.psm & 0x3fu;
+    if (entries == 256u && key.cpsm == GS_PSM_CT32 && key.csm == 0u && (key.csa & 0x0fu) == 0u &&
+        (psm == GS_PSM_T8 || psm == GS_PSM_T8H) && ((clutOriginU | clutOriginV) & 7u) == 0u && m_vram.attached()) {
+        // All of four blocks, whatever the order.
+        for (uint32_t block = 0u; block < 4u; ++block) {
+            const uint32_t at = gsBlockAt(GS_PSM_CT32, key.cbp, clutWidth, clutOriginU + (block & 1u) * 8u,
+                                          clutOriginV + (block >> 1u) * 8u);
+            clutHash = hashBlocks(clutHash, m_vram.data() + size_t(at) * 256u, 256u);
+        }
+        return clutHash;
+    }
     for (uint32_t index = 0u; index < entries; ++index) {
         const uint32_t resolved =
             resolveClutIndex(index, key.cpsm, key.csm, key.csa, key.psm);
@@ -960,7 +1035,9 @@ bool GsTextureCache::share(const GsTextureKey &key, Entry &entry, bool &settled,
     if (!resolveSource(key, whole, error))
         return false;
 
-    const std::optional<uint64_t> name = findName(key);
+    std::optional<uint64_t> name = findName(key);
+    if (!name)
+        name = nameBlocks(key);
     const uint64_t texels = name ? *name : readTexels(key, whole);
     m_rawWhole = !name;
     ++(name ? m_stats.namedByUpload : m_stats.wholeReads);

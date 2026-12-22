@@ -1107,6 +1107,36 @@ bool GsTargetCache::prepareColorView(GsSurface &surface, std::string &error, std
     return true;
 }
 
+bool GsTargetCache::takeOver(GsSurface &surface) {
+    if (surface.psm != GS_PSM_CT32 || (surface.base & 31u) != 0u || surface.width != surface.bufferWidth * 64u ||
+        surface.height % 32u != 0u || surface.pages.count() != surface.bufferWidth * (surface.height / 32u))
+        return false;
+    for (auto &candidate : m_surfaces) {
+        GsSurface &other = *candidate;
+        if (&other != &surface && !other.depth && !other.gpuDirty.empty() && (other.ownedPages & surface.pages).any())
+            disown(other, other.ownedPages & surface.pages);
+    }
+    surface.cpuPatches.clear();
+    surface.needsUpload.clear();
+    surface.undefined = false;
+    traceSurface("take-over", surface);
+    return true;
+}
+
+// Another surface has the newest contents of these pages now.
+void GsTargetCache::disown(GsSurface &surface, const GsPageSet &pages) {
+    surface.ownedPages &= ~pages;
+    if (surface.ownedPages.none()) {
+        surface.gpuDirty.clear();
+        return;
+    }
+    const auto remaining = regionForPages(surface, surface.ownedPages);
+    surface.gpuDirty.x0 = std::max(surface.gpuDirty.x0, remaining.x0);
+    surface.gpuDirty.y0 = std::max(surface.gpuDirty.y0, remaining.y0);
+    surface.gpuDirty.x1 = std::min(surface.gpuDirty.x1, remaining.x1);
+    surface.gpuDirty.y1 = std::min(surface.gpuDirty.y1, remaining.y1);
+}
+
 bool GsTargetCache::importColorPages(GsSurface &surface,
                                     const std::vector<GsSurface *> &sources,
                                     std::string &error, std::vector<GsPageCopy> *copies) {
@@ -1200,16 +1230,7 @@ bool GsTargetCache::importColorPages(GsSurface &surface,
         const GsPageSet shared = source->ownedPages & surface.pages;
         surface.ownedPages |= shared;
         surface.gpuDirty.merge(regionForPages(surface, shared));
-        source->ownedPages &= ~shared;
-        if (source->ownedPages.none()) {
-            source->gpuDirty.clear();
-        } else {
-            const auto remaining = regionForPages(*source, source->ownedPages);
-            source->gpuDirty.x0 = std::max(source->gpuDirty.x0, remaining.x0);
-            source->gpuDirty.y0 = std::max(source->gpuDirty.y0, remaining.y0);
-            source->gpuDirty.x1 = std::min(source->gpuDirty.x1, remaining.x1);
-            source->gpuDirty.y1 = std::min(source->gpuDirty.y1, remaining.y1);
-        }
+        disown(*source, shared);
         traceSurface("page-import", surface, shared.count());
     }
     surface.needsUpload.clear();

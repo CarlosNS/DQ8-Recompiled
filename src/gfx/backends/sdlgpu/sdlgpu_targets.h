@@ -223,6 +223,10 @@ public:
     // CT32. With `copies`, pages that only have to move from one target to
     // another are left to the caller, who draws them before anything else into
     // the surface; they count as the surface's already.
+    // The next draw writes every pixel of the surface, all bytes: takes its
+    // pages from whoever has them without bringing their contents. False:
+    // it shares pages in part, prepareColorView has to sort them out.
+    bool takeOver(GsSurface &surface);
     bool prepareColorView(GsSurface &surface, std::string &error, std::vector<GsPageCopy> *copies = nullptr);
 
     // Records that a draw wrote this region of a surface.
@@ -260,6 +264,7 @@ public:
 
 private:
     bool resolveSurfaces(const std::vector<GsSurface *> &surfaces, std::string &error);
+    void disown(GsSurface &surface, const GsPageSet &pages);
     bool applyCpuPatches(GsSurface &surface, std::string &error);
     bool importColorPages(GsSurface &surface, const std::vector<GsSurface *> &sources,
                            std::string &error, std::vector<GsPageCopy> *copies);

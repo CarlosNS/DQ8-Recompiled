@@ -17,6 +17,7 @@
 #include <SDL3/SDL_gpu.h>
 
 #include <cstdint>
+#include <array>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -138,7 +139,8 @@ public:
     // with a texture and often leaves its content identical.
     enum class InvalidationSource { HostWrite, Draw };
 
-    // Marks entries stale; repeated tile writes coalesce until the next acquire.
+    // Notes the write; each entry finds out on its next use. Walking hundreds
+    // of entries for each of a frame's hundred uploads took longer than they did.
     void invalidate(const GsPageSet &pages, InvalidationSource source, uint32_t lanes = kGsAllBytes);
 
     // A payload of a host write that local memory has just taken, `before` and
@@ -190,13 +192,15 @@ private:
         // shows, a palette write only might. regionForPages maps texel pages;
         // it has no answer for a palette page, and treating "no answer" as
         // "untrustworthy" was dropping textures on every palette rewrite.
-        GsPageSet texelPages;
-        GsPageSet clutPages;
+        std::vector<uint16_t> texelPages;
+        std::vector<uint16_t> clutPages;
+        // m_writes when the pages were last compared with m_colorWritten and
+        // m_highWritten.
+        uint64_t seenWrites = 0u;
         GsTextureIdentity identity;
         // Texels a host write has invalidated but which have not been
         // re-expanded yet. Empty means the texture is current.
         GsRegion dirty;
-        GsPageSet dirtyPages;
         // A palette page was written. On next use the palette window is
         // re-hashed; when it is unchanged -- the common case, a game
         // re-uploading the same CLUT every frame -- nothing else happens.
@@ -254,6 +258,9 @@ private:
     // Hash of the palette window this texture's indices resolve into.
     uint64_t hashClutWindow(const GsTextureKey &key) const;
     uint64_t readTexels(const GsTextureKey &key, const GsRegion &region);
+    // A name for the whole texture from the GS blocks it is made of, as they
+    // lie in memory: far cheaper than reading its texels in their order.
+    std::optional<uint64_t> nameBlocks(const GsTextureKey &key);
     void expand(const GsTextureKey &key, uint8_t *out);
     bool uploadRegion(const GsTextureKey &key, SDL_GPUTexture *texture, const GsRegion &region, bool early,
                       std::string &error);
@@ -277,6 +284,10 @@ private:
     mutable GsTextureKey m_lastSourceKey{};
     mutable GsPageSet m_lastSourcePages{};
     mutable bool m_lastSourceValid = false;
+    // The number of the last write to each page, of the bytes a CT24 pixel has
+    // and of the fourth (gsByteLanes).
+    uint64_t m_writes = 0u;
+    std::array<uint64_t, kGsPageCount> m_colorWritten{}, m_highWritten{};
     std::vector<UploadName> m_names;
     uint64_t m_namesSerial = 1u;
     uint32_t m_loadRows = 0u;

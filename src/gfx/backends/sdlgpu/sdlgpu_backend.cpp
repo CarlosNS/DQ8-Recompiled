@@ -283,6 +283,35 @@ GsRegion opaqueSpriteBounds(const GSPrimitiveBatch &batch, const GsSurface &surf
             clipped(std::max(y0, y1), context.scissor.y0, context.scissor.y1 + 1u)};
 }
 
+// Whether the draw leaves nothing of what the surface shows: one sprite over
+// all of it that writes every bit and passes every test, and takes nothing
+// from the surface's own pages.
+bool replacesSurface(const GSPrimitiveBatch &batch, const GsSurface &surface, const GsTestState &test) {
+    const auto &state = batch.state;
+    const auto &context = state.context;
+    if (state.prim.type != GS_PRIM_SPRITE || batch.vertexCount != 2u || state.prim.abe ||
+        context.frame.fbmsk != 0u || surface.psm != GS_PSM_CT32 || test.destinationAlphaTestEnabled ||
+        (test.alphaTestEnabled && test.alphaTest != kAlphaAlways) ||
+        (test.depthTestEnabled && test.depthTest != kDepthAlways))
+        return false;
+    if (context.scissor.x0 != 0u || context.scissor.y0 != 0u || context.scissor.x1 + 1u < surface.width ||
+        context.scissor.y1 + 1u < surface.height)
+        return false;
+    const double offsetX = context.xyoffset.ofx / 16.0, offsetY = context.xyoffset.ofy / 16.0;
+    const auto [left, right] = std::minmax(batch.vertices[0].x - offsetX, batch.vertices[1].x - offsetX);
+    const auto [top, bottom] = std::minmax(batch.vertices[0].y - offsetY, batch.vertices[1].y - offsetY);
+    if (!(left <= 0.0 && top <= 0.0 && right >= surface.width && bottom >= surface.height))
+        return false;
+    if (!state.prim.tme)
+        return true;
+    if (gsIsIndexedPsm(context.tex0.psm))
+        return false;
+    GsPageSet read;
+    gsMarkPages(read, context.tex0.tbp0, std::max<uint32_t>(context.tex0.tbw, 1u), context.tex0.psm,
+                state.textureWidth + 1u, state.textureHeight + 1u); // filtering reaches one further
+    return (read & surface.pages).none();
+}
+
 bool samplesFitSurface(const GSPrimitiveBatch &batch, const GsSurface &surface,
                        GsRegion *coverage = nullptr, double *lastRowWeight = nullptr) {
     const auto &state = batch.state;
@@ -1582,15 +1611,18 @@ struct SdlGpuBackend::Impl {
         const bool pendingAlias = pendingDrawsTouchOthers(color->pages, color);
         if (pendingAlias && !flushDraws())
             return;
+        const GsTestState test = gsDecodeTest(context.test);
         pageCopies.clear();
-        if (!targets->prepareColorView(*color, error, drawsPageCopies() ? &pageCopies : nullptr)) {
-            setError(std::move(error));
-            return;
+        static const bool importAlways = std::getenv("DQ8_GFX_IMPORT_ALWAYS") != nullptr;
+        if (importAlways || !replacesSurface(batch, *color, test) || !targets->takeOver(*color)) {
+            if (!targets->prepareColorView(*color, error, drawsPageCopies() ? &pageCopies : nullptr)) {
+                setError(std::move(error));
+                return;
+            }
         }
         if (!pageCopies.empty())
             queuePageCopies(*color);
 
-        const GsTestState test = gsDecodeTest(context.test);
         // Inactive depth must not grow/discard a live surface during colour-only passes.
         const bool wantsDepth = gsIsDepthPsm(context.zbuf.psm) && test.depthTestEnabled &&
             (!context.zbuf.zmask || test.depthTest != kDepthAlways);
