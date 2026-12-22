@@ -323,7 +323,7 @@ private:
     uint64_t m_stagedBytes = 0u;
     uint64_t m_serial = 1u;
     uint64_t m_submissions = 0u;
-    UploadBuffers m_staging{4u * 1024u * 1024u, 16u * 1024u * 1024u, {}, 0u, 0u};
+    UploadBuffers m_staging{4u * 1024u * 1024u, 32u * 1024u * 1024u, {}, 0u, 0u};
     SDL_GPUTextureFormat m_depthFormat = SDL_GPU_TEXTUREFORMAT_D32_FLOAT;
     bool m_framebufferFetch = false;
     bool createIndex8(std::string &error);

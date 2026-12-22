@@ -140,6 +140,8 @@ public:
     GSPresentationTicket PreparePresentation(const GSPresentationRequest &request) override;
     PresentationFrame DisplayPreparedPresentation(const GSPresentationTicket &ticket) override;
     void CancelPreparedPresentations() noexcept override;
+    // Before the process ends without destroying this: see settleGpuForExit().
+    void settleForExit();
 
     bool ClearFramebuffer(const GSContext &context, uint32_t rgba) override;
     uint32_t ConsumeLocalToHostBytes(uint8_t *dst, uint32_t maxBytes) override;

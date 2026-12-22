@@ -373,7 +373,13 @@ void frontendPresentationLifecycle(bool replace)
     probe->latestDraw = 1;
     probe->displayGate = &displayGate;
     gs.setRasterBackend(std::make_unique<GSThreadedBackend>(std::move(probe)));
-    auto display = std::async(std::launch::async, [&] { gs.latchHostPresentationFrame(); });
+    // The first call only has the picture prepared; a later one shows it.
+    auto display = std::async(std::launch::async, [&] {
+        while (!displayGate.entered) {
+            gs.latchHostPresentationFrame();
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    });
     displayGate.wait();
     auto producer = std::async(std::launch::async, [&] { gs.writeRegister(0, 0); });
     const bool progressed = producer.wait_for(std::chrono::seconds(1)) == std::future_status::ready;

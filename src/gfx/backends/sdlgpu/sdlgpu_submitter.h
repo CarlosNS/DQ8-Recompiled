@@ -27,16 +27,35 @@ struct GpuSubmissionTimes {
     std::atomic<uint64_t> room{0u};     // the renderer, waiting for an upload buffer
     std::atomic<uint64_t> uploadBytes{0u}; // not a time: the memory of the upload buffers
     std::atomic<uint64_t> textureBytes{0u}, vertexBytes{0u}; // nor these: sent through them
-    std::atomic<uint64_t> submissions{0u};
+    std::atomic<uint64_t> submissions{0u}, shown{0u}; // pictures in the window
     std::atomic<uint64_t> pictures{0u}; // the renderer, waiting for a picture to be shown
 };
 GpuSubmissionTimes &gpuSubmissionTimes();
 
-// The fence of a submission that may still be on its way to the driver. Only
+// Held around making a submission while the game runs.
+class GpuSubmissionPermit {
+public:
+    GpuSubmissionPermit();
+    ~GpuSubmissionPermit();
+    GpuSubmissionPermit(const GpuSubmissionPermit &) = delete;
+    GpuSubmissionPermit &operator=(const GpuSubmissionPermit &) = delete;
+};
+
+// For ending the process without closing the device: no submission starts any
+// more, and the GPU finishes those it has, or a short while passes. The PowerVR
+// driver never frees the memory of a process that ends with work under way.
+void settleGpuForExit(SDL_GPUDevice *device);
+
+// A submission to wait for, which may still be on its way to the driver. Only
 // GpuSubmitter reads or writes it until that submission has been made.
 struct GpuSubmissionFence {
+    // Of a submission made elsewhere, and then the caller's own. Those of
+    // GpuSubmitter stay there: the PowerVR driver loses a fence that one thread
+    // waits for while another asks about it.
     SDL_GPUFence *fence = nullptr;
     uint64_t submission = 0u;
+    uint64_t serial = 0u; // of the work
+    bool failed = false;
 };
 
 // What one submission does. `early` goes before `main`, whatever the order they
@@ -102,6 +121,8 @@ private:
     void waitForRoom();
     void run();
     void waitMade(uint64_t submission);
+    // Until the GPU has finished it; false: it took too long.
+    bool waitForSerial(uint64_t serial);
 
     SDL_GPUDevice *m_device = nullptr;
     std::thread m_thread;
@@ -119,7 +140,6 @@ private:
     struct Running {
         SDL_GPUFence *fence = nullptr;
         uint64_t serial = 0u;
-        bool shared = false; // somebody asked for it and has not settled it yet
     };
     std::deque<Running> m_running;
     bool m_stopping = false;

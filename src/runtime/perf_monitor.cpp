@@ -218,6 +218,7 @@ std::unordered_map<std::vector<uintptr_t>, uint64_t, StackHash> g_stacks;
 uint64_t g_sampleCount = 0u;
 std::map<uint32_t, std::string> g_threadNames;
 std::function<std::string(double)> g_extraReport;
+std::function<void()> g_beforeExit;
 std::vector<Interval> g_intervals;
 
 void logLine(const char *format, ...)
@@ -685,6 +686,8 @@ void beginMeasurementLocked(Clock::time_point now, uint64_t vsync)
         finishLocked();
     }
     ps2x::save::finish(); // a state may still be on its way to the disk
+    if (g_beforeExit)
+        g_beforeExit();
     std::fflush(nullptr);
     _exit(0);
 }
@@ -883,6 +886,11 @@ void setExtraReport(std::function<std::string(double seconds)> report)
     g_extraReport = std::move(report);
 }
 
+void setBeforeExit(std::function<void()> settle)
+{
+    g_beforeExit = std::move(settle);
+}
+
 void start(PS2Runtime &runtime)
 {
     Config config;
@@ -952,6 +960,7 @@ void finish()
 namespace dq8::perf
 {
 void setExtraReport(std::function<std::string(double seconds)>) {}
+void setBeforeExit(std::function<void()>) {}
 void start(PS2Runtime &) {}
 void finish() {}
 } // namespace dq8::perf

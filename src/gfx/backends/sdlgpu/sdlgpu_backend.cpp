@@ -579,7 +579,7 @@ struct SdlGpuBackend::Impl {
     // One or the other, see verticesFromStaging().
     SDL_GPUBuffer *vertexBuffer = nullptr;
     SDL_GPUTransferBuffer *vertexStaging = nullptr;
-    SdlGpuDevice::UploadBuffers vertexUploads{2u * 1024u * 1024u, 40u * 1024u * 1024u, {}, 0u, 0u};
+    SdlGpuDevice::UploadBuffers vertexUploads{2u * 1024u * 1024u, 80u * 1024u * 1024u, {}, 0u, 0u};
     uint32_t vertexBufferCapacity = 0u;
     // Each flush appends its vertices after the last one's.
     uint32_t vertexBufferUsed = 0u;
@@ -612,16 +612,23 @@ struct SdlGpuBackend::Impl {
     struct PresentationPool {
         std::mutex mutex;
         std::condition_variable available;
-        std::array<PresentationSlot, 3> slots{};
+        // The frontend keeps up to five pictures on their way to the window.
+        std::array<PresentationSlot, 6> slots{};
         bool closing = false;
     };
     struct PreparedFrame final : GSPreparedPresentation {
         std::shared_ptr<PresentationPool> pool;
         size_t slot;
+        GpuSubmitter *submitter;
         PresentationFrame frame;
         bool haveFrame = false, gsActive = false, download = false;
-        PreparedFrame(std::shared_ptr<PresentationPool> pool, size_t slot)
-            : pool(std::move(pool)), slot(slot) {}
+        PreparedFrame(std::shared_ptr<PresentationPool> pool, size_t slot, GpuSubmitter &submitter)
+            : pool(std::move(pool)), slot(slot), submitter(&submitter) {}
+        bool Ready() const override {
+            // Closing: the submitter may be gone, and showing it says so.
+            std::lock_guard lock(pool->mutex);
+            return pool->closing || submitter->done(pool->slots[slot].prepared);
+        }
         ~PreparedFrame() override {
             std::lock_guard lock(pool->mutex);
             pool->slots[slot].leased = false;
@@ -3496,7 +3503,7 @@ struct SdlGpuBackend::Impl {
                 break;
             }
         }
-        auto result = std::make_shared<PreparedFrame>(presentationPool, selected);
+        auto result = std::make_shared<PreparedFrame>(presentationPool, selected, device.submitter());
         presentationPool->slots[selected].leased = true;
         return result;
     }
@@ -3690,6 +3697,7 @@ struct SdlGpuBackend::Impl {
             return fail("SDL_WaitForGPUFences(previous display): ");
         applyPresentMode();
 
+        const GpuSubmissionPermit permit;
         SDL_GPUCommandBuffer *commands = SDL_AcquireGPUCommandBuffer(device.handle());
         if (!commands)
             return fail("SDL_AcquireGPUCommandBuffer(present): ");
@@ -4614,6 +4622,7 @@ PresentationFrame SdlGpuBackend::DisplayPreparedPresentation(const GSPresentatio
         std::string error;
         if (!m_impl->showInWindow(&slot, error))
             throw std::runtime_error(error);
+        gpuSubmissionTimes().shown.fetch_add(1u, std::memory_order_relaxed);
         m_impl->lastDisplayedSlot = prepared->slot;
         m_impl->lastGameFrame = m_impl->lastShown;
         m_impl->updatePerformanceTitle(prepared->gsActive);
@@ -4627,6 +4636,10 @@ PresentationFrame SdlGpuBackend::DisplayPreparedPresentation(const GSPresentatio
     if (prepared->haveFrame)
         m_impl->capturePresentedFrame(slot, prepared->sourceVsyncTick);
     return frame;
+}
+
+void SdlGpuBackend::settleForExit() {
+    settleGpuForExit(m_impl->device.handle());
 }
 
 void SdlGpuBackend::CancelPreparedPresentations() noexcept {

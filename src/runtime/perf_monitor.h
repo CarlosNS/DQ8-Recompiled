@@ -35,6 +35,10 @@ void start(PS2Runtime &runtime);
 // `report` gets the seconds since the last one. Set it before start().
 void setExtraReport(std::function<std::string(double seconds)> report);
 
+// Called before DQ8_EXIT_AT_VSYNC or DQ8_EXIT_AFTER end the process, which
+// closes nothing. Set it before start().
+void setBeforeExit(std::function<void()> settle);
+
 // Stops sampling and writes the reports. Safe to call more than once.
 void finish();
 } // namespace dq8::perf

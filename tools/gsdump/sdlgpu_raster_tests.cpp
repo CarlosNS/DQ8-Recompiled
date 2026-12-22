@@ -810,9 +810,10 @@ bool preparedPresentationSlotsCase(Harness &harness) {
     GSPresentationRequest request{};
     request.pmode = 3u | (1u << 5u) | (255u << 8u);
     request.dispfb1 = request.dispfb2 = kFramePage | (uint64_t(kFrameWidthBlocks) << 9u);
-    std::array<GSPresentationTicket, 3> tickets;
-    const uint32_t colors[] = {rgba(21, 53, 187, 128), rgba(173, 37, 91, 128), rgba(77, 201, 17, 128)};
-    const uint32_t widths[] = {128, 64, 128}, heights[] = {64, 64, 128};
+    std::array<GSPresentationTicket, 6> tickets; // as many as there are slots
+    const uint32_t colors[] = {rgba(21, 53, 187, 128), rgba(173, 37, 91, 128), rgba(77, 201, 17, 128),
+                               rgba(5, 99, 140, 128), rgba(240, 12, 60, 128), rgba(33, 180, 222, 128)};
+    const uint32_t widths[] = {128, 64, 128, 64, 128, 64}, heights[] = {64, 64, 128, 128, 64, 64};
     auto state = baseState();
     state.context.scissor.y1 = 127;
     for (size_t index = 0; index < tickets.size(); ++index) {
@@ -821,7 +822,7 @@ bool preparedPresentationSlotsCase(Harness &harness) {
         harness.gpu->Submit(spriteBatch(state, 0, 0, 128, 128, colors[index]));
         tickets[index] = harness.gpu->PreparePresentation(request);
     }
-    if (harness.gpu->stats().gpuComposedPresents != 3u) {
+    if (harness.gpu->stats().gpuComposedPresents != tickets.size()) {
         std::fprintf(stderr, "FAIL: presentation slots did not exercise GPU textures\n");
         return false;
     }
@@ -846,17 +847,19 @@ bool preparedPresentationSlotsCase(Harness &harness) {
     request.display1 = request.display2 = (63ull << 32u) | (127ull << 44u);
     harness.gpu->Submit(spriteBatch(state, 0, 0, 128, 128, colors[0]));
     std::promise<void> started;
-    auto fourth = std::async(std::launch::async, [&] {
+    auto oneMore = std::async(std::launch::async, [&] {
         started.set_value();
         return harness.gpu->PreparePresentation(request);
     });
     started.get_future().wait();
-    const bool bounded = fourth.wait_for(std::chrono::milliseconds(25)) == std::future_status::timeout;
+    const bool bounded = oneMore.wait_for(std::chrono::milliseconds(25)) == std::future_status::timeout;
     const bool firstCorrect = matches(tickets[0], colors[0], widths[0], heights[0]);
     tickets[0].reset();
-    auto reused = fourth.get();
-    if (!bounded || !firstCorrect || !matches(tickets[1], colors[1], widths[1], heights[1]) ||
-        !matches(tickets[2], colors[2], widths[2], heights[2]) || !matches(reused, colors[0], 64, 128) ||
+    auto reused = oneMore.get();
+    bool othersCorrect = true;
+    for (size_t index = 1; index < tickets.size(); ++index)
+        othersCorrect = matches(tickets[index], colors[index], widths[index], heights[index]) && othersCorrect;
+    if (!bounded || !firstCorrect || !othersCorrect || !matches(reused, colors[0], 64, 128) ||
         !matches(tickets[1], colors[1], widths[1], heights[1])) {
         std::fprintf(stderr, "FAIL: retained GPU frame changed, or presentation slots were unbounded\n");
         return false;
@@ -870,7 +873,7 @@ bool preparedPresentationCancellationCase() {
     if (!backend) return false;
     std::vector<uint8_t> vram(kVramBytes);
     backend->Initialize(vram.data(), kVramBytes);
-    std::array<GSPresentationTicket, 3> held;
+    std::array<GSPresentationTicket, 6> held;
     for (auto &ticket : held) ticket = backend->PreparePresentation({});
     auto blocked = std::async(std::launch::async, [&] {
         try { backend->PreparePresentation({}); }
