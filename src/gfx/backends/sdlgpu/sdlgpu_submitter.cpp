@@ -31,6 +31,18 @@ bool threadAllowed(SDL_GPUDevice *device) {
 
 } // namespace
 
+void GpuWork::releaseAll(SDL_GPUDevice *device) {
+    for (SDL_GPUTexture *texture : releasedTextures)
+        SDL_ReleaseGPUTexture(device, texture);
+    for (SDL_GPUBuffer *buffer : releasedBuffers)
+        SDL_ReleaseGPUBuffer(device, buffer);
+    for (SDL_GPUTransferBuffer *buffer : releasedTransferBuffers)
+        SDL_ReleaseGPUTransferBuffer(device, buffer);
+    releasedTextures.clear();
+    releasedBuffers.clear();
+    releasedTransferBuffers.clear();
+}
+
 void GpuSubmitter::start(SDL_GPUDevice *device) {
     stop();
     m_device = device;
@@ -51,6 +63,8 @@ void GpuSubmitter::stop() {
     for (SDL_GPUFence *fence : m_running)
         SDL_ReleaseGPUFence(m_device, fence);
     m_running.clear();
+    m_spare.clear();
+    m_recorded = 0u;
 }
 
 void GpuSubmitter::waitForRoom() {
@@ -67,15 +81,21 @@ void GpuSubmitter::waitForRoom() {
     }
 }
 
-bool GpuSubmitter::perform(const Job &job) {
-    waitForRoom();
-    SDL_GPUCommandBuffer *last = job.second ? job.second : job.first;
+bool GpuSubmitter::perform(Job &job) {
+    GpuWork &work = job.work;
     bool submitted = true;
-    if (job.first && job.first != last)
-        submitted = SDL_SubmitGPUCommandBuffer(job.first);
-    if (!last)
-        return true;
-    SDL_GPUFence *fence = SDL_SubmitGPUCommandBufferAndAcquireFence(last);
+    SDL_GPUFence *fence = nullptr;
+    // One buffer for both: the early part is a copy pass before the rest.
+    if (SDL_GPUCommandBuffer *commands = SDL_AcquireGPUCommandBuffer(m_device)) {
+        submitted = work.early.replay(commands);
+        submitted = work.main.replay(commands) && submitted;
+        waitForRoom();
+        fence = SDL_SubmitGPUCommandBufferAndAcquireFence(commands);
+    }
+    work.releaseAll(m_device);
+    m_recorded.store(work.serial, std::memory_order_release);
+    work.early.clear();
+    work.main.clear();
     // A fence somebody asked for is waited for by them.
     if (job.fence)
         job.fence->fence = fence;
@@ -84,15 +104,18 @@ bool GpuSubmitter::perform(const Job &job) {
     return fence != nullptr && submitted;
 }
 
-bool GpuSubmitter::submit(SDL_GPUCommandBuffer *first, SDL_GPUCommandBuffer *second,
-                          GpuSubmissionFence *fence) {
+bool GpuSubmitter::submit(GpuWork &work, GpuSubmissionFence *fence) {
     if (fence)
         *fence = {};
-    if (!first && !second)
-        return !fence;
-    const Job job{first, second, fence};
-    if (!m_thread.joinable())
-        return perform(job);
+    if (work.empty() && !fence)
+        return true;
+    Job job{std::move(work), fence};
+    work = {};
+    if (!m_thread.joinable()) {
+        const bool performed = perform(job);
+        work = std::move(job.work);
+        return performed;
+    }
     std::string error;
     {
         std::unique_lock lock(m_mutex);
@@ -100,7 +123,11 @@ bool GpuSubmitter::submit(SDL_GPUCommandBuffer *first, SDL_GPUCommandBuffer *sec
         ++m_submitted;
         if (fence)
             fence->submission = m_submitted;
-        m_jobs.push_back(job);
+        m_jobs.push_back(std::move(job));
+        if (!m_spare.empty()) {
+            work = std::move(m_spare.back());
+            m_spare.pop_back();
+        }
         error.swap(m_error);
     }
     m_queued.notify_one();
@@ -115,12 +142,15 @@ void GpuSubmitter::run() {
         m_queued.wait(lock, [&] { return m_stopping || !m_jobs.empty(); });
         if (m_jobs.empty())
             return;
-        const Job job = m_jobs.front();
+        // Stays in the queue, where submit() counts it; adding others does not
+        // move it.
+        Job &job = m_jobs.front();
         lock.unlock();
         const bool submitted = perform(job);
         lock.lock();
         if (!submitted)
             m_error = SDL_GetError();
+        m_spare.push_back(std::move(job.work));
         m_jobs.pop_front();
         ++m_made;
         m_performed.notify_all();

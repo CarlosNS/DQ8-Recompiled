@@ -175,18 +175,20 @@ public:
     // Depth format chosen at creation from what the device actually supports.
     SDL_GPUTextureFormat depthFormat() const { return m_depthFormat; }
 
-    // The renderer's work for a frame goes into one command buffer, submitted
+    // The renderer's work for a frame is noted down in one list, submitted
     // when the frame is presented or its results are read back: a submission
     // costs a small device milliseconds. Every call below belongs to the
     // thread holding the backend's lock; the window thread records and
-    // submits its own buffers.
-    //
-    // The open buffer, acquired on first use. Null on failure (SDL_GetError).
-    SDL_GPUCommandBuffer *commands();
+    // submits SDL command buffers of its own.
+    GpuCommands *commands() { return &m_work.main; }
     // A copy pass whose uploads all happen before anything in commands(), for
     // data the work recorded so far does not use. It needs no gap between
     // render passes.
-    SDL_GPUCopyPass *earlyUploads();
+    GpuCommands *earlyUploads();
+    // Instead of SDL_ReleaseGPU...: the work noted down may still use them.
+    void release(SDL_GPUTexture *texture) { m_work.releasedTextures.push_back(texture); }
+    void release(SDL_GPUBuffer *buffer) { m_work.releasedBuffers.push_back(buffer); }
+    void release(SDL_GPUTransferBuffer *buffer) { m_work.releasedTransferBuffers.push_back(buffer); }
     // The next render pass begun on commands() draws only inside this
     // rectangle of its targets (physical pixels), so a tile-based GPU need not
     // load and store the rest. Without the project's SDL it covers them all.
@@ -203,14 +205,33 @@ public:
     // not read by any work still open.
     uint64_t serial() const { return m_serial; }
 
-    // Room for an upload, from one buffer shared by all of them. Write the
-    // data, call endStaging, record the copies, then releaseStaging.
+    // Upload buffers used one after another, each from its start to its end. One
+    // is used again once SDL has been told of everything that reads it: it then
+    // cycles the buffer if the GPU has not finished either.
+    struct UploadBuffers {
+        struct Buffer {
+            SDL_GPUTransferBuffer *buffer = nullptr;
+            uint32_t size = 0u;
+            uint64_t serial = 0u; // of the last work that reads it
+        };
+        uint32_t size = 0u; // of each; more only where one piece needs it
+        std::vector<Buffer> buffers;
+        size_t current = 0u;
+        uint32_t used = 0u;
+    };
+    // Room for an upload, from buffers shared by all of them. Write the data,
+    // call endStaging, record the copies, then releaseStaging.
     struct Staging {
         SDL_GPUTransferBuffer *buffer = nullptr;
         uint32_t offset = 0u;
         uint8_t *data = nullptr;
     };
-    bool beginStaging(uint32_t bytes, Staging &staging);
+    bool beginStaging(uint32_t bytes, Staging &staging) { return reserve(m_staging, bytes, 256u, staging); }
+    // The same from other buffers, at a multiple of `alignment`.
+    bool reserve(UploadBuffers &from, uint32_t bytes, uint32_t alignment, Staging &staging);
+    // The work open now reads from the buffer last reserved.
+    void noteUse(UploadBuffers &from);
+    void releaseBuffers(UploadBuffers &from);
     void endStaging(const Staging &staging);
     void releaseStaging(const Staging &staging);
 
@@ -293,15 +314,12 @@ private:
     std::unordered_map<uint64_t, SDL_GPUShader *> m_variantShaders;
     SDL_GPUShader *variantShader(uint32_t variant, uint32_t secondTarget, std::string &error);
 
-    SDL_GPUCommandBuffer *m_commands = nullptr;
-    SDL_GPUCommandBuffer *m_earlyCommands = nullptr;
-    SDL_GPUCopyPass *m_earlyPass = nullptr;
+    GpuWork m_work;
     uint32_t m_operations = 0u;
     uint64_t m_stagedBytes = 0u;
     uint64_t m_serial = 1u;
     uint64_t m_submissions = 0u;
-    SDL_GPUTransferBuffer *m_staging = nullptr;
-    uint32_t m_stagingOffset = 0u;
+    UploadBuffers m_staging{4u * 1024u * 1024u, {}, 0u, 0u};
     SDL_GPUTextureFormat m_depthFormat = SDL_GPU_TEXTUREFORMAT_D32_FLOAT;
     bool m_framebufferFetch = false;
     bool createIndex8(std::string &error);
@@ -319,16 +337,13 @@ private:
     SDL_GPUGraphicsPipeline *m_index8Pipeline = nullptr;
     SDL_GPUTexture *m_index8Palette = nullptr;
     SDL_GPUTexture *m_index8Placement = nullptr;
-    SDL_GPUTransferBuffer *m_index8Upload = nullptr;
     // Kept from one local copy to the next, grown as needed and cycled by SDL
-    // while the GPU still reads them: on Vulkan each new transfer buffer was
-    // its own memory allocation, and a frame can do hundreds of copies.
+    // while the GPU still reads them: a frame can do hundreds of copies.
     bool reserveLocalCopy(uint32_t snapshotWidth, uint32_t snapshotHeight, uint32_t mappingWidth,
                           uint32_t mappingHeight, std::string &error);
     void releaseLocalCopy();
     SDL_GPUTexture *m_localCopySnapshot = nullptr;
     SDL_GPUTexture *m_localCopyMapping = nullptr;
-    SDL_GPUTransferBuffer *m_localCopyUpload = nullptr;
     uint32_t m_localCopySnapshotWidth = 0u;
     uint32_t m_localCopySnapshotHeight = 0u;
     uint32_t m_localCopyMappingWidth = 0u;

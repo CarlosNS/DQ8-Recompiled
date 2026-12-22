@@ -579,6 +579,7 @@ struct SdlGpuBackend::Impl {
     // One or the other, see verticesFromStaging().
     SDL_GPUBuffer *vertexBuffer = nullptr;
     SDL_GPUTransferBuffer *vertexStaging = nullptr;
+    SdlGpuDevice::UploadBuffers vertexUploads{2u * 1024u * 1024u, {}, 0u, 0u};
     uint32_t vertexBufferCapacity = 0u;
     // Each flush appends its vertices after the last one's.
     uint32_t vertexBufferUsed = 0u;
@@ -1322,15 +1323,12 @@ struct SdlGpuBackend::Impl {
         }
 
         SDL_GPUTexture *snapshot = feedbackTextureFor(width, height, error);
-        SDL_GPUCommandBuffer *commands = snapshot ? device.commands() : nullptr;
-        SDL_GPUCopyPass *copy = commands ? SDL_BeginGPUCopyPass(commands) : nullptr;
-        if (!copy) {
-            if (snapshot)
-                error = std::string("SDL_BeginGPUCopyPass(snapshot): ") + SDL_GetError();
+        if (!snapshot) {
             if (upload.buffer)
                 device.releaseStaging(upload);
             return nullptr;
         }
+        GpuCommands *copy = gpu::BeginCopyPass(device.commands());
         SDL_GPUTextureLocation source{}, destination{};
         source.texture = surface.texture;
         destination.texture = snapshot;
@@ -1358,14 +1356,14 @@ struct SdlGpuBackend::Impl {
         source.y = destination.y = y0;
         // Cycled, so draws already recorded keep the snapshot they read; the
         // copies after it add to the same version.
-        SDL_CopyGPUTextureToTexture(copy, &source, &destination, x1 - x0, y1 - y0, 1u, true);
+        gpu::CopyTextureToTexture(copy, &source, &destination, x1 - x0, y1 - y0, 1u, true);
         const uint32_t pageHeight = scale.size(32u);
         if (padding.rightColumn && !scale.reduced() && sourceHeight > pageHeight) {
             source.x = 0u;
             source.y = pageHeight;
             destination.x = sourceWidth;
             destination.y = 0u;
-            SDL_CopyGPUTextureToTexture(copy, &source, &destination, scale.whole(), sourceHeight - pageHeight, 1u, false);
+            gpu::CopyTextureToTexture(copy, &source, &destination, scale.whole(), sourceHeight - pageHeight, 1u, false);
         }
         for (const Piece &piece : pieces) {
             const GsRegion &tail = piece.texels;
@@ -1376,7 +1374,7 @@ struct SdlGpuBackend::Impl {
                 from.y = scale.edge(piece.ownerY);
                 destination.x = tail.x0;
                 destination.y = tail.y0;
-                SDL_CopyGPUTextureToTexture(copy, &from, &destination, tail.width(), tail.height(), 1u, false);
+                gpu::CopyTextureToTexture(copy, &from, &destination, tail.width(), tail.height(), 1u, false);
                 continue;
             }
             SDL_GPUTextureTransferInfo from{};
@@ -1391,9 +1389,9 @@ struct SdlGpuBackend::Impl {
             to.w = tail.width();
             to.h = tail.height();
             to.d = 1u;
-            SDL_UploadToGPUTexture(copy, &from, &to, false);
+            gpu::UploadToTexture(copy, &from, &to, false);
         }
-        SDL_EndGPUCopyPass(copy);
+        gpu::EndCopyPass(copy);
         if (upload.buffer)
             device.releaseStaging(upload);
         ++stats.feedbackCopies;
@@ -2235,41 +2233,30 @@ struct SdlGpuBackend::Impl {
     // Puts the queued vertices in the vertex buffer and says where they start.
     bool uploadVertices(uint32_t &firstByte) {
         const uint32_t bytes = static_cast<uint32_t>(vertices.size() * sizeof(GsGpuVertex));
-        const bool direct = verticesFromStaging();
-        if (vertexBufferCapacity < bytes) {
-            releaseVertexBuffer();
-            const uint32_t size = std::max<uint32_t>(bytes, direct ? 8u * 1024u * 1024u : 2u * 1024u * 1024u);
-            if (direct) {
-                SDL_GPUTransferBufferCreateInfo info{};
-                info.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
-                info.size = size;
-                vertexStaging = SDL_CreateGPUTransferBuffer(device.handle(), &info);
-            } else {
-                SDL_GPUBufferCreateInfo info{};
-                info.usage = SDL_GPU_BUFFERUSAGE_VERTEX;
-                info.size = size;
-                vertexBuffer = SDL_CreateGPUBuffer(device.handle(), &info);
-            }
-            if (!vertexBuffer && !vertexStaging)
-                return setError(std::string("SDL_CreateGPUBuffer(vertices): ") + SDL_GetError());
-            vertexBufferCapacity = size;
-        }
-        // A full buffer starts over in fresh storage; draws recorded or in
-        // flight keep the storage they were bound to.
-        const bool full = vertexBufferUsed + bytes > vertexBufferCapacity;
-        if (full)
-            vertexBufferUsed = 0u;
-        firstByte = vertexBufferUsed;
-        vertexBufferUsed += bytes;
-
-        if (direct) {
-            auto *mapped = static_cast<uint8_t *>(SDL_MapGPUTransferBuffer(device.handle(), vertexStaging, full));
-            if (!mapped)
+        if (verticesFromStaging()) {
+            SdlGpuDevice::Staging staging;
+            if (!device.reserve(vertexUploads, bytes, sizeof(GsGpuVertex), staging))
                 return setError(std::string("SDL_MapGPUTransferBuffer(vertices): ") + SDL_GetError());
-            std::memcpy(mapped + firstByte, vertices.data(), bytes);
-            SDL_UnmapGPUTransferBuffer(device.handle(), vertexStaging);
+            std::memcpy(staging.data, vertices.data(), bytes);
+            device.endStaging(staging);
+            vertexStaging = staging.buffer;
+            firstByte = staging.offset;
             return true;
         }
+        // A full one makes way for another. Cycling it would move the draws noted
+        // down so far to the new storage too.
+        if (vertexBufferUsed + bytes > vertexBufferCapacity) {
+            releaseVertexBuffer();
+            SDL_GPUBufferCreateInfo info{};
+            info.usage = SDL_GPU_BUFFERUSAGE_VERTEX;
+            info.size = std::max<uint32_t>(bytes, 2u * 1024u * 1024u);
+            vertexBuffer = SDL_CreateGPUBuffer(device.handle(), &info);
+            if (!vertexBuffer)
+                return setError(std::string("SDL_CreateGPUBuffer(vertices): ") + SDL_GetError());
+            vertexBufferCapacity = info.size;
+        }
+        firstByte = vertexBufferUsed;
+        vertexBufferUsed += bytes;
         // They go up before everything the open command buffer holds, so a
         // flush needs no copy between its render passes.
         SdlGpuDevice::Staging staging;
@@ -2277,14 +2264,10 @@ struct SdlGpuBackend::Impl {
             return setError(std::string("upload staging(vertices): ") + SDL_GetError());
         std::memcpy(staging.data, vertices.data(), bytes);
         device.endStaging(staging);
-        SDL_GPUCopyPass *copy = device.earlyUploads();
-        if (!copy) {
-            device.releaseStaging(staging);
-            return setError(std::string("SDL_BeginGPUCopyPass(vertices): ") + SDL_GetError());
-        }
+        GpuCommands *copy = device.earlyUploads();
         const SDL_GPUTransferBufferLocation source{staging.buffer, staging.offset};
         const SDL_GPUBufferRegion destination{vertexBuffer, firstByte, bytes};
-        SDL_UploadToGPUBuffer(copy, &source, &destination, full);
+        gpu::UploadToBuffer(copy, &source, &destination, false);
         device.releaseStaging(staging);
         return true;
     }
@@ -2303,9 +2286,8 @@ struct SdlGpuBackend::Impl {
 
     void releaseVertexBuffer() {
         if (vertexBuffer)
-            SDL_ReleaseGPUBuffer(device.handle(), vertexBuffer);
-        if (vertexStaging)
-            SDL_ReleaseGPUTransferBuffer(device.handle(), vertexStaging);
+            device.release(vertexBuffer);
+        device.releaseBuffers(vertexUploads);
         vertexBuffer = nullptr;
         vertexStaging = nullptr;
         vertexBufferCapacity = vertexBufferUsed = 0u;
@@ -2903,9 +2885,7 @@ struct SdlGpuBackend::Impl {
                 return setError(std::move(error));
         }
 
-        SDL_GPUCommandBuffer *commands = device.commands();
-        if (!commands)
-            return setError(std::string("SDL_AcquireGPUCommandBuffer(draw): ") + SDL_GetError());
+        GpuCommands *commands = device.commands();
         gatherCounts();
         gatherBlurs();
         planPasses();
@@ -2920,12 +2900,12 @@ struct SdlGpuBackend::Impl {
         if (!uploadVertices(firstVertexByte))
             return false;
 
-        SDL_GPURenderPass *pass = nullptr;
+        GpuCommands *pass = nullptr;
         GsPageSet drawnPages, drawnColorPages;
 
         auto endPass = [&]() {
             if (pass) {
-                SDL_EndGPURenderPass(pass);
+                gpu::EndRenderPass(pass);
                 pass = nullptr;
             }
         };
@@ -2988,11 +2968,8 @@ struct SdlGpuBackend::Impl {
                 if (!clearsDepth)
                     device.limitNextPass(targetScale.edge(plan.area.x0), targetScale.edge(plan.area.y0),
                                          targetScale.edge(plan.area.x1), targetScale.edge(plan.area.y1));
-                pass = SDL_BeginGPURenderPass(commands, colorInfo,
+                pass = gpu::BeginRenderPass(commands, colorInfo,
                                               plan.others[0] ? GsPipelineKey::kPassAttachments : 1u, plan.depth ? &depthInfo : nullptr);
-                if (!pass) {
-                    return setError(std::string("SDL_BeginGPURenderPass: ") + SDL_GetError());
-                }
                 set = {};
                 ++stats.renderPasses;
                 if (batchTraceEnabled())
@@ -3008,12 +2985,12 @@ struct SdlGpuBackend::Impl {
                 viewport.h = static_cast<float>(batch.color->height * targetScale.factor());
                 viewport.min_depth = 0.0f;
                 viewport.max_depth = 1.0f;
-                SDL_SetGPUViewport(pass, &viewport);
+                gpu::SetViewport(pass, &viewport);
 
                 // An upload buffer is bound as if it were a vertex buffer.
                 const SDL_GPUBufferBinding binding{
                     vertexStaging ? reinterpret_cast<SDL_GPUBuffer *>(vertexStaging) : vertexBuffer, firstVertexByte};
-                SDL_BindGPUVertexBuffers(pass, 0u, &binding, 1u);
+                gpu::BindVertexBuffers(pass, 0u, &binding, 1u);
             }
             SDL_GPUTexture *sampledTexture = batch.snapshotOf ? snapshotTexture
                 : batch.sourceCopy ? batch.sourceCopy
@@ -3033,37 +3010,37 @@ struct SdlGpuBackend::Impl {
                 return setError(std::move(error));
             }
             if (set.pipeline != pipeline)
-                SDL_BindGPUGraphicsPipeline(pass, pipeline);
+                gpu::BindGraphicsPipeline(pass, pipeline);
             set.pipeline = pipeline;
             if (!set.scissor || std::memcmp(&set.scissor->scissor, &batch.scissor, sizeof(batch.scissor)) != 0)
-                SDL_SetGPUScissor(pass, &batch.scissor);
+                gpu::SetScissor(pass, &batch.scissor);
             set.scissor = &batch;
             if (batch.usesBlendConstant) {
                 const SDL_FColor constant{batch.blendConstant, batch.blendConstant,
                                           batch.blendConstant, batch.blendConstant};
-                SDL_SetGPUBlendConstants(pass, constant);
+                gpu::SetBlendConstants(pass, constant);
             }
 
             const SDL_GPUTextureSamplerBinding textureBinding{
                 sampledTexture ? sampledTexture : dummyTexture, batch.sampler};
-            SDL_BindGPUFragmentSamplers(pass, 0u, &textureBinding, 1u);
+            gpu::BindFragmentSamplers(pass, 0u, &textureBinding, 1u);
 
             if (!set.vertexUniforms ||
                 std::memcmp(&set.vertexUniforms->vertexUniforms, &batch.vertexUniforms, sizeof(batch.vertexUniforms)) != 0)
-                SDL_PushGPUVertexUniformData(commands, 0u, &batch.vertexUniforms,
+                gpu::PushVertexUniformData(commands, 0u, &batch.vertexUniforms,
                                              sizeof(batch.vertexUniforms));
             set.vertexUniforms = &batch;
             if (batch.blur != 0u) {
-                SDL_PushGPUFragmentUniformData(commands, 0u, &blurLayers[batch.blur - 1u], sizeof(GsBlurUniforms));
+                gpu::PushFragmentUniformData(commands, 0u, &blurLayers[batch.blur - 1u], sizeof(GsBlurUniforms));
                 set.fragmentUniforms = nullptr;
             } else {
                 if (!set.fragmentUniforms || std::memcmp(&set.fragmentUniforms->fragmentUniforms, &batch.fragmentUniforms,
                                                          sizeof(batch.fragmentUniforms)) != 0)
-                    SDL_PushGPUFragmentUniformData(commands, 0u, &batch.fragmentUniforms,
+                    gpu::PushFragmentUniformData(commands, 0u, &batch.fragmentUniforms,
                                                    sizeof(batch.fragmentUniforms));
                 set.fragmentUniforms = &batch;
             }
-            SDL_DrawGPUPrimitives(pass, batch.vertexCount, 1u, batch.firstVertex, 0u);
+            gpu::DrawPrimitives(pass, batch.vertexCount, 1u, batch.firstVertex, 0u);
             ++stats.drawCalls;
 
             if (batchTraceEnabled()) {
@@ -3094,6 +3071,7 @@ struct SdlGpuBackend::Impl {
         }
 
         endPass();
+        device.noteUse(vertexUploads);
         if (!device.finishCommands(static_cast<uint32_t>(batches.size())))
             return setError(std::string("SDL_SubmitGPUCommandBuffer(draw): ") + SDL_GetError());
         clearBatches();
@@ -3111,19 +3089,14 @@ struct SdlGpuBackend::Impl {
     }
 
     bool clearSurface(GsSurface &surface, float r, float g, float b, float a) {
-        SDL_GPUCommandBuffer *commands = device.commands();
-        if (!commands)
-            return setError(std::string("SDL_AcquireGPUCommandBuffer(clear): ") + SDL_GetError());
+        GpuCommands *commands = device.commands();
         SDL_GPUColorTargetInfo info{};
         info.texture = surface.texture;
         info.load_op = SDL_GPU_LOADOP_CLEAR;
         info.store_op = SDL_GPU_STOREOP_STORE;
         info.clear_color = SDL_FColor{r, g, b, a};
-        SDL_GPURenderPass *pass = SDL_BeginGPURenderPass(commands, &info, 1u, nullptr);
-        if (!pass) {
-            return setError(std::string("SDL_BeginGPURenderPass(clear): ") + SDL_GetError());
-        }
-        SDL_EndGPURenderPass(pass);
+        GpuCommands *pass = gpu::BeginRenderPass(commands, &info, 1u, nullptr);
+        gpu::EndRenderPass(pass);
         if (!device.finishCommands())
             return setError(std::string("SDL_SubmitGPUCommandBuffer(clear): ") + SDL_GetError());
         // A clear covers the whole surface and supersedes any pending upload.
@@ -3538,7 +3511,7 @@ struct SdlGpuBackend::Impl {
             presentSourceHeight == height)
             return true;
         if (presentSource)
-            SDL_ReleaseGPUTexture(device.handle(), presentSource);
+            device.release(presentSource);
         presentSource = nullptr;
         preparingSlot->texture = nullptr;
 
@@ -3567,9 +3540,7 @@ struct SdlGpuBackend::Impl {
     bool copyToPresentSource(SDL_GPUTexture *source, uint32_t width, uint32_t height) {
         if (!ensurePresentSource(width, height))
             return false;
-        SDL_GPUCommandBuffer *commands = device.commands();
-        if (!commands)
-            return setError(std::string("SDL_AcquireGPUCommandBuffer(present copy): ") + SDL_GetError());
+        GpuCommands *commands = device.commands();
         SDL_GPUBlitInfo blit{};
         blit.source.texture = source;
         blit.source.w = width;
@@ -3579,7 +3550,7 @@ struct SdlGpuBackend::Impl {
         blit.destination.h = height;
         blit.load_op = SDL_GPU_LOADOP_DONT_CARE;
         blit.filter = SDL_GPU_FILTER_NEAREST;
-        SDL_BlitGPUTexture(commands, &blit);
+        gpu::BlitTexture(commands, &blit);
         if (!device.submitCommands(&preparingSlot->prepared))
             return setError(std::string("SDL_SubmitGPUCommandBufferAndAcquireFence(present copy): ") + SDL_GetError());
         return true;
@@ -3611,7 +3582,7 @@ struct SdlGpuBackend::Impl {
 
     void releaseScratch(ScratchTexture &scratch) {
         if (scratch.texture)
-            SDL_ReleaseGPUTexture(device.handle(), scratch.texture);
+            device.release(scratch.texture);
         scratch = {};
     }
 
@@ -3870,7 +3841,7 @@ struct SdlGpuBackend::Impl {
         if (presentUpload == nullptr || presentUploadWidth != frame.width ||
             presentUploadHeight != frame.height) {
             if (presentUpload)
-                SDL_ReleaseGPUTexture(handle, presentUpload);
+                device.release(presentUpload);
             SDL_GPUTextureCreateInfo info{};
             info.type = SDL_GPU_TEXTURETYPE_2D;
             info.format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
@@ -3894,12 +3865,8 @@ struct SdlGpuBackend::Impl {
         std::memcpy(staging.data, frame.pixels.data(), bytes);
         device.endStaging(staging);
 
-        SDL_GPUCommandBuffer *commands = device.commands();
-        SDL_GPUCopyPass *copy = commands ? SDL_BeginGPUCopyPass(commands) : nullptr;
-        if (!copy) {
-            device.releaseStaging(staging);
-            return setError(std::string("SDL_BeginGPUCopyPass(present): ") + SDL_GetError());
-        }
+        GpuCommands *commands = device.commands();
+        GpuCommands *copy = gpu::BeginCopyPass(commands);
         SDL_GPUTextureTransferInfo source{};
         source.transfer_buffer = staging.buffer;
         source.offset = staging.offset;
@@ -3910,8 +3877,8 @@ struct SdlGpuBackend::Impl {
         destination.w = frame.width;
         destination.h = frame.height;
         destination.d = 1u;
-        SDL_UploadToGPUTexture(copy, &source, &destination, false);
-        SDL_EndGPUCopyPass(copy);
+        gpu::UploadToTexture(copy, &source, &destination, false);
+        gpu::EndCopyPass(copy);
         device.releaseStaging(staging);
         if (!device.finishCommands())
             return setError(std::string("SDL_SubmitGPUCommandBuffer(present upload): ") + SDL_GetError());
@@ -4328,21 +4295,21 @@ SdlGpuBackend::~SdlGpuBackend() {
         for (auto &slot : m_impl->presentationPool->slots) {
             for (auto *fence : {&slot.prepared, &slot.displayed})
                 m_impl->device.submitter().settle(*fence);
-            if (slot.texture) SDL_ReleaseGPUTexture(m_impl->device.handle(), slot.texture);
+            if (slot.texture) m_impl->device.release(slot.texture);
             slot.texture = nullptr;
         }
         m_impl->textures.reset();
         m_impl->targets.reset();
         m_impl->releaseVertexBuffer();
         if (m_impl->dummyTexture)
-            SDL_ReleaseGPUTexture(m_impl->device.handle(), m_impl->dummyTexture);
+            m_impl->device.release(m_impl->dummyTexture);
         for (const auto &spare : m_impl->spareTargets)
-            SDL_ReleaseGPUTexture(m_impl->device.handle(), spare.texture);
+            m_impl->device.release(spare.texture);
         m_impl->spareTargets.clear();
         for (const auto &feedback : m_impl->feedbackTextures)
-            SDL_ReleaseGPUTexture(m_impl->device.handle(), feedback.texture);
+            m_impl->device.release(feedback.texture);
         if (m_impl->presentUpload)
-            SDL_ReleaseGPUTexture(m_impl->device.handle(), m_impl->presentUpload);
+            m_impl->device.release(m_impl->presentUpload);
         for (auto *scratch : {&m_impl->sharpTexture, &m_impl->compositeTexture, &m_impl->captureTexture})
             m_impl->releaseScratch(*scratch);
         if (m_impl->window) {

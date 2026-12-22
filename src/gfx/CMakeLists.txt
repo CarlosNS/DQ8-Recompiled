@@ -73,6 +73,7 @@ if(DQ8_GFX_SDL_TARGET)
 
     add_library(dq8_gfx_sdlgpu STATIC
         backends/sdlgpu/sdlgpu_backend.cpp
+        backends/sdlgpu/sdlgpu_commands.cpp
         backends/sdlgpu/sdlgpu_device.cpp
         backends/sdlgpu/sdlgpu_submitter.cpp
         backends/sdlgpu/sdlgpu_display.cpp

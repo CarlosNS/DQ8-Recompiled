@@ -1,15 +1,19 @@
-// Hands recorded command buffers to the GPU driver, from a thread of its own
-// where SDL allows it.
+// Tells SDL and the GPU driver the work the renderer noted down, from a thread
+// of its own where SDL allows it.
 #pragma once
+
+#include "gfx/backends/sdlgpu/sdlgpu_commands.h"
 
 #include <SDL3/SDL_gpu.h>
 
+#include <atomic>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
 namespace dq8::gfx {
 
@@ -20,8 +24,23 @@ struct GpuSubmissionFence {
     uint64_t submission = 0u;
 };
 
+// What one submission does. `early` goes before `main`, whatever the order they
+// were written in; then `released` is let go of, which SDL puts off until the
+// GPU has finished with it.
+struct GpuWork {
+    GpuCommands early, main;
+    std::vector<SDL_GPUTexture *> releasedTextures;
+    std::vector<SDL_GPUBuffer *> releasedBuffers;
+    std::vector<SDL_GPUTransferBuffer *> releasedTransferBuffers;
+    uint64_t serial = 0u;
+
+    bool empty() const { return early.empty() && main.empty(); }
+    void releaseAll(SDL_GPUDevice *device);
+};
+
 // Submitting a frame costs the TrimUI Smart Pro's driver some 30 ms of CPU
-// time, which the GS thread spends better on the next frame.
+// time, and recording it another 10 to 15, which the GS thread spends better on
+// the next frame.
 //
 // Submissions reach the driver in the order of the submit() calls. One thread
 // submits; any thread may wait for a fence.
@@ -35,11 +54,14 @@ public:
     // After the last submission has been made.
     void stop();
 
-    // Submits `first` and then `second`; either may be null. `fence`, when
-    // given, completes with the last of them, and has to stay where it is
-    // until settled. False (SDL_GetError): this submission, or one made by the
-    // thread since the last call, failed.
-    bool submit(SDL_GPUCommandBuffer *first, SDL_GPUCommandBuffer *second, GpuSubmissionFence *fence);
+    // Takes `work` and leaves an empty one there. `fence`, when given,
+    // completes with it, and has to stay where it is until settled. False
+    // (SDL_GetError): this submission, or one made by the thread since the last
+    // call, failed.
+    bool submit(GpuWork &work, GpuSubmissionFence *fence);
+    // The serial of the last work SDL has been told of: every later one may
+    // still be only noted down.
+    uint64_t recorded() const { return m_recorded.load(std::memory_order_acquire); }
     // Until the driver has everything submitted so far.
     void flush();
 
@@ -52,10 +74,10 @@ public:
 
 private:
     struct Job {
-        SDL_GPUCommandBuffer *first = nullptr, *second = nullptr;
+        GpuWork work;
         GpuSubmissionFence *fence = nullptr;
     };
-    bool perform(const Job &job);
+    bool perform(Job &job);
     void waitForRoom();
     void run();
     void waitMade(uint64_t submission);
@@ -65,6 +87,8 @@ private:
     std::mutex m_mutex;
     std::condition_variable m_queued, m_performed;
     std::deque<Job> m_jobs;
+    std::vector<GpuWork> m_spare; // done and emptied; they keep their memory
+    std::atomic<uint64_t> m_recorded{0u};
     uint64_t m_submitted = 0u; // by submit()
     uint64_t m_made = 0u;      // passed on to the driver
     std::string m_error;       // of a job whose submit() call had returned

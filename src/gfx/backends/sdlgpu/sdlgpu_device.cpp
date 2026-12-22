@@ -237,38 +237,25 @@ bool environmentSet(const char *name) {
     return value != nullptr && *value != '\0' && std::strcmp(value, "0") != 0;
 }
 
-// One staging buffer's size; larger uploads get a buffer of their own.
-constexpr uint32_t kStagingBytes = 4u * 1024u * 1024u;
-
 } // namespace
 
-SDL_GPUCommandBuffer *SdlGpuDevice::commands() {
-    if (!m_commands)
-        m_commands = SDL_AcquireGPUCommandBuffer(m_device);
-    return m_commands;
-}
-
-SDL_GPUCopyPass *SdlGpuDevice::earlyUploads() {
-    if (m_earlyPass)
-        return m_earlyPass;
-    if (!m_earlyCommands)
-        m_earlyCommands = SDL_AcquireGPUCommandBuffer(m_device);
-    if (m_earlyCommands)
-        m_earlyPass = SDL_BeginGPUCopyPass(m_earlyCommands);
-    return m_earlyPass;
+GpuCommands *SdlGpuDevice::earlyUploads() {
+    if (m_work.early.empty())
+        gpu::BeginCopyPass(&m_work.early);
+    return &m_work.early;
 }
 
 void SdlGpuDevice::limitNextPass(uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1) {
 #ifdef SDL_DQ8_GPU_EXTENSIONS // tools/portmaster/sdl3-offscreen-vulkan-display.patch
     static const bool whole = environmentSet("DQ8_GFX_WHOLE_PASSES");
-    if (whole || !m_commands)
+    if (whole)
         return;
     // Whole tiles: a partly covered one is loaded anyway.
     constexpr uint32_t kTile = 32u;
     const uint32_t left = x0 / kTile * kTile, top = y0 / kTile * kTile;
     const SDL_Rect area{int(left), int(top), int((x1 + kTile - 1u) / kTile * kTile - left),
                         int((y1 + kTile - 1u) / kTile * kTile - top)};
-    SDL_DQ8_SetNextRenderArea(m_commands, &area);
+    gpu::LimitArea(commands(), area);
 #else
     (void)x0, (void)y0, (void)x1, (void)y1;
 #endif
@@ -285,53 +272,48 @@ bool SdlGpuDevice::finishCommands(uint32_t work) {
 }
 
 bool SdlGpuDevice::submitCommands(GpuSubmissionFence *fence) {
-    if (m_earlyPass)
-        SDL_EndGPUCopyPass(m_earlyPass);
-    m_earlyPass = nullptr;
-    SDL_GPUCommandBuffer *early = m_earlyCommands, *main = m_commands;
-    m_earlyCommands = m_commands = nullptr;
+    if (!m_work.early.empty())
+        gpu::EndCopyPass(&m_work.early);
     m_operations = 0u;
     m_stagedBytes = 0u;
-    ++m_serial;
-    if (fence && !early && !main)
-        main = SDL_AcquireGPUCommandBuffer(m_device);
-    m_submissions += (early ? 1u : 0u) + (main ? 1u : 0u);
-    return m_submitter.submit(early, main, fence);
+    if (!m_work.empty() || fence)
+        ++m_submissions;
+    m_work.serial = m_serial++;
+    return m_submitter.submit(m_work, fence);
 }
 
-bool SdlGpuDevice::beginStaging(uint32_t bytes, Staging &staging) {
+bool SdlGpuDevice::reserve(UploadBuffers &from, uint32_t bytes, uint32_t alignment, Staging &staging) {
     staging = {};
-    SDL_GPUTransferBufferCreateInfo info{};
-    info.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
-    if (bytes > kStagingBytes) {
-        info.size = bytes;
-        staging.buffer = SDL_CreateGPUTransferBuffer(m_device, &info);
-        if (!staging.buffer)
-            return false;
-        staging.data = static_cast<uint8_t *>(SDL_MapGPUTransferBuffer(m_device, staging.buffer, false));
-    } else {
-        if (!m_staging) {
-            info.size = kStagingBytes;
-            m_staging = SDL_CreateGPUTransferBuffer(m_device, &info);
-            m_stagingOffset = 0u;
-            if (!m_staging)
+    auto &buffers = from.buffers;
+    uint32_t offset = (from.used + alignment - 1u) / alignment * alignment;
+    bool cycle = false;
+    if (from.current >= buffers.size() || offset + bytes > buffers[from.current].size) {
+        const uint64_t recorded = m_submitter.recorded();
+        const auto free = std::find_if(buffers.begin(), buffers.end(), [&](const UploadBuffers::Buffer &buffer) {
+            return buffer.size >= bytes && buffer.serial <= recorded;
+        });
+        from.current = size_t(free - buffers.begin());
+        cycle = free != buffers.end();
+        if (!cycle) {
+            SDL_GPUTransferBufferCreateInfo info{};
+            info.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
+            info.size = std::max(bytes, from.size);
+            SDL_GPUTransferBuffer *buffer = SDL_CreateGPUTransferBuffer(m_device, &info);
+            if (!buffer)
                 return false;
+            buffers.push_back({buffer, info.size, 0u});
         }
-        // Appended until full. Then the next cycle: SDL hands out storage the
-        // GPU has finished with, so recorded copies keep what they read.
-        const bool full = m_stagingOffset + bytes > kStagingBytes;
-        if (full)
-            m_stagingOffset = 0u;
-        staging.buffer = m_staging;
-        staging.offset = m_stagingOffset;
-        auto *mapped = static_cast<uint8_t *>(SDL_MapGPUTransferBuffer(m_device, m_staging, full));
-        staging.data = mapped ? mapped + staging.offset : nullptr;
-        m_stagingOffset += (bytes + 255u) & ~255u;
+        offset = 0u;
     }
+    auto &buffer = buffers[from.current];
+    auto *mapped = static_cast<uint8_t *>(SDL_MapGPUTransferBuffer(m_device, buffer.buffer, cycle));
+    if (!mapped)
+        return false;
+    buffer.serial = m_serial;
+    from.used = offset + bytes;
     m_stagedBytes += bytes;
-    if (!staging.data)
-        releaseStaging(staging);
-    return staging.data != nullptr;
+    staging = {buffer.buffer, offset, mapped + offset};
+    return true;
 }
 
 void SdlGpuDevice::endStaging(const Staging &staging) {
@@ -339,9 +321,28 @@ void SdlGpuDevice::endStaging(const Staging &staging) {
 }
 
 void SdlGpuDevice::releaseStaging(const Staging &staging) {
-    // SDL frees it once the copies recorded from it are done.
-    if (staging.buffer != m_staging)
-        SDL_ReleaseGPUTransferBuffer(m_device, staging.buffer);
+    noteUse(m_staging);
+    // One of an unusual size would sit there for good.
+    auto &buffers = m_staging.buffers;
+    const auto used = std::find_if(buffers.begin(), buffers.end(),
+                                   [&](const UploadBuffers::Buffer &buffer) { return buffer.buffer == staging.buffer; });
+    if (used == buffers.end() || used->size <= m_staging.size)
+        return;
+    release(used->buffer);
+    buffers.erase(used);
+    m_staging.current = buffers.size();
+}
+
+void SdlGpuDevice::noteUse(UploadBuffers &from) {
+    if (from.current < from.buffers.size())
+        from.buffers[from.current].serial = m_serial;
+}
+
+void SdlGpuDevice::releaseBuffers(UploadBuffers &from) {
+    for (const auto &buffer : from.buffers)
+        release(buffer.buffer);
+    from.buffers.clear();
+    from.current = from.used = 0u;
 }
 
 SDL_GPUShader *SdlGpuDevice::variantShader(uint32_t variant, uint32_t secondTarget, std::string &error) {
@@ -618,13 +619,14 @@ void SdlGpuDevice::destroy() {
     m_framebufferFetch = false;
     if (!m_device)
         return;
+    releaseIndex8();
+    releaseLocalCopy();
+    releaseBuffers(m_staging);
     submitCommands();
     m_submitter.stop();
+    m_work.releaseAll(m_device);
     if (m_framesToPipelineSave != 0u)
         savePipelineCache();
-    if (m_staging)
-        SDL_ReleaseGPUTransferBuffer(m_device, m_staging);
-    m_staging = nullptr;
     for (auto &[variant, shader] : m_variantShaders) {
         (void)variant;
         SDL_ReleaseGPUShader(m_device, shader);
@@ -651,8 +653,6 @@ void SdlGpuDevice::destroy() {
         SDL_ReleaseGPUGraphicsPipeline(m_device, m_displayPipeline);
     m_displayPipeline = nullptr;
     m_displayCompositionChecked = false;
-    releaseIndex8();
-    releaseLocalCopy();
     if (m_sampler)
         SDL_ReleaseGPUSampler(m_device, m_sampler);
     if (m_fragmentShader)
@@ -737,29 +737,21 @@ bool SdlGpuDevice::reinterpretColor(SDL_GPUTexture *source, SDL_GPUTexture *dest
         }
     }
 
-    SDL_GPUCommandBuffer *commands = this->commands();
-    if (!commands) {
-        error = std::string("SDL_AcquireGPUCommandBuffer(reinterpret): ") + SDL_GetError();
-        return false;
-    }
+    GpuCommands *commands = this->commands();
     SDL_GPUColorTargetInfo target{};
     target.texture = destination;
     target.load_op = SDL_GPU_LOADOP_DONT_CARE;
     target.store_op = SDL_GPU_STOREOP_STORE;
-    SDL_GPURenderPass *pass = SDL_BeginGPURenderPass(commands, &target, 1u, nullptr);
-    if (!pass) {
-        error = std::string("SDL_BeginGPURenderPass(reinterpret): ") + SDL_GetError();
-        return false;
-    }
-    SDL_BindGPUGraphicsPipeline(pass, m_reinterpretPipeline);
+    GpuCommands *pass = gpu::BeginRenderPass(commands, &target, 1u, nullptr);
+    gpu::BindGraphicsPipeline(pass, m_reinterpretPipeline);
     SDL_GPUViewport viewport{0.0f, 0.0f, float(scale.size(width)), float(scale.size(height)), 0.0f, 1.0f};
-    SDL_SetGPUViewport(pass, &viewport);
+    gpu::SetViewport(pass, &viewport);
     SDL_GPUTextureSamplerBinding binding{source, m_sampler};
-    SDL_BindGPUFragmentSamplers(pass, 0u, &binding, 1u);
+    gpu::BindFragmentSamplers(pass, 0u, &binding, 1u);
     const uint32_t control[4] = {uint32_t(destination16), scale.shaderCode(), 0u, 0u};
-    SDL_PushGPUFragmentUniformData(commands, 0u, control, sizeof(control));
-    SDL_DrawGPUPrimitives(pass, 3u, 1u, 0u, 0u);
-    SDL_EndGPURenderPass(pass);
+    gpu::PushFragmentUniformData(commands, 0u, control, sizeof(control));
+    gpu::DrawPrimitives(pass, 3u, 1u, 0u, 0u);
+    gpu::EndRenderPass(pass);
     if (!finishCommands()) {
         error = std::string("SDL_SubmitGPUCommandBuffer(reinterpret): ") + SDL_GetError();
         return false;
@@ -846,57 +838,49 @@ bool SdlGpuDevice::localCopy(SDL_GPUTexture *source, SDL_GPUTexture *destination
         error = std::string(what) + ": " + SDL_GetError();
         return false;
     };
-    // Cycled: a copy the GPU has not finished keeps the old contents.
-    void *mapped = SDL_MapGPUTransferBuffer(m_device, m_localCopyUpload, true);
-    if (!mapped)
-        return fail("SDL_MapGPUTransferBuffer(local copy)");
-    std::memcpy(mapped, mapping.data(), mapping.size() * sizeof(uint32_t));
-    SDL_UnmapGPUTransferBuffer(m_device, m_localCopyUpload);
+    Staging staging;
+    if (!beginStaging(static_cast<uint32_t>(mapping.size() * sizeof(uint32_t)), staging))
+        return fail("upload staging(local copy)");
+    std::memcpy(staging.data, mapping.data(), mapping.size() * sizeof(uint32_t));
+    endStaging(staging);
 
-    SDL_GPUCommandBuffer *commands = this->commands();
-    if (!commands)
-        return fail("SDL_AcquireGPUCommandBuffer(local copy)");
-    SDL_GPUCopyPass *copy = SDL_BeginGPUCopyPass(commands);
-    if (!copy) {
-        return fail("SDL_BeginGPUCopyPass(local copy)");
-    }
+    GpuCommands *commands = this->commands();
+    GpuCommands *copy = gpu::BeginCopyPass(commands);
     SDL_GPUTextureLocation from{};
     from.texture = destination;
     SDL_GPUTextureLocation to{};
     to.texture = m_localCopySnapshot;
-    SDL_CopyGPUTextureToTexture(copy, &from, &to, textureWidth, textureHeight, 1u, true);
-    const SDL_GPUTextureTransferInfo mappingFrom{m_localCopyUpload, 0u, static_cast<uint32_t>(box.w),
+    gpu::CopyTextureToTexture(copy, &from, &to, textureWidth, textureHeight, 1u, true);
+    const SDL_GPUTextureTransferInfo mappingFrom{staging.buffer, staging.offset, static_cast<uint32_t>(box.w),
                                                  static_cast<uint32_t>(box.h)};
     SDL_GPUTextureRegion mappingTo{};
     mappingTo.texture = m_localCopyMapping;
     mappingTo.w = static_cast<uint32_t>(box.w);
     mappingTo.h = static_cast<uint32_t>(box.h);
     mappingTo.d = 1u;
-    SDL_UploadToGPUTexture(copy, &mappingFrom, &mappingTo, true);
-    SDL_EndGPUCopyPass(copy);
+    gpu::UploadToTexture(copy, &mappingFrom, &mappingTo, true);
+    gpu::EndCopyPass(copy);
+    releaseStaging(staging);
 
     SDL_GPUColorTargetInfo target{};
     target.texture = destination;
     target.load_op = SDL_GPU_LOADOP_LOAD;
     target.store_op = SDL_GPU_STOREOP_STORE;
-    SDL_GPURenderPass *pass = SDL_BeginGPURenderPass(commands, &target, 1u, nullptr);
-    if (!pass) {
-        return fail("SDL_BeginGPURenderPass(local copy)");
-    }
-    SDL_BindGPUGraphicsPipeline(pass, m_localCopyPipeline);
+    GpuCommands *pass = gpu::BeginRenderPass(commands, &target, 1u, nullptr);
+    gpu::BindGraphicsPipeline(pass, m_localCopyPipeline);
     const SDL_GPUViewport viewport{float(scissor.x), float(scissor.y), float(scissor.w), float(scissor.h), 0.0f, 1.0f};
-    SDL_SetGPUViewport(pass, &viewport);
-    SDL_SetGPUScissor(pass, &scissor);
+    gpu::SetViewport(pass, &viewport);
+    gpu::SetScissor(pass, &scissor);
     const SDL_GPUTextureSamplerBinding bindings[3] = {
         {source == destination ? m_localCopySnapshot : source, m_sampler},
         {m_localCopySnapshot, m_sampler},
         {m_localCopyMapping, m_sampler},
     };
-    SDL_BindGPUFragmentSamplers(pass, 0u, bindings, 3u);
+    gpu::BindFragmentSamplers(pass, 0u, bindings, 3u);
     const uint32_t control[4] = {scale.shaderCode(), static_cast<uint32_t>(box.x), static_cast<uint32_t>(box.y), 0u};
-    SDL_PushGPUFragmentUniformData(commands, 0u, control, sizeof(control));
-    SDL_DrawGPUPrimitives(pass, 3u, 1u, 0u, 0u);
-    SDL_EndGPURenderPass(pass);
+    gpu::PushFragmentUniformData(commands, 0u, control, sizeof(control));
+    gpu::DrawPrimitives(pass, 3u, 1u, 0u, 0u);
+    gpu::EndRenderPass(pass);
     if (!finishCommands())
         return fail("SDL_SubmitGPUCommandBuffer(local copy)");
     return true;
@@ -908,7 +892,7 @@ bool SdlGpuDevice::reserveLocalCopy(uint32_t snapshotWidth, uint32_t snapshotHei
     // destination's own coordinates and the mapping at box-relative ones.
     if (m_localCopySnapshot &&
         (snapshotWidth > m_localCopySnapshotWidth || snapshotHeight > m_localCopySnapshotHeight)) {
-        SDL_ReleaseGPUTexture(m_device, m_localCopySnapshot);
+        release(m_localCopySnapshot);
         m_localCopySnapshot = nullptr;
     }
     if (!m_localCopySnapshot) {
@@ -930,10 +914,8 @@ bool SdlGpuDevice::reserveLocalCopy(uint32_t snapshotWidth, uint32_t snapshotHei
     }
     if (m_localCopyMapping &&
         (mappingWidth > m_localCopyMappingWidth || mappingHeight > m_localCopyMappingHeight)) {
-        SDL_ReleaseGPUTexture(m_device, m_localCopyMapping);
-        SDL_ReleaseGPUTransferBuffer(m_device, m_localCopyUpload);
+        release(m_localCopyMapping);
         m_localCopyMapping = nullptr;
-        m_localCopyUpload = nullptr;
     }
     if (!m_localCopyMapping) {
         m_localCopyMappingWidth = std::max(mappingWidth, m_localCopyMappingWidth);
@@ -947,12 +929,8 @@ bool SdlGpuDevice::reserveLocalCopy(uint32_t snapshotWidth, uint32_t snapshotHei
         info.num_levels = 1u;
         info.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER;
         m_localCopyMapping = SDL_CreateGPUTexture(m_device, &info);
-        SDL_GPUTransferBufferCreateInfo upload{};
-        upload.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
-        upload.size = m_localCopyMappingWidth * m_localCopyMappingHeight * 4u * sizeof(uint32_t);
-        m_localCopyUpload = SDL_CreateGPUTransferBuffer(m_device, &upload);
-        if (!m_localCopyMapping || !m_localCopyUpload) {
-            error = std::string("SDL_CreateGPU*(local copy mapping): ") + SDL_GetError();
+        if (!m_localCopyMapping) {
+            error = std::string("SDL_CreateGPUTexture(local copy mapping): ") + SDL_GetError();
             releaseLocalCopy();
             return false;
         }
@@ -962,13 +940,10 @@ bool SdlGpuDevice::reserveLocalCopy(uint32_t snapshotWidth, uint32_t snapshotHei
 
 void SdlGpuDevice::releaseLocalCopy() {
     if (m_localCopySnapshot)
-        SDL_ReleaseGPUTexture(m_device, m_localCopySnapshot);
+        release(m_localCopySnapshot);
     if (m_localCopyMapping)
-        SDL_ReleaseGPUTexture(m_device, m_localCopyMapping);
-    if (m_localCopyUpload)
-        SDL_ReleaseGPUTransferBuffer(m_device, m_localCopyUpload);
+        release(m_localCopyMapping);
     m_localCopySnapshot = m_localCopyMapping = nullptr;
-    m_localCopyUpload = nullptr;
     m_localCopySnapshotWidth = m_localCopySnapshotHeight = 0u;
     m_localCopyMappingWidth = m_localCopyMappingHeight = 0u;
 }
@@ -1047,11 +1022,7 @@ bool SdlGpuDevice::createIndex8(std::string &error) {
     texture.width = 128u;
     texture.height = 64u;
     m_index8Placement = SDL_CreateGPUTexture(m_device, &texture);
-    SDL_GPUTransferBufferCreateInfo buffer{};
-    buffer.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
-    buffer.size = 128u * 64u * 4u;
-    m_index8Upload = SDL_CreateGPUTransferBuffer(m_device, &buffer);
-    if (!m_index8Palette || !m_index8Placement || !m_index8Upload)
+    if (!m_index8Palette || !m_index8Placement)
         return fail("SDL_CreateGPU*(index8 resources)");
 
     // Where each byte of a PSMT8 page lives in the same page read as CT32.
@@ -1059,36 +1030,31 @@ bool SdlGpuDevice::createIndex8(std::string &error) {
     for (uint32_t y = 0u; y < 32u; ++y)
         for (uint32_t x = 0u; x < 64u; ++x)
             wordPixel[GSPSMCT32::addrPSMCT32(0u, 1u, x, y) >> 2u] = static_cast<uint16_t>(x | (y << 8u));
-    auto *mapped = static_cast<uint8_t *>(SDL_MapGPUTransferBuffer(m_device, m_index8Upload, false));
-    if (!mapped)
-        return fail("SDL_MapGPUTransferBuffer(index8 placement)");
+    Staging staging;
+    if (!beginStaging(128u * 64u * 4u, staging))
+        return fail("upload staging(index8 placement)");
     for (uint32_t y = 0u; y < 64u; ++y) {
         for (uint32_t x = 0u; x < 128u; ++x) {
             const uint32_t address = GSPSMT8::addrPSMT8(0u, 2u, x, y);
             const uint16_t pixel = wordPixel[address >> 2u];
-            uint8_t *out = mapped + (y * 128u + x) * 4u;
+            uint8_t *out = staging.data + (y * 128u + x) * 4u;
             out[0] = static_cast<uint8_t>(pixel & 0xffu);
             out[1] = static_cast<uint8_t>(pixel >> 8u);
             out[2] = static_cast<uint8_t>(address & 3u);
             out[3] = 0u;
         }
     }
-    SDL_UnmapGPUTransferBuffer(m_device, m_index8Upload);
-    SDL_GPUCommandBuffer *commands = this->commands();
-    if (!commands)
-        return fail("SDL_AcquireGPUCommandBuffer(index8 placement)");
-    SDL_GPUCopyPass *copy = SDL_BeginGPUCopyPass(commands);
-    if (!copy) {
-        return fail("SDL_BeginGPUCopyPass(index8 placement)");
-    }
-    const SDL_GPUTextureTransferInfo from{m_index8Upload, 0u, 128u, 64u};
+    endStaging(staging);
+    GpuCommands *commands = this->commands();
+    GpuCommands *copy = gpu::BeginCopyPass(commands);
+    const SDL_GPUTextureTransferInfo from{staging.buffer, staging.offset, 128u, 64u};
     SDL_GPUTextureRegion to{};
     to.texture = m_index8Placement;
     to.w = 128u;
     to.h = 64u;
     to.d = 1u;
-    SDL_UploadToGPUTexture(copy, &from, &to, false);
-    SDL_EndGPUCopyPass(copy);
+    gpu::UploadToTexture(copy, &from, &to, false);
+    gpu::EndCopyPass(copy);
     if (!finishCommands())
         return fail("SDL_SubmitGPUCommandBuffer(index8 placement)");
     return true;
@@ -1098,14 +1064,11 @@ void SdlGpuDevice::releaseIndex8() {
     if (m_index8Pipeline)
         SDL_ReleaseGPUGraphicsPipeline(m_device, m_index8Pipeline);
     if (m_index8Palette)
-        SDL_ReleaseGPUTexture(m_device, m_index8Palette);
+        release(m_index8Palette);
     if (m_index8Placement)
-        SDL_ReleaseGPUTexture(m_device, m_index8Placement);
-    if (m_index8Upload)
-        SDL_ReleaseGPUTransferBuffer(m_device, m_index8Upload);
+        release(m_index8Placement);
     m_index8Pipeline = nullptr;
     m_index8Palette = m_index8Placement = nullptr;
-    m_index8Upload = nullptr;
 }
 
 bool SdlGpuDevice::expandIndexed8(SDL_GPUTexture *target, const uint32_t *palette,
@@ -1115,54 +1078,41 @@ bool SdlGpuDevice::expandIndexed8(SDL_GPUTexture *target, const uint32_t *palett
     if (!m_index8Pipeline && !createIndex8(error))
         return false;
 
-    // The upload buffer cycles, so this palette cannot overwrite one still in flight.
-    void *mapped = SDL_MapGPUTransferBuffer(m_device, m_index8Upload, true);
-    if (!mapped) {
-        error = std::string("SDL_MapGPUTransferBuffer(index8 palette): ") + SDL_GetError();
+    Staging staging;
+    if (!beginStaging(256u * 4u, staging)) {
+        error = std::string("upload staging(index8 palette): ") + SDL_GetError();
         return false;
     }
-    std::memcpy(mapped, palette, 256u * 4u);
-    SDL_UnmapGPUTransferBuffer(m_device, m_index8Upload);
+    std::memcpy(staging.data, palette, 256u * 4u);
+    endStaging(staging);
 
-    SDL_GPUCommandBuffer *commands = this->commands();
-    if (!commands) {
-        error = std::string("SDL_AcquireGPUCommandBuffer(index8): ") + SDL_GetError();
-        return false;
-    }
-    SDL_GPUCopyPass *copy = SDL_BeginGPUCopyPass(commands);
-    if (!copy) {
-        error = std::string("SDL_BeginGPUCopyPass(index8 palette): ") + SDL_GetError();
-        return false;
-    }
-    const SDL_GPUTextureTransferInfo from{m_index8Upload, 0u, 256u, 1u};
+    GpuCommands *commands = this->commands();
+    GpuCommands *copy = gpu::BeginCopyPass(commands);
+    const SDL_GPUTextureTransferInfo from{staging.buffer, staging.offset, 256u, 1u};
     SDL_GPUTextureRegion to{};
     to.texture = m_index8Palette;
     to.w = 256u;
     to.h = 1u;
     to.d = 1u;
-    SDL_UploadToGPUTexture(copy, &from, &to, true);
-    SDL_EndGPUCopyPass(copy);
+    gpu::UploadToTexture(copy, &from, &to, true);
+    gpu::EndCopyPass(copy);
 
     const bool whole = region.x == 0 && region.y == 0 && uint32_t(region.w) >= width && uint32_t(region.h) >= height;
     SDL_GPUColorTargetInfo colorTarget{};
     colorTarget.texture = destination;
     colorTarget.load_op = whole ? SDL_GPU_LOADOP_DONT_CARE : SDL_GPU_LOADOP_LOAD;
     colorTarget.store_op = SDL_GPU_STOREOP_STORE;
-    SDL_GPURenderPass *pass = SDL_BeginGPURenderPass(commands, &colorTarget, 1u, nullptr);
-    if (!pass) {
-        error = std::string("SDL_BeginGPURenderPass(index8): ") + SDL_GetError();
-        return false;
-    }
-    SDL_BindGPUGraphicsPipeline(pass, m_index8Pipeline);
+    GpuCommands *pass = gpu::BeginRenderPass(commands, &colorTarget, 1u, nullptr);
+    gpu::BindGraphicsPipeline(pass, m_index8Pipeline);
     const SDL_GPUViewport viewport{0.0f, 0.0f, float(width), float(height), 0.0f, 1.0f};
-    SDL_SetGPUViewport(pass, &viewport);
-    SDL_SetGPUScissor(pass, &region);
+    gpu::SetViewport(pass, &viewport);
+    gpu::SetScissor(pass, &region);
     const SDL_GPUTextureSamplerBinding bindings[3] = {
         {target, m_sampler}, {m_index8Palette, m_sampler}, {m_index8Placement, m_sampler}};
-    SDL_BindGPUFragmentSamplers(pass, 0u, bindings, 3u);
-    SDL_PushGPUFragmentUniformData(commands, 0u, pages.data(), sizeof(uint32_t) * pages.size());
-    SDL_DrawGPUPrimitives(pass, 3u, 1u, 0u, 0u);
-    SDL_EndGPURenderPass(pass);
+    gpu::BindFragmentSamplers(pass, 0u, bindings, 3u);
+    gpu::PushFragmentUniformData(commands, 0u, pages.data(), sizeof(uint32_t) * pages.size());
+    gpu::DrawPrimitives(pass, 3u, 1u, 0u, 0u);
+    gpu::EndRenderPass(pass);
     if (!finishCommands()) {
         error = std::string("SDL_SubmitGPUCommandBuffer(index8): ") + SDL_GetError();
         return false;
@@ -1261,6 +1211,8 @@ bool SdlGpuDevice::downloadTexture(SDL_GPUTexture *texture, uint32_t width, uint
         return false;
     }
 
+    // After whatever drew the texture.
+    m_submitter.flush();
     SDL_GPUCommandBuffer *commands = SDL_AcquireGPUCommandBuffer(device);
     if (!commands) {
         error = std::string("SDL_AcquireGPUCommandBuffer(download): ") + SDL_GetError();
@@ -1286,8 +1238,6 @@ bool SdlGpuDevice::downloadTexture(SDL_GPUTexture *texture, uint32_t width, uint
     SDL_DownloadFromGPUTexture(copy, &region, &destination);
     SDL_EndGPUCopyPass(copy);
 
-    // After whatever drew the texture.
-    m_submitter.flush();
     SDL_GPUFence *fence = SDL_SubmitGPUCommandBufferAndAcquireFence(commands);
     if (!fence) {
         error = std::string("SDL_SubmitGPUCommandBufferAndAcquireFence(download): ") + SDL_GetError();

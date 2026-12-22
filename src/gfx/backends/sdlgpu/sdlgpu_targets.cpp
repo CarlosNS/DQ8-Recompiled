@@ -235,10 +235,10 @@ void GsTargetCache::reset() {
 
 void GsTargetCache::destroySurface(GsSurface &surface) {
     if (surface.texture && m_device.valid())
-        SDL_ReleaseGPUTexture(m_device.handle(), surface.texture);
+        m_device.release(surface.texture);
     surface.texture = nullptr;
     if (surface.otherTexture && m_device.valid())
-        SDL_ReleaseGPUTexture(m_device.handle(), surface.otherTexture);
+        m_device.release(surface.otherTexture);
     surface.otherTexture = nullptr;
 }
 
@@ -251,7 +251,7 @@ bool GsTargetCache::rescale(GsSurface &surface, GsScale scale, bool keepPixels, 
     const bool undefined = surface.undefined;
     SDL_GPUTexture *const kept = surface.otherScale == scale ? surface.otherTexture : nullptr;
     if (!kept && surface.otherTexture)
-        SDL_ReleaseGPUTexture(m_device.handle(), surface.otherTexture);
+        m_device.release(surface.otherTexture);
     const bool keptUndefined = !kept || surface.otherUndefined;
     surface.otherTexture = surface.texture;
     surface.otherScale = surface.scale;
@@ -269,11 +269,7 @@ bool GsTargetCache::rescale(GsSurface &surface, GsScale scale, bool keepPixels, 
 }
 
 bool GsTargetCache::fillFromOther(GsSurface &surface, std::string &error) {
-    SDL_GPUCommandBuffer *commands = m_device.commands();
-    if (!commands) {
-        error = std::string("SDL_AcquireGPUCommandBuffer(rescale): ") + SDL_GetError();
-        return false;
-    }
+    GpuCommands *commands = m_device.commands();
     SDL_GPUBlitInfo blit{};
     blit.source.texture = surface.otherTexture;
     blit.source.w = surface.otherScale.size(surface.width);
@@ -283,7 +279,7 @@ bool GsTargetCache::fillFromOther(GsSurface &surface, std::string &error) {
     blit.destination.h = surface.scale.size(surface.height);
     blit.load_op = SDL_GPU_LOADOP_DONT_CARE;
     blit.filter = SDL_GPU_FILTER_LINEAR;
-    SDL_BlitGPUTexture(commands, &blit);
+    gpu::BlitTexture(commands, &blit);
     if (!m_device.finishCommands()) {
         error = std::string("SDL_SubmitGPUCommandBuffer(rescale): ") + SDL_GetError();
         return false;
@@ -858,19 +854,9 @@ bool GsTargetCache::resolveSurfaces(const std::vector<GsSurface *> &surfaces,
         error = std::string("SDL_CreateGPUTransferBuffer(resolve batch): ") + SDL_GetError();
         return false;
     }
-    auto release = [&]() { SDL_ReleaseGPUTransferBuffer(device, download); };
-    SDL_GPUCommandBuffer *commands = m_device.commands();
-    if (!commands) {
-        error = std::string("SDL_AcquireGPUCommandBuffer(resolve batch): ") + SDL_GetError();
-        release();
-        return false;
-    }
-    SDL_GPUCopyPass *copy = SDL_BeginGPUCopyPass(commands);
-    if (!copy) {
-        error = std::string("SDL_BeginGPUCopyPass(resolve batch): ") + SDL_GetError();
-        release();
-        return false;
-    }
+    auto release = [&]() { m_device.release(download); };
+    GpuCommands *commands = m_device.commands();
+    GpuCommands *copy = gpu::BeginCopyPass(commands);
     uint32_t offset = 0u;
     for (auto *surface : surfaces) {
         const auto region = surface->gpuDirty;
@@ -886,10 +872,10 @@ bool GsTargetCache::resolveSurfaces(const std::vector<GsSurface *> &surfaces,
         destination.offset = offset;
         destination.pixels_per_row = source.w;
         destination.rows_per_layer = source.h;
-        SDL_DownloadFromGPUTexture(copy, &source, &destination);
+        gpu::DownloadFromTexture(copy, &source, &destination);
         offset += (source.w * source.h * 4u + 255u) & ~255u;
     }
-    SDL_EndGPUCopyPass(copy);
+    gpu::EndCopyPass(copy);
     GpuSubmissionFence fence;
     if (!m_device.submitCommands(&fence)) {
         error = std::string("SDL_SubmitGPUCommandBufferAndAcquireFence(resolve batch): ") + SDL_GetError();
@@ -1165,12 +1151,10 @@ bool GsTargetCache::importColorPages(GsSurface &surface,
         error = std::string(operation) + "(target page import): " + SDL_GetError();
         return false;
     };
-    SDL_GPUCopyPass *copy = nullptr;
+    GpuCommands *copy = nullptr;
     if (!copies) {
-        SDL_GPUCommandBuffer *commands = m_device.commands();
-        if (!commands) return fail("SDL_AcquireGPUCommandBuffer");
-        copy = SDL_BeginGPUCopyPass(commands);
-        if (!copy) return fail("SDL_BeginGPUCopyPass");
+        GpuCommands *commands = m_device.commands();
+        copy = gpu::BeginCopyPass(commands);
     }
     for (auto *source : sources) {
         const GsPageSet shared = source->ownedPages & surface.pages;
@@ -1219,11 +1203,11 @@ bool GsTargetCache::importColorPages(GsSurface &surface,
             to.texture = surface.texture;
             to.x = column * pageWidth;
             to.y = (dstPage / width) * pageHeight;
-            SDL_CopyGPUTextureToTexture(copy, &from, &to, columns * pageWidth, rows * pageHeight, 1u, false);
+            gpu::CopyTextureToTexture(copy, &from, &to, columns * pageWidth, rows * pageHeight, 1u, false);
         }
     }
     if (copy) {
-        SDL_EndGPUCopyPass(copy);
+        gpu::EndCopyPass(copy);
         if (!m_device.finishCommands()) return fail("SDL_SubmitGPUCommandBuffer");
     }
     for (auto *source : sources) {
@@ -1312,22 +1296,17 @@ bool GsTargetCache::downloadScaled(GsSurface &surface,
     if (!download) {
         error = std::string("SDL_CreateGPUTransferBuffer(resolve): ") + SDL_GetError();
         if (staging)
-            SDL_ReleaseGPUTexture(device, staging);
+            m_device.release(staging);
         return false;
     }
 
     auto release = [&]() {
-        SDL_ReleaseGPUTransferBuffer(device, download);
+        m_device.release(download);
         if (staging)
-            SDL_ReleaseGPUTexture(device, staging);
+            m_device.release(staging);
     };
 
-    SDL_GPUCommandBuffer *commands = m_device.commands();
-    if (!commands) {
-        error = std::string("SDL_AcquireGPUCommandBuffer(resolve): ") + SDL_GetError();
-        release();
-        return false;
-    }
+    GpuCommands *commands = m_device.commands();
 
     if (staging) {
         SDL_GPUBlitInfo blit{};
@@ -1341,15 +1320,10 @@ bool GsTargetCache::downloadScaled(GsSurface &surface,
         blit.destination.h = height;
         blit.load_op = SDL_GPU_LOADOP_DONT_CARE;
         blit.filter = SDL_GPU_FILTER_NEAREST;
-        SDL_BlitGPUTexture(commands, &blit);
+        gpu::BlitTexture(commands, &blit);
     }
 
-    SDL_GPUCopyPass *copy = SDL_BeginGPUCopyPass(commands);
-    if (!copy) {
-        error = std::string("SDL_BeginGPUCopyPass(resolve): ") + SDL_GetError();
-        release();
-        return false;
-    }
+    GpuCommands *copy = gpu::BeginCopyPass(commands);
     SDL_GPUTextureRegion source{};
     source.texture = native;
     source.x = sourceX;
@@ -1361,8 +1335,8 @@ bool GsTargetCache::downloadScaled(GsSurface &surface,
     destination.transfer_buffer = download;
     destination.pixels_per_row = width;
     destination.rows_per_layer = height;
-    SDL_DownloadFromGPUTexture(copy, &source, &destination);
-    SDL_EndGPUCopyPass(copy);
+    gpu::DownloadFromTexture(copy, &source, &destination);
+    gpu::EndCopyPass(copy);
 
     GpuSubmissionFence fence;
     if (!m_device.submitCommands(&fence)) {
@@ -1457,12 +1431,8 @@ bool GsTargetCache::applyCpuPatches(GsSurface &surface, std::string &error) {
         offset += patchBytes(region);
     }
     m_device.endStaging(staging);
-    SDL_GPUCommandBuffer *commands = m_device.commands();
-    if (!commands) return fail("SDL_AcquireGPUCommandBuffer");
-    SDL_GPUCopyPass *copy = SDL_BeginGPUCopyPass(commands);
-    if (!copy) {
-        return fail("SDL_BeginGPUCopyPass");
-    }
+    GpuCommands *commands = m_device.commands();
+    GpuCommands *copy = gpu::BeginCopyPass(commands);
     offset = 0u;
     uint64_t pixels = 0u;
     for (const auto &region : surface.cpuPatches) {
@@ -1481,12 +1451,12 @@ bool GsTargetCache::applyCpuPatches(GsSurface &surface, std::string &error) {
             destination.w = to.width();
             destination.h = to.height();
             destination.d = 1u;
-            SDL_UploadToGPUTexture(copy, &source, &destination, false);
+            gpu::UploadToTexture(copy, &source, &destination, false);
         }
         pixels += uint64_t(region.width()) * region.height();
         offset += patchBytes(region);
     }
-    SDL_EndGPUCopyPass(copy);
+    gpu::EndCopyPass(copy);
     m_device.releaseStaging(staging);
     if (!m_device.finishCommands()) return fail("SDL_SubmitGPUCommandBuffer");
     traceSurface("cpu-patch", surface, pixels);
@@ -1557,7 +1527,7 @@ bool GsTargetCache::uploadNative(GsSurface &surface,
 
     auto release = [&]() {
         if (native)
-            SDL_ReleaseGPUTexture(device, native);
+            m_device.release(native);
     };
 
     SdlGpuDevice::Staging staging;
@@ -1569,18 +1539,8 @@ bool GsTargetCache::uploadNative(GsSurface &surface,
     std::memcpy(staging.data, data, bytes);
     m_device.endStaging(staging);
 
-    SDL_GPUCommandBuffer *commands = m_device.commands();
-    if (!commands) {
-        error = std::string("SDL_AcquireGPUCommandBuffer(refresh): ") + SDL_GetError();
-        release();
-        return false;
-    }
-    SDL_GPUCopyPass *copy = SDL_BeginGPUCopyPass(commands);
-    if (!copy) {
-        error = std::string("SDL_BeginGPUCopyPass(refresh): ") + SDL_GetError();
-        release();
-        return false;
-    }
+    GpuCommands *commands = m_device.commands();
+    GpuCommands *copy = gpu::BeginCopyPass(commands);
     SDL_GPUTextureTransferInfo source{};
     source.transfer_buffer = staging.buffer;
     source.offset = staging.offset;
@@ -1593,8 +1553,8 @@ bool GsTargetCache::uploadNative(GsSurface &surface,
     destination.w = width;
     destination.h = height;
     destination.d = 1u;
-    SDL_UploadToGPUTexture(copy, &source, &destination, false);
-    SDL_EndGPUCopyPass(copy);
+    gpu::UploadToTexture(copy, &source, &destination, false);
+    gpu::EndCopyPass(copy);
     m_device.releaseStaging(staging);
 
     if (native) {
@@ -1610,7 +1570,7 @@ bool GsTargetCache::uploadNative(GsSurface &surface,
         // A partial refresh must preserve the other target pixels.
         blit.load_op = SDL_GPU_LOADOP_LOAD;
         blit.filter = SDL_GPU_FILTER_NEAREST;
-        SDL_BlitGPUTexture(commands, &blit);
+        gpu::BlitTexture(commands, &blit);
     }
 
     const bool submitted = m_device.finishCommands();

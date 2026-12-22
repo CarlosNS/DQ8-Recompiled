@@ -191,28 +191,20 @@ bool SdlGpuDevice::drawDisplay(SDL_GPUTexture *circuit1, SDL_GPUTexture *circuit
                                SDL_GPUTexture *destination, uint32_t width, uint32_t height,
                                const GsDisplayUniforms &uniforms, GpuSubmissionFence &completed,
                                std::string &error) {
-    SDL_GPUCommandBuffer *commands = this->commands();
-    if (!commands) {
-        error = std::string("SDL_AcquireGPUCommandBuffer(display): ") + SDL_GetError();
-        return false;
-    }
+    GpuCommands *commands = this->commands();
     SDL_GPUColorTargetInfo target{};
     target.texture = destination;
     target.load_op = SDL_GPU_LOADOP_DONT_CARE;
     target.store_op = SDL_GPU_STOREOP_STORE;
-    SDL_GPURenderPass *pass = SDL_BeginGPURenderPass(commands, &target, 1u, nullptr);
-    if (!pass) {
-        error = std::string("SDL_BeginGPURenderPass(display): ") + SDL_GetError();
-        return false;
-    }
-    SDL_BindGPUGraphicsPipeline(pass, m_displayPipeline);
+    GpuCommands *pass = gpu::BeginRenderPass(commands, &target, 1u, nullptr);
+    gpu::BindGraphicsPipeline(pass, m_displayPipeline);
     const SDL_GPUViewport viewport{0.0f, 0.0f, float(width), float(height), 0.0f, 1.0f};
-    SDL_SetGPUViewport(pass, &viewport);
+    gpu::SetViewport(pass, &viewport);
     const SDL_GPUTextureSamplerBinding bindings[] = {{circuit1, m_sampler}, {circuit2, m_sampler}};
-    SDL_BindGPUFragmentSamplers(pass, 0u, bindings, 2u);
-    SDL_PushGPUFragmentUniformData(commands, 0u, &uniforms, sizeof(uniforms));
-    SDL_DrawGPUPrimitives(pass, 3u, 1u, 0u, 0u);
-    SDL_EndGPURenderPass(pass);
+    gpu::BindFragmentSamplers(pass, 0u, bindings, 2u);
+    gpu::PushFragmentUniformData(commands, 0u, &uniforms, sizeof(uniforms));
+    gpu::DrawPrimitives(pass, 3u, 1u, 0u, 0u);
+    gpu::EndRenderPass(pass);
     if (!submitCommands(&completed)) {
         error = std::string("SDL_SubmitGPUCommandBufferAndAcquireFence(display): ") + SDL_GetError();
         return false;
@@ -247,15 +239,15 @@ bool SdlGpuDevice::testDisplayComposition(std::string &detail) {
     uploadInfo.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
     uploadInfo.size = sizeof(pixels1) + sizeof(pixels2);
     SDL_GPUTransferBuffer *upload = SDL_CreateGPUTransferBuffer(m_device, &uploadInfo);
-    const auto release = [&] {
-        if (upload) SDL_ReleaseGPUTransferBuffer(m_device, upload);
-        if (circuit1) SDL_ReleaseGPUTexture(m_device, circuit1);
-        if (circuit2) SDL_ReleaseGPUTexture(m_device, circuit2);
-        if (destination) SDL_ReleaseGPUTexture(m_device, destination);
+    const auto releaseAll = [&] {
+        if (upload) release(upload);
+        if (circuit1) release(circuit1);
+        if (circuit2) release(circuit2);
+        if (destination) release(destination);
     };
     if (!circuit1 || !circuit2 || !destination || !upload) {
         detail = std::string("test resources: ") + SDL_GetError();
-        release();
+        releaseAll();
         return false;
     }
     if (void *mapped = SDL_MapGPUTransferBuffer(m_device, upload, false)) {
@@ -264,16 +256,11 @@ bool SdlGpuDevice::testDisplayComposition(std::string &detail) {
         SDL_UnmapGPUTransferBuffer(m_device, upload);
     } else {
         detail = std::string("SDL_MapGPUTransferBuffer: ") + SDL_GetError();
-        release();
+        releaseAll();
         return false;
     }
-    SDL_GPUCommandBuffer *commands = this->commands();
-    SDL_GPUCopyPass *copy = commands ? SDL_BeginGPUCopyPass(commands) : nullptr;
-    if (!copy) {
-        detail = std::string("upload pass: ") + SDL_GetError();
-        release();
-        return false;
-    }
+    GpuCommands *commands = this->commands();
+    GpuCommands *copy = gpu::BeginCopyPass(commands);
     for (uint32_t which = 0u; which < 2u; ++which) {
         SDL_GPUTextureTransferInfo source{};
         source.transfer_buffer = upload;
@@ -285,9 +272,9 @@ bool SdlGpuDevice::testDisplayComposition(std::string &detail) {
         region.w = kTestWidth;
         region.h = kTestHeight;
         region.d = 1u;
-        SDL_UploadToGPUTexture(copy, &source, &region, false);
+        gpu::UploadToTexture(copy, &source, &region, false);
     }
-    SDL_EndGPUCopyPass(copy);
+    gpu::EndCopyPass(copy);
     finishCommands();
 
     GsDisplayUniforms uniforms{};
@@ -300,17 +287,17 @@ bool SdlGpuDevice::testDisplayComposition(std::string &detail) {
     std::string error;
     if (!drawDisplay(circuit1, circuit2, destination, kTestWidth, kTestHeight, uniforms, fence, error)) {
         detail = error;
-        release();
+        releaseAll();
         return false;
     }
     m_submitter.settle(fence);
     std::vector<uint8_t> result;
     if (!downloadTexture(destination, kTestWidth, kTestHeight, result, error)) {
         detail = error;
-        release();
+        releaseAll();
         return false;
     }
-    release();
+    releaseAll();
     for (uint32_t i = 0u; i < kTestWidth * kTestHeight; ++i) {
         uint32_t got = 0u;
         std::memcpy(&got, result.data() + i * 4u, 4u);
