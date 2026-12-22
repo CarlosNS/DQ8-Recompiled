@@ -19,6 +19,7 @@
 #include <vector>
 
 struct ImGuiContext;
+struct ImTextureData;
 
 namespace dq8::ui {
 
@@ -30,6 +31,17 @@ inline bool saveImage(SDL_Surface *surface, const char *path) { return SDL_SaveP
 inline constexpr const char *kImageExtension = ".bmp";
 inline bool saveImage(SDL_Surface *surface, const char *path) { return SDL_SaveBMP(surface, path); }
 #endif
+
+// A save slot as the menu shows it.
+struct SlotView {
+    static constexpr int kCount = 6;
+    static constexpr int kWidth = 160, kHeight = 120;
+    bool used = false;
+    bool loadable = false;
+    std::string date;
+    std::string played;
+    std::vector<uint8_t> rgba; // kWidth x kHeight, or empty
+};
 
 // What the menu can ask of the game around it. A control whose function is
 // empty is not shown.
@@ -49,9 +61,16 @@ struct HostServices {
     std::function<void(const char *key, const std::string &value)> saveGameSetting;
     // Changes the game's shadows from its next picture on.
     std::function<void(Shadows)> setShadows;
+    // The save slots, counted from 0. Saving takes the game's picture and
+    // happens as the game runs on; slotOutcome() says once how it went.
+    // loadSlot() ends the game to start it again from the slot, or is false.
+    std::function<SlotView(int)> readSlot;
+    std::function<void(int, const uint8_t *rgba, int width, int height)> saveSlot;
+    std::function<bool(int)> loadSlot;
+    std::function<const char *()> slotOutcome;
 };
 
-enum class SettingsPage : uint8_t { Display, Sound, Controls, Interface, Count };
+enum class SettingsPage : uint8_t { Saves, Display, Sound, Controls, Interface, Count };
 
 class Overlay final : public gfx::SdlGpuOverlay {
 public:
@@ -86,6 +105,8 @@ public:
     // Waits for the next key or controller input and binds it.
     void beginBindingCapture(gfx::PadInput input, bool keyboard, int slot);
     void takeScreenshot(bool withMenu);
+    void saveSlot(int slot);
+    void loadSlot(int slot);
     std::string screenshotFolder() const;
 
 private:
@@ -130,6 +151,8 @@ private:
     void drawMenuBar();
     void drawStatus();
     void drawSettingsWindow();
+    void drawSavesPage();
+    void refreshSlots();
     void drawDisplayPage();
     void drawSoundPage();
     void drawControlsPage();
@@ -178,7 +201,12 @@ private:
     bool m_menuOpen = false;
     bool m_settingsOpen = false;
     bool m_focusSettings = false;
-    SettingsPage m_page = SettingsPage::Display;
+    SettingsPage m_page = SettingsPage::Saves;
+    std::array<SlotView, SlotView::kCount> m_slots;
+    bool m_slotsStale = true;
+    int m_askSave = -1; // the slot whose button waits for a second press
+    int m_askLoad = -1;
+    std::unique_ptr<ImTextureData> m_slotPictures; // one under another
     bool m_aboutOpen = false;
     bool m_shortcutsOpen = false;
     bool m_statsOpen = false;

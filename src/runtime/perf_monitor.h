@@ -21,6 +21,8 @@ namespace dq8::perf
 //                          title...), with the longest time a picture stayed
 //   DQ8_EXIT_AT_VSYNC=<n>  write the reports and quit when the guest reaches
 //                          this vsync: every device measures the same stretch
+//                          (either number as "+50" counts from the state the
+//                          game was loaded from)
 //   DQ8_EXIT_AFTER=<secs>  write the reports and quit after this long anyway
 //
 // Linux only; on other systems these variables are ignored.

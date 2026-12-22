@@ -21,6 +21,9 @@
 # loads bench/states/forest.sav and takes what to measure from forest.conf next
 # to it. tools/perf/make_bench_states.sh makes both files on a PC. They hold
 # the game's memory: never share them.
+# "2:slot=1" does the same with what was saved in slot 1 of the game's own menu
+# (Select + Y), four seconds from there unless ports/dq8/states/slot1.conf says
+# otherwise.
 # Your saves are not touched: it runs on a copy of a memory card, the one in
 # ports/dq8/bench/mc0-prologue if present (so every device loads the same log),
 # else yours.
@@ -161,7 +164,8 @@ SUMMARY=""
 # forest, after the prologue; needs the prologue card), "boot" for the logos,
 # the opening movie and the title, "menu" for the adventure log screen (it
 # needs the card too), "state=NAME" for a scene of bench/states ("save" with it also saves
-# bench/states/console.sav at the start of the stretch, to time that), a frame skip ("2:auto", "2:1", "2:skip=auto"),
+# bench/states/console.sav at the start of the stretch, to time that), "slot=N" for slot N of the game's menu,
+# a frame skip ("2:auto", "2:1", "2:skip=auto"),
 # "pin=N" to give the game thread CPU N to itself (PS2X_GAME_CPU) and
 # "nice=N" for its priority (PS2X_GAME_NICE) and "audio" to record what the
 # game played (audio.raw, 48 kHz stereo s16), "nocache" to answer the music
@@ -178,7 +182,7 @@ EXTRANAMES=""
 for VARIANT in ${DQ8_BENCH_THREADS:-$DQ8_GS_THREADS}; do
   RUNINDEX=$((RUNINDEX + 1))
   THREADS="${VARIANT%%:*}"
-  SKIP=""; PIN=""; NICE=""; AUDIO=""; NOCACHE=""; PLACE=""; GPU=""; NODRAW=""; GEO=""; SCALE=""; STATE=""; SAVE=""; SHADOWS=""
+  SKIP=""; PIN=""; NICE=""; AUDIO=""; NOCACHE=""; PLACE=""; GPU=""; NODRAW=""; GEO=""; SCALE=""; STATE=""; SLOT=""; SAVE=""; SHADOWS=""
   for NAME in $EXTRANAMES; do unset "$NAME"; done
   EXTRANAMES=""; EXTRAS=""
   REST=""
@@ -193,7 +197,8 @@ for VARIANT in ${DQ8_BENCH_THREADS:-$DQ8_GS_THREADS}; do
       audio) AUDIO=1 ;;
       nocache) NOCACHE=1 ;;
       ingame|boot|menu) PLACE="$OPT" ;;
-      state=*) STATE="${OPT#state=}"; PLACE="" ;;
+      state=*) STATE="${OPT#state=}"; SLOT=""; PLACE="" ;;
+      slot=*) SLOT="${OPT#slot=}"; STATE="slot$SLOT"; PLACE="" ;;
       save) SAVE=1 ;;
       gpu) GPU=1 ;;
       nodraw) NODRAW=1 ;;
@@ -207,6 +212,8 @@ for VARIANT in ${DQ8_BENCH_THREADS:-$DQ8_GS_THREADS}; do
       *) SKIP="$OPT" ;;
     esac
   done
+  # "save" times a scene's state; a slot stays as the player left it.
+  [ -n "$SLOT" ] && SAVE=""
   RUNSCENE="$SCENE"
   # Without an adventure log only the boot is left to choose.
   if [ "$PLACE" = boot ] || [ "$SCENE" = prologue ]; then RUNSCENE="${PLACE:-$SCENE}"; fi
@@ -231,14 +238,22 @@ for VARIANT in ${DQ8_BENCH_THREADS:-$DQ8_GS_THREADS}; do
   if [ -n "$STATE" ]; then
     # The game's clock goes on from the state's, so the .conf counts the same
     # vsyncs as a run that started with the console.
-    STATEFILE="$GAMEDIR/bench/states/$STATE"
+    STATES="bench/states"
+    NEEDS=" and $STATE.conf with FROM and TO"
     FROM=""; TO=""; PRESSES=""; STAGES=""
+    if [ -n "$SLOT" ]; then
+      # "+N": vsyncs since the state, after a second to settle.
+      STATES="states"
+      NEEDS=""
+      FROM="+50"; TO="+250"
+    fi
+    STATEFILE="$GAMEDIR/$STATES/$STATE"
     if [ -f "$STATEFILE.sav" ] && [ -f "$STATEFILE.conf" ]; then . "$STATEFILE.conf"; fi
-    if [ -z "$FROM" ] || [ -z "$TO" ]; then
-      echo "Skipped $VARIANT: it needs bench/states/$STATE.sav and $STATE.conf with FROM and TO."
+    if [ ! -f "$STATEFILE.sav" ] || [ -z "$FROM" ] || [ -z "$TO" ]; then
+      echo "Skipped $VARIANT: it needs $STATES/$STATE.sav$NEEDS."
       SUMMARY="$SUMMARY
 == $LABEL
-skipped: no bench/states/$STATE.sav with its .conf"
+skipped: no $STATES/$STATE.sav$NEEDS"
       continue
     fi
     STATEARG="$STATEFILE.sav"

@@ -85,9 +85,9 @@ void Overlay::runStep(const ScriptStep &step, uint64_t frame) {
     const bool on = first != "off";
     std::fprintf(stderr, "[ui] script frame %llu, %.1f s: %s %s\n", static_cast<unsigned long long>(frame),
                  now() - m_scriptStart, command.c_str(), joined(step.arguments).c_str());
-    static constexpr const char *kPages[] = {"display", "sound", "controls", "interface"};
-    static constexpr SettingsPage kPageValues[] = {SettingsPage::Display, SettingsPage::Sound, SettingsPage::Controls,
-                                                   SettingsPage::Interface};
+    static constexpr const char *kPages[] = {"saves", "display", "sound", "controls", "interface"};
+    static constexpr SettingsPage kPageValues[] = {SettingsPage::Saves, SettingsPage::Display, SettingsPage::Sound,
+                                                   SettingsPage::Controls, SettingsPage::Interface};
     static constexpr const char *kAspects[] = {"auto", "4:3", "16:9", "native", "stretch"};
     static constexpr gfx::SdlGpuAspect kAspectValues[] = {gfx::SdlGpuAspect::Auto, gfx::SdlGpuAspect::Standard,
                                                           gfx::SdlGpuAspect::Wide, gfx::SdlGpuAspect::Native,
@@ -154,6 +154,9 @@ void Overlay::runStep(const ScriptStep &step, uint64_t frame) {
         }
     } else if (command == "screenshot") {
         takeScreenshot(first == "menu");
+    } else if (command == "save" || command == "load") {
+        const int slot = std::clamp(std::atoi(first.c_str()), 1, SlotView::kCount) - 1;
+        command == "save" ? saveSlot(slot) : loadSlot(slot);
     } else if (command == "notify") {
         notify(joined(step.arguments));
     } else if (command == "quit") {
