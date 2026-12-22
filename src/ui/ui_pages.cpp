@@ -19,8 +19,8 @@ namespace {
 using gfx::PadInput;
 
 constexpr const char *kTimes = "\xC3\x97"; // U+00D7, spelled out for compilers without /utf-8
-constexpr const char *kPageNames[] = {"Display", "Sound", "Controls", "Interface"};
-constexpr Icon kPageIcons[] = {Icon::Display, Icon::Sound, Icon::Controls, Icon::Interface};
+constexpr const char *kPageNames[] = {"Save slots", "Display", "Sound", "Controls", "Interface"};
+constexpr Icon kPageIcons[] = {Icon::Disc, Icon::Display, Icon::Sound, Icon::Controls, Icon::Interface};
 constexpr const char *kProjectUrl = "https://github.com/Sinan-Karakaya/DQ8-Recompiled";
 constexpr const char *kIssuesUrl = "https://github.com/Sinan-Karakaya/DQ8-Recompiled/issues";
 
@@ -150,6 +150,7 @@ void Overlay::drawSettingsWindow() {
         ImGui::PushItemWidth(-em(0.6f));
         ImGui::Indent(em(0.1f));
         switch (m_page) {
+        case SettingsPage::Saves: drawSavesPage(); break;
         case SettingsPage::Display: drawDisplayPage(); break;
         case SettingsPage::Sound: drawSoundPage(); break;
         case SettingsPage::Controls: drawControlsPage(); break;
@@ -172,6 +173,93 @@ void Overlay::drawSettingsWindow() {
     }
     ImGui::End();
     ImGui::PopStyleVar();
+}
+
+void Overlay::refreshSlots() {
+    if (!m_slotsStale)
+        return;
+    m_slotsStale = false;
+    constexpr int kRowBytes = SlotView::kWidth * 4, kSlotBytes = kRowBytes * SlotView::kHeight;
+    if (!m_slotPictures) {
+        m_slotPictures = std::make_unique<ImTextureData>();
+        m_slotPictures->Create(ImTextureFormat_RGBA32, SlotView::kWidth, SlotView::kHeight * SlotView::kCount);
+        ImGui::RegisterUserTexture(m_slotPictures.get());
+    }
+    for (int slot = 0; slot < SlotView::kCount; ++slot) {
+        m_slots[slot] = m_host.readSlot(slot);
+        unsigned char *pixels = static_cast<unsigned char *>(m_slotPictures->GetPixels()) + slot * kSlotBytes;
+        if (m_slots[slot].rgba.size() == static_cast<size_t>(kSlotBytes))
+            std::copy(m_slots[slot].rgba.begin(), m_slots[slot].rgba.end(), pixels);
+        else
+            std::fill_n(pixels, kSlotBytes, static_cast<unsigned char>(0));
+        m_slots[slot].rgba = {};
+    }
+    if (m_slotPictures->Status == ImTextureStatus_OK) {
+        const ImTextureRect all{0, 0, static_cast<unsigned short>(m_slotPictures->Width),
+                                static_cast<unsigned short>(m_slotPictures->Height)};
+        m_slotPictures->UpdateRect = all;
+        m_slotPictures->Updates.resize(0);
+        m_slotPictures->Updates.push_back(all);
+        m_slotPictures->Status = ImTextureStatus_WantUpdates;
+    }
+}
+
+void Overlay::drawSavesPage() {
+    if (!m_host.readSlot) {
+        mutedText("Saving at any point is not available in this build.");
+        return;
+    }
+    refreshSlots();
+    sectionHeader("Save slots");
+    mutedText("The game exactly as it is now. Your adventure logs are apart from these.");
+    const ImVec2 picture(em(5.6f), em(4.2f));
+    for (int slot = 0; slot < SlotView::kCount; ++slot) {
+        const SlotView &view = m_slots[slot];
+        ImGui::PushID(slot);
+        const ImVec2 at = ImGui::GetCursorScreenPos();
+        ImDrawList *list = ImGui::GetWindowDrawList();
+        const ImVec2 corner(at.x + picture.x, at.y + picture.y);
+        list->AddRectFilled(at, corner, IM_COL32(0, 0, 0, 120));
+        if (view.loadable)
+            list->AddImage(m_slotPictures->GetTexRef(), at, corner,
+                           ImVec2(0.0f, static_cast<float>(slot) / SlotView::kCount),
+                           ImVec2(1.0f, static_cast<float>(slot + 1) / SlotView::kCount));
+        list->AddRect(at, corner, IM_COL32(255, 255, 255, 60));
+        ImGui::Dummy(picture);
+        ImGui::SameLine(0.0f, em(0.8f));
+        ImGui::BeginGroup();
+        ImGui::Text("Slot %d", slot + 1);
+        ImGui::SameLine(0.0f, em(0.8f));
+        if (!view.used)
+            mutedText("Empty");
+        else if (!view.loadable)
+            mutedText("Damaged, or saved by another version");
+        else
+            mutedText("%s    %s", view.date.c_str(), view.played.c_str());
+        const bool asking = m_askSave == slot;
+        if (iconButton(asking ? "Press again to replace it" : "Save here", Icon::Disc, asking)) {
+            if (view.used && !asking) {
+                m_askSave = slot;
+                m_askLoad = -1;
+            } else {
+                m_askSave = -1;
+                saveSlot(slot);
+            }
+        }
+        if (view.loadable) {
+            ImGui::SameLine(0.0f, em(0.6f));
+            const bool sure = m_askLoad == slot;
+            if (iconButton(sure ? "Unsaved progress is lost: press again" : "Load", Icon::Play, sure)) {
+                m_askLoad = sure ? -1 : slot;
+                m_askSave = -1;
+                if (sure)
+                    loadSlot(slot);
+            }
+        }
+        ImGui::EndGroup();
+        ImGui::PopID();
+        ImGui::Dummy(ImVec2(0.0f, em(0.15f)));
+    }
 }
 
 void Overlay::drawDisplayPage() {

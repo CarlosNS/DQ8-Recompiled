@@ -799,6 +799,14 @@ double envNumber(const char *name, double fallback)
     return parsed > 0.0 ? parsed : fallback;
 }
 
+// "+50": 50 vsyncs after the state the game starts from.
+uint64_t envVsync(const char *name)
+{
+    const uint64_t vsync = static_cast<uint64_t>(envNumber(name, 0.0));
+    const std::string text = envString(name);
+    return !text.empty() && text.front() == '+' ? ps2x::save::loadedVSync() + vsync : vsync;
+}
+
 void logSystemInfo()
 {
     const std::string governor = readFirstLine("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor");
@@ -819,8 +827,8 @@ void start(PS2Runtime &runtime)
     config.exitAfter = envNumber("DQ8_EXIT_AFTER", 0.0);
     config.profileHz = static_cast<unsigned>(std::clamp(envNumber("DQ8_PROFILE_HZ", 1000.0), 10.0, 10000.0));
     config.vblankHz = envNumber("PS2X_VBLANK_HZ", ps2x::videoFieldRate().pal ? 50.0 : 60.0);
-    config.measureFromVsync = static_cast<uint64_t>(envNumber("DQ8_MEASURE_FROM_VSYNC", 0.0));
-    config.exitAtVsync = static_cast<uint64_t>(envNumber("DQ8_EXIT_AT_VSYNC", 0.0));
+    config.measureFromVsync = envVsync("DQ8_MEASURE_FROM_VSYNC");
+    config.exitAtVsync = envVsync("DQ8_EXIT_AT_VSYNC");
     config.stages = envString("DQ8_PERF_STAGES");
     if (config.perfLogPath.empty() && config.profilePath.empty() && config.exitAfter <= 0.0 &&
         config.exitAtVsync == 0u)
