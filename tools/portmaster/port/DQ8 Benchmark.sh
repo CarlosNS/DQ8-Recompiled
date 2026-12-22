@@ -46,7 +46,21 @@ get_controls
 
 GAMEDIR="/$directory/ports/dq8"
 cd "$GAMEDIR" || exit 1
-OUT="$GAMEDIR/bench/$(date +%Y%m%d-%H%M%S)"
+# While it runs, everything is written to memory and copied to the card at the
+# end. On Knulli (Linux 4.9, exFAT through FUSE) opening a file of the card can
+# deadlock the program that serves it, and the console with it: rare, but this
+# script used to open thousands. DQ8_BENCH_ON_CARD=1 (bench/env.sh) writes to
+# the card as it goes, to keep the last seconds before a crash.
+[ -f "$GAMEDIR/bench/env.sh" ] && grep -q '^ *\(export \)\?DQ8_BENCH_ON_CARD=1' "$GAMEDIR/bench/env.sh" && DQ8_BENCH_ON_CARD=1
+KEEP="$GAMEDIR/bench/$(date +%Y%m%d-%H%M%S)"
+WORK=/tmp/dq8-bench
+rm -rf "$WORK"
+if [ "${DQ8_BENCH_ON_CARD:-0}" = 1 ] || ! mkdir -p "$WORK"; then
+  WORK="$GAMEDIR/bench"
+  OUT="$KEEP"
+else
+  OUT="$WORK/${KEEP##*/}"
+fi
 mkdir -p "$OUT/shots"
 exec > >(tee "$OUT/log.txt") 2>&1
 
@@ -102,8 +116,8 @@ fi
 
 # A fresh copy of the memory card every run. Scripted presses are timed in
 # guest frames, so they land at the same point of the game on any device.
-rm -rf "$GAMEDIR/bench/mc0"
-mkdir -p "$GAMEDIR/bench/mc0"
+rm -rf "$WORK/mc0"
+mkdir -p "$WORK/mc0"
 CARD=""
 if [ -n "$(ls -A "$GAMEDIR/bench/mc0-prologue" 2>/dev/null)" ]; then
   CARD="$GAMEDIR/bench/mc0-prologue"
@@ -111,7 +125,7 @@ elif [ -n "$(ls -A "$GAMEDIR/disc/mc0" 2>/dev/null)" ]; then
   CARD="$GAMEDIR/disc/mc0"
 fi
 if [ -n "$CARD" ] && ls "$CARD"/*dq8* >/dev/null 2>&1; then
-  cp -r "$CARD/." "$GAMEDIR/bench/mc0/"
+  cp -r "$CARD/." "$WORK/mc0/"
   SCENE=prologue
   # Skip the logos and the movie, Start at the title, Continue, card slot 1,
   # first adventure log. Nothing is drawn until just before the measured
@@ -123,7 +137,7 @@ else
   SCENE=movie
   # No card yet: answer the first-boot questions (screen size, then sound).
   [ -z "$CARD" ] && export DQ8_PAD_SCRIPT="400 CROSS 6; 460 CROSS 6; 520 CROSS 6"
-  [ -n "$CARD" ] && cp -r "$CARD/." "$GAMEDIR/bench/mc0/"
+  [ -n "$CARD" ] && cp -r "$CARD/." "$WORK/mc0/"
   # The middle of the opening movie, whichever way the boot went.
   export DQ8_MEASURE_FROM_VSYNC=1400 DQ8_EXIT_AT_VSYNC=2300
 fi
@@ -300,11 +314,14 @@ skipped: no $STATES/$STATE.sav$NEEDS"
   # "nodraw": no draw ever reaches the renderer (the screen stays black).
   [ -n "$NODRAW" ] && export DQ8_GS_DRAW_FROM_VSYNC=100000000
   # Every run starts from the same copy of the memory card.
-  rm -rf "$GAMEDIR/bench/mc0"
-  mkdir -p "$GAMEDIR/bench/mc0"
-  [ -n "$CARD" ] && cp -r "$CARD/." "$GAMEDIR/bench/mc0/"
+  if [ -n "$CARD" ] && [ "$OUT" != "$KEEP" ] && [ ! -d "$WORK/card" ]; then
+    cp -r "$CARD" "$WORK/card" && CARD="$WORK/card"
+  fi
+  rm -rf "$WORK/mc0"
+  mkdir -p "$WORK/mc0"
+  [ -n "$CARD" ] && cp -r "$CARD/." "$WORK/mc0/"
 
-  echo "Benchmark ($SCENE, $LABEL) running; it quits by itself. Results: $RUN"
+  echo "Benchmark ($SCENE, $LABEL) running; it quits by itself. Results: $KEEP"
   # "gpu": the build with the GPU renderer (SDL3 GPU on Vulkan), pointed at
   # the PowerVR driver through our own loader manifest.
   BIN=./dq8
@@ -322,14 +339,14 @@ skipped: no $STATES/$STATE.sav$NEEDS"
     unset VK_ICD_FILENAMES DQ8_GFX_PIPELINE_DIR DQ8_GFX_NATIVE_CAPTURE DQ8_GFX_NATIVE_CAPTURE_SERIES SDL_VIDEO_DRIVER SDL_OFFSCREEN_VULKAN_DISPLAY \
       SDL_OFFSCREEN_DISPLAY_MODE SDL_VULKAN_WAIT_BEFORE_PRESENT
   fi
-  $BIN "$GAMEDIR/disc/SLES_539.74" --iso="$ISO" --cd-root="$GAMEDIR/disc" --mc-root="$GAMEDIR/bench/mc0" --language=en $GSARG ${STATEARG:+--load-state="$STATEARG"} ${SAVEARG:+--save-state-at="$SAVEARG"} &
+  $BIN "$GAMEDIR/disc/SLES_539.74" --iso="$ISO" --cd-root="$GAMEDIR/disc" --mc-root="$WORK/mc0" --language=en $GSARG ${STATEARG:+--load-state="$STATEARG"} ${SAVEARG:+--save-state-at="$SAVEARG"} &
   DQ8_PID=$!
   if [ -n "$DQ8_GFX_NATIVE_CAPTURE" ]; then
     ( while kill -0 "$DQ8_PID" 2>/dev/null; do sleep 8; touch "$DQ8_GFX_NATIVE_CAPTURE.trigger"; done ) &
   fi
   # Without memory left the console stops answering until it is switched off.
-  # Each second: memory available, the game's own, temperature, written to the
-  # card at once (watch.txt). Under DQ8_BENCH_MIN_MB the game is stopped, and
+  # Each second: memory available, the game's own, temperature, written at once
+  # (watch.txt). Under DQ8_BENCH_MIN_MB the game is stopped, and
   # the kernel is told to pick the game before anything else.
   echo 900 > "/proc/$DQ8_PID/oom_score_adj" 2>/dev/null
   (
@@ -338,7 +355,7 @@ skipped: no $STATES/$STATE.sav$NEEDS"
       RSS=$(awk '/^VmRSS/ {print int($2 / 1024)}' "/proc/$DQ8_PID/status" 2>/dev/null)
       echo "$(date +%T) available ${AVAILABLE} MB, game ${RSS} MB, $(cat /sys/class/thermal/thermal_zone0/temp 2>/dev/null)"
       # DQ8_BENCH_SYNC=0: leave it to the system, to see what the card costs.
-      [ "${DQ8_BENCH_SYNC:-1}" = 0 ] || sync "$RUN/watch.txt" "$OUT/log.txt" 2>/dev/null || sync
+      [ "$OUT" != "$KEEP" ] || [ "${DQ8_BENCH_SYNC:-1}" = 0 ] || sync "$RUN/watch.txt" "$OUT/log.txt" 2>/dev/null || sync
       if [ "${AVAILABLE:-9999}" -lt "${DQ8_BENCH_MIN_MB:-120}" ]; then
         echo "too little memory left: game stopped"
         kill -9 "$DQ8_PID"
@@ -382,6 +399,11 @@ done
     echo "cpu $(cat "$p/scaling_governor" 2>/dev/null), up to $(cat "$p/scaling_max_freq" 2>/dev/null) kHz"
   done
   echo "scene $SCENE:$SUMMARY"
-} | tee "$GAMEDIR/bench/resumen.txt"
+} | tee "$OUT/resumen.txt"
+if [ "$OUT" != "$KEEP" ]; then
+  echo "Copying the results to $KEEP"
+  cp -r "$OUT" "$KEEP" && rm -rf "$WORK"
+fi
+cp "$KEEP/resumen.txt" "$GAMEDIR/bench/resumen.txt"
 sync
 pm_finish
