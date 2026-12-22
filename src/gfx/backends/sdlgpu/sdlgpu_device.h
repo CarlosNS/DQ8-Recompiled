@@ -193,7 +193,8 @@ public:
     void limitNextPass(uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1);
     // Ends one operation in commands(). Submits when much is already queued,
     // or always with DQ8_GFX_SUBMIT_EACH=1.
-    bool finishCommands();
+    // `work`: how much was recorded, in draws or anything of that size.
+    bool finishCommands(uint32_t work = 1u);
     // Submits everything recorded. `fence`, when given, completes with it;
     // submitter() waits for it.
     bool submitCommands(GpuSubmissionFence *fence = nullptr);

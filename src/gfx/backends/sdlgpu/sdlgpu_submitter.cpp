@@ -11,9 +11,12 @@ namespace dq8::gfx {
 
 namespace {
 
-// More than the frames in flight ever need; a loading screen's uploads wait
-// here instead of piling up.
-constexpr size_t kMostJobs = 6u;
+// Not made yet, and made but not finished by the GPU. More than the frames in
+// flight need; past them whoever records waits. Without a limit a game that
+// outruns the GPU piles up command buffers with their vertices and textures
+// until the memory is gone: the TrimUI Smart Pro stopped answering at all.
+constexpr size_t kMostJobs = 3u;
+constexpr size_t kMostRunning = 3u;
 
 bool threadAllowed(SDL_GPUDevice *device) {
 #if defined(SDL_DQ8_GPU_EXTENSIONS) && SDL_DQ8_GPU_EXTENSIONS >= 2
@@ -36,28 +39,49 @@ void GpuSubmitter::start(SDL_GPUDevice *device) {
 }
 
 void GpuSubmitter::stop() {
-    if (!m_thread.joinable())
-        return;
-    {
-        std::lock_guard lock(m_mutex);
-        m_stopping = true;
+    if (m_thread.joinable()) {
+        {
+            std::lock_guard lock(m_mutex);
+            m_stopping = true;
+        }
+        m_queued.notify_one();
+        m_thread.join();
+        m_stopping = false;
     }
-    m_queued.notify_one();
-    m_thread.join();
-    m_stopping = false;
+    for (SDL_GPUFence *fence : m_running)
+        SDL_ReleaseGPUFence(m_device, fence);
+    m_running.clear();
+}
+
+void GpuSubmitter::waitForRoom() {
+    while (!m_running.empty()) {
+        SDL_GPUFence *oldest = m_running.front();
+        if (!SDL_QueryGPUFence(m_device, oldest)) {
+            if (m_running.size() < kMostRunning)
+                return;
+            // A lost device: the submission itself reports it.
+            SDL_WaitForGPUFences(m_device, true, &oldest, 1u);
+        }
+        SDL_ReleaseGPUFence(m_device, oldest);
+        m_running.pop_front();
+    }
 }
 
 bool GpuSubmitter::perform(const Job &job) {
+    waitForRoom();
     SDL_GPUCommandBuffer *last = job.second ? job.second : job.first;
     bool submitted = true;
     if (job.first && job.first != last)
         submitted = SDL_SubmitGPUCommandBuffer(job.first);
     if (!last)
         return true;
-    if (!job.fence)
-        return SDL_SubmitGPUCommandBuffer(last) && submitted;
-    job.fence->fence = SDL_SubmitGPUCommandBufferAndAcquireFence(last);
-    return job.fence->fence != nullptr && submitted;
+    SDL_GPUFence *fence = SDL_SubmitGPUCommandBufferAndAcquireFence(last);
+    // A fence somebody asked for is waited for by them.
+    if (job.fence)
+        job.fence->fence = fence;
+    else if (fence)
+        m_running.push_back(fence);
+    return fence != nullptr && submitted;
 }
 
 bool GpuSubmitter::submit(SDL_GPUCommandBuffer *first, SDL_GPUCommandBuffer *second,

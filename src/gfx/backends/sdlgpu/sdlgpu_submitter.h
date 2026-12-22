@@ -55,7 +55,8 @@ private:
         SDL_GPUCommandBuffer *first = nullptr, *second = nullptr;
         GpuSubmissionFence *fence = nullptr;
     };
-    static bool perform(const Job &job);
+    bool perform(const Job &job);
+    void waitForRoom();
     void run();
     void waitMade(uint64_t submission);
 
@@ -67,6 +68,9 @@ private:
     uint64_t m_submitted = 0u; // by submit()
     uint64_t m_made = 0u;      // passed on to the driver
     std::string m_error;       // of a job whose submit() call had returned
+    // Of submissions the GPU may still be at, oldest first. For the thread
+    // that performs the jobs.
+    std::deque<SDL_GPUFence *> m_running;
     bool m_stopping = false;
 };
 

@@ -327,6 +327,24 @@ skipped: no $STATES/$STATE.sav$NEEDS"
   if [ -n "$DQ8_GFX_NATIVE_CAPTURE" ]; then
     ( while kill -0 "$DQ8_PID" 2>/dev/null; do sleep 8; touch "$DQ8_GFX_NATIVE_CAPTURE.trigger"; done ) &
   fi
+  # Without memory left the console stops answering until it is switched off.
+  # Each second: memory available, the game's own, temperature, written to the
+  # card at once (watch.txt). Under DQ8_BENCH_MIN_MB the game is stopped, and
+  # the kernel is told to pick the game before anything else.
+  echo 900 > "/proc/$DQ8_PID/oom_score_adj" 2>/dev/null
+  (
+    while kill -0 "$DQ8_PID" 2>/dev/null; do
+      AVAILABLE=$(awk '/^MemAvailable/ {print int($2 / 1024)}' /proc/meminfo)
+      RSS=$(awk '/^VmRSS/ {print int($2 / 1024)}' "/proc/$DQ8_PID/status" 2>/dev/null)
+      echo "$(date +%T) available ${AVAILABLE} MB, game ${RSS} MB, $(cat /sys/class/thermal/thermal_zone0/temp 2>/dev/null)"
+      sync "$RUN/watch.txt" "$OUT/log.txt" 2>/dev/null || sync
+      if [ "${AVAILABLE:-9999}" -lt "${DQ8_BENCH_MIN_MB:-120}" ]; then
+        echo "too little memory left: game stopped"
+        kill -9 "$DQ8_PID"
+      fi
+      sleep 1
+    done
+  ) > "$RUN/watch.txt" 2>&1 &
   # Every 30 s, per thread: CPU time, time spent waiting for a CPU, and how
   # often it slept by itself or was pushed off (sched.txt).
   (

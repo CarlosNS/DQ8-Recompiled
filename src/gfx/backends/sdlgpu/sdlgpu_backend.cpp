@@ -2898,6 +2898,13 @@ struct SdlGpuBackend::Impl {
             }
         };
 
+        // What the pass has set already: most draws share it with the one
+        // before, and the driver takes its time over each call.
+        struct {
+            SDL_GPUGraphicsPipeline *pipeline = nullptr;
+            const DrawBatch *scissor = nullptr, *vertexUniforms = nullptr, *fragmentUniforms = nullptr;
+        } set;
+
         // The snapshot the batches of a pass share.
         SDL_GPUTexture *snapshotTexture = nullptr;
         for (PassPlan &plan : passes)
@@ -2954,6 +2961,7 @@ struct SdlGpuBackend::Impl {
                 if (!pass) {
                     return setError(std::string("SDL_BeginGPURenderPass: ") + SDL_GetError());
                 }
+                set = {};
                 ++stats.renderPasses;
                 if (batchTraceEnabled())
                     std::fprintf(stderr, "[pass] target=%05x psm=%02x depth=%s area=(%u,%u %ux%u) batches=%zu%s\n",
@@ -2992,8 +3000,12 @@ struct SdlGpuBackend::Impl {
                 endPass();
                 return setError(std::move(error));
             }
-            SDL_BindGPUGraphicsPipeline(pass, pipeline);
-            SDL_SetGPUScissor(pass, &batch.scissor);
+            if (set.pipeline != pipeline)
+                SDL_BindGPUGraphicsPipeline(pass, pipeline);
+            set.pipeline = pipeline;
+            if (!set.scissor || std::memcmp(&set.scissor->scissor, &batch.scissor, sizeof(batch.scissor)) != 0)
+                SDL_SetGPUScissor(pass, &batch.scissor);
+            set.scissor = &batch;
             if (batch.usesBlendConstant) {
                 const SDL_FColor constant{batch.blendConstant, batch.blendConstant,
                                           batch.blendConstant, batch.blendConstant};
@@ -3004,13 +3016,21 @@ struct SdlGpuBackend::Impl {
                 sampledTexture ? sampledTexture : dummyTexture, batch.sampler};
             SDL_BindGPUFragmentSamplers(pass, 0u, &textureBinding, 1u);
 
-            SDL_PushGPUVertexUniformData(commands, 0u, &batch.vertexUniforms,
-                                         sizeof(batch.vertexUniforms));
-            if (batch.blur != 0u)
+            if (!set.vertexUniforms ||
+                std::memcmp(&set.vertexUniforms->vertexUniforms, &batch.vertexUniforms, sizeof(batch.vertexUniforms)) != 0)
+                SDL_PushGPUVertexUniformData(commands, 0u, &batch.vertexUniforms,
+                                             sizeof(batch.vertexUniforms));
+            set.vertexUniforms = &batch;
+            if (batch.blur != 0u) {
                 SDL_PushGPUFragmentUniformData(commands, 0u, &blurLayers[batch.blur - 1u], sizeof(GsBlurUniforms));
-            else
-                SDL_PushGPUFragmentUniformData(commands, 0u, &batch.fragmentUniforms,
-                                               sizeof(batch.fragmentUniforms));
+                set.fragmentUniforms = nullptr;
+            } else {
+                if (!set.fragmentUniforms || std::memcmp(&set.fragmentUniforms->fragmentUniforms, &batch.fragmentUniforms,
+                                                         sizeof(batch.fragmentUniforms)) != 0)
+                    SDL_PushGPUFragmentUniformData(commands, 0u, &batch.fragmentUniforms,
+                                                   sizeof(batch.fragmentUniforms));
+                set.fragmentUniforms = &batch;
+            }
             SDL_DrawGPUPrimitives(pass, batch.vertexCount, 1u, batch.firstVertex, 0u);
             ++stats.drawCalls;
 
@@ -3042,7 +3062,7 @@ struct SdlGpuBackend::Impl {
         }
 
         endPass();
-        if (!device.finishCommands())
+        if (!device.finishCommands(static_cast<uint32_t>(batches.size())))
             return setError(std::string("SDL_SubmitGPUCommandBuffer(draw): ") + SDL_GetError());
         clearBatches();
         vertices.clear();

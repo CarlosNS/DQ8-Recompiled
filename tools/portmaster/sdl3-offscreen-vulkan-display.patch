@@ -26,7 +26,7 @@ index b3e9a89..3238dee 100644
  }
  #endif /* __cplusplus */
 diff --git a/src/gpu/vulkan/SDL_gpu_vulkan.c b/src/gpu/vulkan/SDL_gpu_vulkan.c
-index f4da635..4658128 100644
+index f4da635..826a458 100644
 --- a/src/gpu/vulkan/SDL_gpu_vulkan.c
 +++ b/src/gpu/vulkan/SDL_gpu_vulkan.c
 @@ -942,6 +942,14 @@ typedef struct VulkanCommandBuffer
@@ -196,7 +196,30 @@ index f4da635..4658128 100644
  
      renderer->vkCmdBeginRenderPass(
          vulkanCommandBuffer->commandBuffer,
-@@ -9428,9 +9533,24 @@ static bool VULKAN_INTERNAL_AllocateCommandBuffer(
+@@ -8104,6 +8209,11 @@ static void VULKAN_BindGraphicsPipeline(
+         VK_PIPELINE_BIND_POINT_GRAPHICS,
+         pipeline->pipeline);
+ 
++    // With the same layout as the pipeline before it in the pass, what is
++    // bound stays bound: no new descriptor sets.
++    const bool sameLayout = vulkanCommandBuffer->currentGraphicsPipeline != NULL &&
++                            vulkanCommandBuffer->currentGraphicsPipeline->resourceLayout == pipeline->resourceLayout;
++
+     vulkanCommandBuffer->currentGraphicsPipeline = pipeline;
+ 
+     VULKAN_INTERNAL_TrackGraphicsPipeline(vulkanCommandBuffer, pipeline);
+@@ -8123,6 +8233,10 @@ static void VULKAN_BindGraphicsPipeline(
+         }
+     }
+ 
++    if (sameLayout) {
++        return;
++    }
++
+     // Mark bindings as needed
+     vulkanCommandBuffer->needNewVertexResourceDescriptorSet = true;
+     vulkanCommandBuffer->needNewFragmentResourceDescriptorSet = true;
+@@ -9428,9 +9542,24 @@ static bool VULKAN_INTERNAL_AllocateCommandBuffer(
          sizeof(VulkanCommandBuffer *) *
              vulkanCommandPool->inactiveCommandBufferCapacity);
  
@@ -222,7 +245,7 @@ index f4da635..4658128 100644
      allocateInfo.commandBufferCount = 1;
      allocateInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
  
-@@ -9444,6 +9564,7 @@ static bool VULKAN_INTERNAL_AllocateCommandBuffer(
+@@ -9444,6 +9573,7 @@ static bool VULKAN_INTERNAL_AllocateCommandBuffer(
      commandBuffer = SDL_malloc(sizeof(VulkanCommandBuffer));
      commandBuffer->renderer = renderer;
      commandBuffer->commandPool = vulkanCommandPool;
@@ -230,7 +253,7 @@ index f4da635..4658128 100644
      commandBuffer->commandBuffer = commandBufferHandle;
  
      commandBuffer->inFlightFence = VK_NULL_HANDLE;
-@@ -9663,6 +9784,7 @@ static SDL_GPUCommandBuffer *VULKAN_AcquireCommandBuffer(
+@@ -9663,6 +9793,7 @@ static SDL_GPUCommandBuffer *VULKAN_AcquireCommandBuffer(
      // Reset state
  
      commandBuffer->currentComputePipeline = NULL;
@@ -238,7 +261,7 @@ index f4da635..4658128 100644
      commandBuffer->currentGraphicsPipeline = NULL;
  
      SDL_zeroa(commandBuffer->colorAttachmentSubresources);
-@@ -10696,7 +10818,11 @@ static bool VULKAN_WaitForFences(
+@@ -10696,7 +10827,11 @@ static bool VULKAN_WaitForFences(
  
      SDL_stack_free(vkFences);
  
@@ -251,7 +274,7 @@ index f4da635..4658128 100644
  
      for (Sint32 i = renderer->submittedCommandBufferCount - 1; i >= 0; i -= 1) {
          result = renderer->vkGetFenceStatus(
-@@ -10861,6 +10987,24 @@ static bool VULKAN_Submit(
+@@ -10861,6 +10996,24 @@ static bool VULKAN_Submit(
          CHECK_VULKAN_ERROR_AND_RETURN(vulkanResult, vkQueueSubmit, false);
      }
  
@@ -276,7 +299,7 @@ index f4da635..4658128 100644
      // Present, if applicable
      for (Uint32 j = 0; j < vulkanCommandBuffer->presentDataCount; j += 1) {
          presentData = &vulkanCommandBuffer->presentDatas[j];
-@@ -12903,6 +13047,8 @@ static SDL_GPUDevice *VULKAN_CreateDevice(bool debugMode, bool preferLowPower, S
+@@ -12903,6 +13056,8 @@ static SDL_GPUDevice *VULKAN_CreateDevice(bool debugMode, bool preferLowPower, S
       * Create initial swapchain array
       */
  

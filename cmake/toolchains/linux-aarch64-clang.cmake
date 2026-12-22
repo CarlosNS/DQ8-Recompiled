@@ -27,6 +27,10 @@ set(CMAKE_CXX_COMPILER_TARGET aarch64-linux-gnu)
 set(CMAKE_ASM_COMPILER_TARGET aarch64-linux-gnu)
 set(CMAKE_AR llvm-ar CACHE FILEPATH "")
 set(CMAKE_RANLIB llvm-ranlib CACHE FILEPATH "")
+# The handhelds' cores run in order (Cortex-A53, A55): instructions scheduled
+# for one are no slower on the others.
+set(CMAKE_C_FLAGS_INIT "-mtune=cortex-a53")
+set(CMAKE_CXX_FLAGS_INIT "-mtune=cortex-a53")
 set(CMAKE_EXE_LINKER_FLAGS_INIT "-fuse-ld=lld")
 set(CMAKE_SHARED_LINKER_FLAGS_INIT "-fuse-ld=lld")
 

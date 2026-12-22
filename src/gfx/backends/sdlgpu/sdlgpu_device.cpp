@@ -274,11 +274,12 @@ void SdlGpuDevice::limitNextPass(uint32_t x0, uint32_t y0, uint32_t x1, uint32_t
 #endif
 }
 
-bool SdlGpuDevice::finishCommands() {
+bool SdlGpuDevice::finishCommands(uint32_t work) {
     static const bool each = environmentSet("DQ8_GFX_SUBMIT_EACH");
-    // Bounds what a long stretch without a presentation (a loading screen)
-    // keeps queued.
-    if (each || ++m_operations >= 2048u || m_stagedBytes >= 32u * 1024u * 1024u)
+    // Bounds what a long stretch without a presentation keeps queued: a
+    // loading screen, or a game ahead of the GPU. Above a frame of the game.
+    m_operations += work;
+    if (each || m_operations >= 2048u || m_stagedBytes >= 12u * 1024u * 1024u)
         return submitCommands();
     return true;
 }

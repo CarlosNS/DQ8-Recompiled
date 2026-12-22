@@ -130,6 +130,16 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
     set(DQ8_GENERATED_OPTFLAGS "/O2 /Zc:inline")
 endif()
 
+# A profile of the game being played, from a build with -fprofile-instr-generate
+# merged by llvm-profdata. It says which of the corpus' code is worth keeping
+# together in the instruction cache. It describes the game's code: do not
+# publish it.
+set(DQ8_PGO_PROFILE "" CACHE FILEPATH "Profile (.profdata) to optimize with, clang only; empty for none")
+if(DQ8_PGO_PROFILE)
+    add_compile_options(-fprofile-instr-use=${DQ8_PGO_PROFILE} -Wno-profile-instr-unprofiled
+                        -Wno-profile-instr-out-of-date -Wno-profile-instr-missing -Wno-backend-plugin)
+endif()
+
 if(DQ8_LINK_GENERATED AND NOT DQ8_BUILD_PS2RECOMP)
     message(STATUS "DQ8_LINK_GENERATED=ON: forcing DQ8_BUILD_PS2RECOMP=ON")
     set(DQ8_BUILD_PS2RECOMP ON CACHE BOOL
