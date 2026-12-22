@@ -24,7 +24,7 @@ index b3e9a89..435a98c 100644
  }
  #endif /* __cplusplus */
 diff --git a/src/gpu/vulkan/SDL_gpu_vulkan.c b/src/gpu/vulkan/SDL_gpu_vulkan.c
-index f4da635..bf9f3c7 100644
+index f4da635..7d8efca 100644
 --- a/src/gpu/vulkan/SDL_gpu_vulkan.c
 +++ b/src/gpu/vulkan/SDL_gpu_vulkan.c
 @@ -942,6 +942,14 @@ typedef struct VulkanCommandBuffer
@@ -237,7 +237,7 @@ index f4da635..bf9f3c7 100644
  
      for (Sint32 i = renderer->submittedCommandBufferCount - 1; i >= 0; i -= 1) {
          result = renderer->vkGetFenceStatus(
-@@ -10861,6 +10982,20 @@ static bool VULKAN_Submit(
+@@ -10861,6 +10982,24 @@ static bool VULKAN_Submit(
          CHECK_VULKAN_ERROR_AND_RETURN(vulkanResult, vkQueueSubmit, false);
      }
  
@@ -247,18 +247,22 @@ index f4da635..bf9f3c7 100644
 +       steps, as if it did not wait for renderFinishedSemaphore. */
 +    if (vulkanCommandBuffer->presentDataCount > 0 &&
 +        SDL_GetHintBoolean("SDL_VULKAN_WAIT_BEFORE_PRESENT", false)) {
++        // Other threads may submit meanwhile. This command buffer is not in
++        // the submitted list yet, so nobody else touches it.
++        SDL_UnlockMutex(renderer->submitLock);
 +        renderer->vkWaitForFences(
 +            renderer->logicalDevice,
 +            1,
 +            &vulkanCommandBuffer->inFlightFence->fence,
 +            VK_TRUE,
 +            UINT64_MAX);
++        SDL_LockMutex(renderer->submitLock);
 +    }
 +
      // Present, if applicable
      for (Uint32 j = 0; j < vulkanCommandBuffer->presentDataCount; j += 1) {
          presentData = &vulkanCommandBuffer->presentDatas[j];
-@@ -12903,6 +13038,8 @@ static SDL_GPUDevice *VULKAN_CreateDevice(bool debugMode, bool preferLowPower, S
+@@ -12903,6 +13042,8 @@ static SDL_GPUDevice *VULKAN_CreateDevice(bool debugMode, bool preferLowPower, S
       * Create initial swapchain array
       */
  
