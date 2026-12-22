@@ -1,13 +1,15 @@
 diff --git a/include/SDL3/SDL_gpu.h b/include/SDL3/SDL_gpu.h
-index b3e9a89..189799d 100644
+index b3e9a89..435a98c 100644
 --- a/include/SDL3/SDL_gpu.h
 +++ b/include/SDL3/SDL_gpu.h
-@@ -4629,6 +4629,18 @@ extern SDL_DECLSPEC void SDLCALL SDL_GDKResumeGPU(SDL_GPUDevice *device);
+@@ -4629,6 +4629,20 @@ extern SDL_DECLSPEC void SDLCALL SDL_GDKResumeGPU(SDL_GPUDevice *device);
  
  #endif /* SDL_PLATFORM_GDK */
  
-+/* DQ8 port patch: two additions to the Vulkan backend. */
-+#define SDL_DQ8_GPU_EXTENSIONS 1
++/* DQ8 port patch: two additions to the Vulkan backend. Since version 2 a
++ * command buffer may also be submitted by another thread than the one that
++ * acquired and recorded it, while that one goes on with other buffers. */
++#define SDL_DQ8_GPU_EXTENSIONS 2
 +
 +/* Limits the next render pass of a command buffer to an area of its targets:
 +   a tile-based GPU loads and stores only the tiles it covers. Pixels outside
@@ -22,13 +24,17 @@ index b3e9a89..189799d 100644
  }
  #endif /* __cplusplus */
 diff --git a/src/gpu/vulkan/SDL_gpu_vulkan.c b/src/gpu/vulkan/SDL_gpu_vulkan.c
-index f4da635..1507d88 100644
+index f4da635..bf9f3c7 100644
 --- a/src/gpu/vulkan/SDL_gpu_vulkan.c
 +++ b/src/gpu/vulkan/SDL_gpu_vulkan.c
-@@ -942,6 +942,10 @@ typedef struct VulkanCommandBuffer
+@@ -942,6 +942,14 @@ typedef struct VulkanCommandBuffer
      CommandBufferCommonHeader common;
      VulkanRenderer *renderer;
  
++    // DQ8 port patch: a pool of its own, so that one thread may end and submit
++    // this buffer while the thread that recorded it records the next.
++    VkCommandPool dq8Pool;
++
 +    // DQ8 port patch: see SDL_DQ8_SetNextRenderArea.
 +    SDL_Rect nextRenderArea;
 +    bool hasNextRenderArea;
@@ -36,7 +42,7 @@ index f4da635..1507d88 100644
      VkCommandBuffer commandBuffer;
      VulkanCommandPool *commandPool;
  
-@@ -1121,6 +1125,7 @@ struct VulkanRenderer
+@@ -1121,6 +1129,7 @@ struct VulkanRenderer
      VkPhysicalDeviceProperties2KHR physicalDeviceProperties;
      VkPhysicalDeviceDriverPropertiesKHR physicalDeviceDriverProperties;
      VkDevice logicalDevice;
@@ -44,7 +50,19 @@ index f4da635..1507d88 100644
      Uint8 integratedMemoryNotification;
      Uint8 outOfDeviceLocalMemoryWarning;
      Uint8 outofBARMemoryWarning;
-@@ -4975,6 +4980,78 @@ static bool VULKAN_INTERNAL_EndCommandBuffer(
+@@ -3210,6 +3219,11 @@ static void VULKAN_INTERNAL_DestroyCommandPool(
+         SDL_free(commandBuffer->usedFramebuffers);
+         SDL_free(commandBuffer->usedUniformBuffers);
+ 
++        renderer->vkDestroyCommandPool(
++            renderer->logicalDevice,
++            commandBuffer->dq8Pool,
++            NULL);
++
+         SDL_free(commandBuffer);
+     }
+ 
+@@ -4975,6 +4989,78 @@ static bool VULKAN_INTERNAL_EndCommandBuffer(
      return true;
  }
  
@@ -123,7 +141,7 @@ index f4da635..1507d88 100644
  static void VULKAN_DestroyDevice(
      SDL_GPUDevice *device)
  {
-@@ -4993,6 +5070,10 @@ static void VULKAN_DestroyDevice(
+@@ -4993,6 +5079,10 @@ static void VULKAN_DestroyDevice(
  
      SDL_free(renderer->submittedCommandBuffers);
  
@@ -134,7 +152,7 @@ index f4da635..1507d88 100644
      for (Uint32 i = 0; i < renderer->uniformBufferPoolCount; i += 1) {
          VULKAN_INTERNAL_DestroyBuffer(
              renderer,
-@@ -6614,10 +6695,9 @@ static SDL_GPUGraphicsPipeline *VULKAN_CreateGraphicsPipeline(
+@@ -6614,10 +6704,9 @@ static SDL_GPUGraphicsPipeline *VULKAN_CreateGraphicsPipeline(
      vkPipelineCreateInfo.basePipelineHandle = VK_NULL_HANDLE;
      vkPipelineCreateInfo.basePipelineIndex = 0;
  
@@ -146,7 +164,7 @@ index f4da635..1507d88 100644
          1,
          &vkPipelineCreateInfo,
          NULL,
-@@ -8047,6 +8127,17 @@ static void VULKAN_BeginRenderPass(
+@@ -8047,6 +8136,17 @@ static void VULKAN_BeginRenderPass(
      renderPassBeginInfo.renderArea.extent.height = framebufferHeight;
      renderPassBeginInfo.renderArea.offset.x = 0;
      renderPassBeginInfo.renderArea.offset.y = 0;
@@ -164,7 +182,41 @@ index f4da635..1507d88 100644
  
      renderer->vkCmdBeginRenderPass(
          vulkanCommandBuffer->commandBuffer,
-@@ -9663,6 +9754,7 @@ static SDL_GPUCommandBuffer *VULKAN_AcquireCommandBuffer(
+@@ -9428,9 +9528,24 @@ static bool VULKAN_INTERNAL_AllocateCommandBuffer(
+         sizeof(VulkanCommandBuffer *) *
+             vulkanCommandPool->inactiveCommandBufferCapacity);
+ 
++    // DQ8 port patch: see VulkanCommandBuffer.dq8Pool.
++    VkCommandPool ownPool;
++    VkCommandPoolCreateInfo poolInfo;
++    poolInfo.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
++    poolInfo.pNext = NULL;
++    poolInfo.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
++    poolInfo.queueFamilyIndex = renderer->queueFamilyIndex;
++    vulkanResult = renderer->vkCreateCommandPool(
++        renderer->logicalDevice,
++        &poolInfo,
++        NULL,
++        &ownPool);
++
++    CHECK_VULKAN_ERROR_AND_RETURN(vulkanResult, vkCreateCommandPool, false);
++
+     allocateInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+     allocateInfo.pNext = NULL;
+-    allocateInfo.commandPool = vulkanCommandPool->commandPool;
++    allocateInfo.commandPool = ownPool;
+     allocateInfo.commandBufferCount = 1;
+     allocateInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+ 
+@@ -9444,6 +9559,7 @@ static bool VULKAN_INTERNAL_AllocateCommandBuffer(
+     commandBuffer = SDL_malloc(sizeof(VulkanCommandBuffer));
+     commandBuffer->renderer = renderer;
+     commandBuffer->commandPool = vulkanCommandPool;
++    commandBuffer->dq8Pool = ownPool;
+     commandBuffer->commandBuffer = commandBufferHandle;
+ 
+     commandBuffer->inFlightFence = VK_NULL_HANDLE;
+@@ -9663,6 +9779,7 @@ static SDL_GPUCommandBuffer *VULKAN_AcquireCommandBuffer(
      // Reset state
  
      commandBuffer->currentComputePipeline = NULL;
@@ -172,7 +224,20 @@ index f4da635..1507d88 100644
      commandBuffer->currentGraphicsPipeline = NULL;
  
      SDL_zeroa(commandBuffer->colorAttachmentSubresources);
-@@ -10861,6 +10953,20 @@ static bool VULKAN_Submit(
+@@ -10696,7 +10813,11 @@ static bool VULKAN_WaitForFences(
+ 
+     SDL_stack_free(vkFences);
+ 
+-    SDL_LockMutex(renderer->submitLock);
++    // DQ8 port patch: tidying up can wait for the next submission; one that is
++    // under way in another thread holds the lock for milliseconds.
++    if (!SDL_TryLockMutex(renderer->submitLock)) {
++        return true;
++    }
+ 
+     for (Sint32 i = renderer->submittedCommandBufferCount - 1; i >= 0; i -= 1) {
+         result = renderer->vkGetFenceStatus(
+@@ -10861,6 +10982,20 @@ static bool VULKAN_Submit(
          CHECK_VULKAN_ERROR_AND_RETURN(vulkanResult, vkQueueSubmit, false);
      }
  
@@ -193,7 +258,7 @@ index f4da635..1507d88 100644
      // Present, if applicable
      for (Uint32 j = 0; j < vulkanCommandBuffer->presentDataCount; j += 1) {
          presentData = &vulkanCommandBuffer->presentDatas[j];
-@@ -12903,6 +13009,8 @@ static SDL_GPUDevice *VULKAN_CreateDevice(bool debugMode, bool preferLowPower, S
+@@ -12903,6 +13038,8 @@ static SDL_GPUDevice *VULKAN_CreateDevice(bool debugMode, bool preferLowPower, S
       * Create initial swapchain array
       */
  

@@ -281,9 +281,7 @@ bool SdlGpuDevice::finishCommands() {
     return true;
 }
 
-bool SdlGpuDevice::submitCommands(SDL_GPUFence **fence) {
-    if (fence)
-        *fence = nullptr;
+bool SdlGpuDevice::submitCommands(GpuSubmissionFence *fence) {
     if (m_earlyPass)
         SDL_EndGPUCopyPass(m_earlyPass);
     m_earlyPass = nullptr;
@@ -294,20 +292,8 @@ bool SdlGpuDevice::submitCommands(SDL_GPUFence **fence) {
     ++m_serial;
     if (fence && !early && !main)
         main = SDL_AcquireGPUCommandBuffer(m_device);
-    bool submitted = true;
-    if (early) {
-        ++m_submissions;
-        if (fence && !main)
-            return (*fence = SDL_SubmitGPUCommandBufferAndAcquireFence(early)) != nullptr;
-        submitted = SDL_SubmitGPUCommandBuffer(early);
-    }
-    if (main) {
-        ++m_submissions;
-        if (fence)
-            return (*fence = SDL_SubmitGPUCommandBufferAndAcquireFence(main)) != nullptr && submitted;
-        submitted = SDL_SubmitGPUCommandBuffer(main) && submitted;
-    }
-    return submitted && !(fence && !*fence);
+    m_submissions += (early ? 1u : 0u) + (main ? 1u : 0u);
+    return m_submitter.submit(early, main, fence);
 }
 
 bool SdlGpuDevice::beginStaging(uint32_t bytes, Staging &staging) {
@@ -419,6 +405,7 @@ bool SdlGpuDevice::create(std::string &error) {
         std::fprintf(stderr, "[gfx] GPU device created without the optional features (%s)\n",
                      firstError.c_str());
     }
+    m_submitter.start(m_device);
 
     for (SDL_GPUTextureFormat candidate : {SDL_GPU_TEXTUREFORMAT_D32_FLOAT,
                                            SDL_GPU_TEXTUREFORMAT_D24_UNORM,
@@ -625,6 +612,7 @@ void SdlGpuDevice::destroy() {
     if (!m_device)
         return;
     submitCommands();
+    m_submitter.stop();
     if (m_framesToPipelineSave != 0u)
         savePipelineCache();
     if (m_staging)
@@ -1248,7 +1236,7 @@ SDL_GPUGraphicsPipeline *SdlGpuDevice::pipeline(const GsPipelineKey &key, std::s
 }
 
 bool SdlGpuDevice::downloadTexture(SDL_GPUTexture *texture, uint32_t width, uint32_t height,
-                                    std::vector<uint8_t> &out, std::string &error) const {
+                                    std::vector<uint8_t> &out, std::string &error) {
     SDL_GPUDevice *device = m_device;
     if (!device || !texture) {
         error = "render target has no texture to download";
@@ -1291,6 +1279,8 @@ bool SdlGpuDevice::downloadTexture(SDL_GPUTexture *texture, uint32_t width, uint
     SDL_DownloadFromGPUTexture(copy, &region, &destination);
     SDL_EndGPUCopyPass(copy);
 
+    // After whatever drew the texture.
+    m_submitter.flush();
     SDL_GPUFence *fence = SDL_SubmitGPUCommandBufferAndAcquireFence(commands);
     if (!fence) {
         error = std::string("SDL_SubmitGPUCommandBufferAndAcquireFence(download): ") + SDL_GetError();

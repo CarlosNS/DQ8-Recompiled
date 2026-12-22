@@ -554,7 +554,7 @@ struct SdlGpuBackend::Impl {
     struct PresentationSlot {
         SDL_GPUTexture *texture = nullptr;
         uint32_t width = 0u, height = 0u;
-        SDL_GPUFence *prepared = nullptr, *displayed = nullptr;
+        GpuSubmissionFence prepared, displayed;
         bool leased = false;
     };
     struct PresentationPool {
@@ -3066,8 +3066,7 @@ struct SdlGpuBackend::Impl {
             auto &slot = presentationPool->slots[index];
             if (slot.leased) continue;
             if (selected == presentationPool->slots.size()) selected = index;
-            if ((!slot.prepared || SDL_QueryGPUFence(device.handle(), slot.prepared)) &&
-                (!slot.displayed || SDL_QueryGPUFence(device.handle(), slot.displayed))) {
+            if (device.submitter().done(slot.prepared) && device.submitter().done(slot.displayed)) {
                 selected = index;
                 break;
             }
@@ -3078,12 +3077,9 @@ struct SdlGpuBackend::Impl {
     }
 
     void retirePresentationFences(PresentationSlot &slot) {
-        for (auto **fence : {&slot.prepared, &slot.displayed}) {
-            if (!*fence) continue;
-            if (!SDL_WaitForGPUFences(device.handle(), true, fence, 1))
+        for (auto *fence : {&slot.prepared, &slot.displayed}) {
+            if (!device.submitter().settle(*fence))
                 throw std::runtime_error(std::string("SDL_WaitForGPUFences(presentation): ") + SDL_GetError());
-            SDL_ReleaseGPUFence(device.handle(), *fence);
-            *fence = nullptr;
         }
     }
 
@@ -3267,12 +3263,8 @@ struct SdlGpuBackend::Impl {
             error = std::string(context) + SDL_GetError();
             return false;
         };
-        if (slot && slot->displayed) {
-            if (!SDL_WaitForGPUFences(device.handle(), true, &slot->displayed, 1))
-                return fail("SDL_WaitForGPUFences(previous display): ");
-            SDL_ReleaseGPUFence(device.handle(), slot->displayed);
-            slot->displayed = nullptr;
-        }
+        if (slot && !device.submitter().settle(slot->displayed))
+            return fail("SDL_WaitForGPUFences(previous display): ");
         applyPresentMode();
 
         SDL_GPUCommandBuffer *commands = SDL_AcquireGPUCommandBuffer(device.handle());
@@ -3342,7 +3334,7 @@ struct SdlGpuBackend::Impl {
         if (!displayed)
             return fail("SDL_SubmitGPUCommandBufferAndAcquireFence(present): ");
         if (slot)
-            slot->displayed = displayed;
+            slot->displayed.fence = displayed;
         else
             SDL_ReleaseGPUFence(device.handle(), displayed);
 
@@ -3886,14 +3878,10 @@ SdlGpuBackend::~SdlGpuBackend() {
     if (m_impl->device.valid()) {
         m_impl->device.submitCommands();
         for (auto &slot : m_impl->presentationPool->slots) {
-            for (auto *fence : {slot.prepared, slot.displayed}) {
-                if (!fence) continue;
-                SDL_WaitForGPUFences(m_impl->device.handle(), true, &fence, 1);
-                SDL_ReleaseGPUFence(m_impl->device.handle(), fence);
-            }
+            for (auto *fence : {&slot.prepared, &slot.displayed})
+                m_impl->device.submitter().settle(*fence);
             if (slot.texture) SDL_ReleaseGPUTexture(m_impl->device.handle(), slot.texture);
             slot.texture = nullptr;
-            slot.prepared = slot.displayed = nullptr;
         }
         m_impl->textures.reset();
         m_impl->targets.reset();
@@ -4065,6 +4053,8 @@ void SdlGpuBackend::UploadImage(const uint8_t *data, uint32_t sizeBytes) {
         }
     }
     m_impl->transfer->upload(data, sizeBytes);
+    if (m_impl->textures && data && sizeBytes != 0u)
+        m_impl->textures->nameUpload(command, before, m_impl->transfer->snapshot(), data, sizeBytes);
     if (m_impl->coveredTransferOpen) {
         const auto state = m_impl->transfer->snapshot();
         m_impl->coveredTransferOpen = state.direction == 0u && state.copiedPixels < state.totalPixels;
@@ -4162,7 +4152,7 @@ PresentationFrame SdlGpuBackend::DisplayPreparedPresentation(const GSPresentatio
     }
     auto &slot = prepared->pool->slots[prepared->slot];
     if (prepared->haveFrame && m_impl->window != nullptr) {
-        if (slot.prepared && !SDL_WaitForGPUFences(m_impl->device.handle(), true, &slot.prepared, 1))
+        if (!m_impl->device.submitter().wait(slot.prepared))
             throw std::runtime_error(std::string("SDL_WaitForGPUFences(snapshot): ") + SDL_GetError());
         std::string error;
         if (!m_impl->showInWindow(&slot, error))
@@ -4445,6 +4435,8 @@ SdlGpuStats SdlGpuBackend::stats() const {
         result.texturePartialUpdates = cache.partialUpdates;
         result.texelsUpdated = cache.texelsUpdated;
         result.textureContentHits = cache.contentHits;
+        result.texturesNamedByUpload = cache.namedByUpload;
+        result.textureWholeReads = cache.wholeReads;
         result.texelsUploaded = cache.texelsUploaded;
         result.texturesFromRenderTargets = cache.renderTargetSources;
     }

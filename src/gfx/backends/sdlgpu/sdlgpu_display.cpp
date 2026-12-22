@@ -189,7 +189,7 @@ bool SdlGpuDevice::createDisplayPipeline(int shader, std::string &error) {
 
 bool SdlGpuDevice::drawDisplay(SDL_GPUTexture *circuit1, SDL_GPUTexture *circuit2,
                                SDL_GPUTexture *destination, uint32_t width, uint32_t height,
-                               const GsDisplayUniforms &uniforms, SDL_GPUFence *&completed,
+                               const GsDisplayUniforms &uniforms, GpuSubmissionFence &completed,
                                std::string &error) {
     SDL_GPUCommandBuffer *commands = this->commands();
     if (!commands) {
@@ -296,15 +296,14 @@ bool SdlGpuDevice::testDisplayComposition(std::string &detail) {
     uniforms.circuit1[3] = uniforms.circuit2[3] = kTestHeight;
     uniforms.sizes[0] = uniforms.sizes[2] = kTestWidth;
     uniforms.sizes[1] = uniforms.sizes[3] = kTestHeight;
-    SDL_GPUFence *fence = nullptr;
+    GpuSubmissionFence fence;
     std::string error;
     if (!drawDisplay(circuit1, circuit2, destination, kTestWidth, kTestHeight, uniforms, fence, error)) {
         detail = error;
         release();
         return false;
     }
-    SDL_WaitForGPUFences(m_device, true, &fence, 1u);
-    SDL_ReleaseGPUFence(m_device, fence);
+    m_submitter.settle(fence);
     std::vector<uint8_t> result;
     if (!downloadTexture(destination, kTestWidth, kTestHeight, result, error)) {
         detail = error;
@@ -363,7 +362,7 @@ bool SdlGpuDevice::ensureDisplayComposition() {
 
 bool SdlGpuDevice::composeDisplay(SDL_GPUTexture *circuit1, SDL_GPUTexture *circuit2,
                                   SDL_GPUTexture *destination, uint32_t width, uint32_t height,
-                                  const GsDisplayUniforms &uniforms, SDL_GPUFence *&completed, std::string &error) {
+                                  const GsDisplayUniforms &uniforms, GpuSubmissionFence &completed, std::string &error) {
     if (!ensureDisplayComposition()) {
         error = "display composition on the GPU is unavailable on this driver";
         return false;

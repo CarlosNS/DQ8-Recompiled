@@ -88,6 +88,9 @@ struct GsTextureCacheStats {
     // Updates answered by a texture already on the GPU, and texels sent to it.
     uint64_t contentHits = 0u;
     uint64_t texelsUploaded = 0u;
+    // Whole textures known by the name nameUpload gave them, and read back.
+    uint64_t namedByUpload = 0u;
+    uint64_t wholeReads = 0u;
     uint64_t evictions = 0u;
     uint64_t texelsExpanded = 0u;
     // Textures sourced from a region a render target owns. Correct, but the
@@ -133,6 +136,13 @@ public:
 
     // Marks entries stale; repeated tile writes coalesce until the next acquire.
     void invalidate(const GsPageSet &pages, InvalidationSource source, uint32_t lanes = kGsAllBytes);
+
+    // A payload of a host write that local memory has just taken, `before` and
+    // `after` being the transfer's progress. A texture sent whole gets its
+    // name from the bytes on their way in: reading them back out of local
+    // memory misses the cache for nearly every word on a small device.
+    void nameUpload(const GSTransferCommand &command, const GSTransferSnapshot &before,
+                    const GSTransferSnapshot &after, const uint8_t *data, uint32_t sizeBytes);
 
     const GsTextureCacheStats &stats() const { return m_stats; }
     void resetStats() { m_stats = {}; }
@@ -191,6 +201,15 @@ private:
         bool renderable = false;
     };
 
+    // A texture-shaped rectangle of local memory that has held one host write,
+    // and nothing else, since `pages` were last invalidated.
+    struct UploadName {
+        uint32_t base = 0u, bufferWidth = 0u, psm = 0u, width = 0u, height = 0u;
+        GsPageSet pages;
+        uint64_t texels = 0u; // as readTexels names them
+    };
+    const UploadName *findName(const GsTextureKey &key) const;
+
     bool build(const GsTextureKey &key, Entry &entry, std::string &error);
     bool resolveSource(const GsTextureKey &key, const GsRegion &region, std::string &error);
     // Pages a palette read needs current in local memory.
@@ -239,6 +258,12 @@ private:
     mutable GsTextureKey m_lastSourceKey{};
     mutable GsPageSet m_lastSourcePages{};
     mutable bool m_lastSourceValid = false;
+    std::vector<UploadName> m_names;
+    // The write still arriving, the hash of what has, and how many times its
+    // pages were invalidated since the last payload: once is its own doing.
+    UploadName m_arriving;
+    bool m_arrivingNamed = false;
+    uint32_t m_arrivingInvalidations = 0u;
     // readTexels' result, whether it is a whole texture that share() left to
     // its caller, its scratch, and the palette as final RGBA.
     std::vector<uint8_t> m_raw;

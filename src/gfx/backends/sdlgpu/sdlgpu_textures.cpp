@@ -25,6 +25,8 @@ constexpr size_t kMaxEntries = 2048u;
 constexpr uint64_t kIdleFrames = 300u;
 constexpr uint64_t kMaxIdleBytes = 64u << 20u;
 constexpr size_t kMaxSeenContents = 8192u;
+// Far more than the textures local memory holds at once.
+constexpr size_t kMaxUploadNames = 128u;
 
 uint32_t rgba5551To8888(uint32_t value) {
     const uint32_t r = (value & 0x1fu) << 3u;
@@ -175,17 +177,48 @@ uint64_t foldMultiply(uint64_t a, uint64_t b) {
     return static_cast<uint64_t>(product) ^ static_cast<uint64_t>(product >> 64u);
 }
 
-uint64_t hashBytes(uint64_t hash, const uint8_t *data, size_t size) {
-    constexpr uint64_t kA = 0xa0761d6478bd642full, kB = 0xe7037ed1a0b428dbull;
-    size_t i = 0;
-    for (; i + 16u <= size; i += 16u) {
+constexpr uint64_t kHashA = 0xa0761d6478bd642full, kHashB = 0xe7037ed1a0b428dbull;
+
+// The whole blocks of 16 bytes in data; hashEnd takes what is left.
+uint64_t hashBlocks(uint64_t hash, const uint8_t *data, size_t size) {
+    for (size_t i = 0; i + 16u <= size; i += 16u) {
         uint64_t words[2];
         std::memcpy(words, data + i, sizeof(words));
-        hash = foldMultiply(words[0] ^ kA, words[1] ^ hash);
+        hash = foldMultiply(words[0] ^ kHashA, words[1] ^ hash);
     }
-    uint64_t tail[2] = {};
-    std::memcpy(tail, data + i, size - i);
-    return foldMultiply(foldMultiply(tail[0] ^ kA, tail[1] ^ hash) ^ kB, size ^ kB);
+    return hash;
+}
+
+// `size`: of everything hashed, whose last size % 16 bytes are at `tail`.
+uint64_t hashEnd(uint64_t hash, const uint8_t *tail, size_t size) {
+    uint64_t words[2] = {};
+    std::memcpy(words, tail, size % 16u);
+    return foldMultiply(foldMultiply(words[0] ^ kHashA, words[1] ^ hash) ^ kHashB, size ^ kHashB);
+}
+
+uint64_t hashBytes(uint64_t hash, const uint8_t *data, size_t size) {
+    return hashEnd(hashBlocks(hash, data, size), data + size / 16u * 16u, size);
+}
+
+// Dimensions and format are part of a texture's name: the same bytes read as
+// 64x64 and as 128x128 are different pictures.
+uint64_t hashShape(uint32_t width, uint32_t height, uint32_t psm) {
+    return hashStep(hashStep(hashStep(kHashSeed, width), height), psm);
+}
+
+// Formats a host write carries exactly as readTexels lays them out, and how
+// many bytes a texel takes; 0 for the others.
+uint32_t uploadedTexelBytes(uint32_t psm) {
+    switch (psm) {
+    case GS_PSM_CT32:
+    case GS_PSM_Z32:
+        return 4u;
+    case GS_PSM_T8:
+    case GS_PSM_T8H:
+        return 1u;
+    default:
+        return 0u;
+    }
 }
 
 } // namespace
@@ -232,6 +265,8 @@ void GsTextureCache::reset() {
     }
     m_entries.clear();
     m_contents.clear();
+    m_names.clear();
+    m_arrivingNamed = false;
 }
 
 void GsTextureCache::endFrame() {
@@ -275,6 +310,62 @@ void GsTextureCache::invalidate(const GsPageSet &pages, InvalidationSource sourc
             entry.dirtyPages |= entry.texelPages & pages;
         entry.clutDirty = entry.clutDirty || (entry.clutPages & pages).any();
     }
+    const auto overwritten = [&](const UploadName &name) {
+        return (gsByteLanes(name.psm) & lanes) != 0u && (name.pages & pages).any();
+    };
+    std::erase_if(m_names, overwritten);
+    if (m_arrivingNamed && overwritten(m_arriving))
+        ++m_arrivingInvalidations;
+}
+
+void GsTextureCache::nameUpload(const GSTransferCommand &command, const GSTransferSnapshot &before,
+                                const GSTransferSnapshot &after, const uint8_t *data, uint32_t sizeBytes) {
+    static const bool disabled = std::getenv("DQ8_GFX_READ_UPLOADS") != nullptr;
+    const uint32_t texelBytes = uploadedTexelBytes(command.bitbltbuf.dpsm);
+    if (before.direction != 0u || before.totalPixels == 0u || texelBytes == 0u || disabled) {
+        m_arrivingNamed = false;
+        return;
+    }
+    if (before.copiedPixels == 0u) {
+        const uint32_t width = command.trxreg.rrw, height = command.trxreg.rrh;
+        m_arriving = {command.bitbltbuf.dbp, std::max<uint32_t>(command.bitbltbuf.dbw, 1u),
+                      command.bitbltbuf.dpsm, width, height, {}, hashShape(width, height, command.bitbltbuf.dpsm)};
+        gsMarkPages(m_arriving.pages, m_arriving.base, m_arriving.bufferWidth, m_arriving.psm, width, height);
+        // Every texel must have a place of its own.
+        const GsPageExtent page = gsPageExtent(m_arriving.psm);
+        const uint32_t rowPages = m_arriving.bufferWidth * 64u / page.width;
+        m_arrivingNamed = command.trxpos.dsax == 0u && command.trxpos.dsay == 0u &&
+                          width <= rowPages * page.width &&
+                          (height + page.height - 1u) / page.height * rowPages < kGsPageCount;
+    } else if (m_arrivingInvalidations != 1u) {
+        m_arrivingNamed = false; // Something else wrote there since.
+    }
+    m_arrivingInvalidations = 0u;
+    if (!m_arrivingNamed)
+        return;
+    const bool last = after.copiedPixels >= before.totalPixels;
+    const uint32_t bytes = (before.totalPixels - before.copiedPixels) * texelBytes;
+    // Payloads come in quadwords, which is what the hash steps by.
+    if (last ? sizeBytes < bytes : sizeBytes % 16u != 0u || sizeBytes != (after.copiedPixels - before.copiedPixels) * texelBytes) {
+        m_arrivingNamed = false;
+        return;
+    }
+    m_arriving.texels = hashBlocks(m_arriving.texels, data, last ? bytes : sizeBytes);
+    if (!last)
+        return;
+    m_arriving.texels = hashEnd(m_arriving.texels, data + bytes / 16u * 16u, size_t(before.totalPixels) * texelBytes);
+    m_arrivingNamed = false;
+    if (m_names.size() < kMaxUploadNames)
+        m_names.push_back(m_arriving);
+}
+
+const GsTextureCache::UploadName *GsTextureCache::findName(const GsTextureKey &key) const {
+    for (const UploadName &name : m_names) {
+        if (name.base == key.tbp0 && name.bufferWidth == key.tbw && name.psm == key.psm && name.width == key.width &&
+            name.height == key.height)
+            return &name;
+    }
+    return nullptr;
 }
 
 void GsTextureCache::markTexelPages(const GsTextureKey &key, GsPageSet &pages) const {
@@ -470,10 +561,7 @@ uint64_t GsTextureCache::readTexels(const GsTextureKey &key, const GsRegion &reg
         }
         row += static_cast<size_t>(width) * (indexed ? 1u : 4u);
     }
-    // Dimensions and format go in too: the same bytes read as 64x64 and as
-    // 128x128 are different pictures.
-    const uint64_t shape = hashStep(hashStep(hashStep(kHashSeed, key.width), key.height), key.psm);
-    return hashBytes(shape, m_raw.data(), m_raw.size());
+    return hashBytes(hashShape(key.width, key.height, key.psm), m_raw.data(), m_raw.size());
 }
 
 // Expands the texels readTexels left in m_raw to RGBA8 at `out`.
@@ -786,30 +874,39 @@ bool GsTextureCache::share(const GsTextureKey &key, Entry &entry, bool &settled,
     if (!resolveSource(key, whole, error))
         return false;
 
-    const uint64_t texels = readTexels(key, whole);
-    m_rawWhole = true;
+    const UploadName *name = findName(key);
+    const uint64_t texels = name ? name->texels : readTexels(key, whole);
+    m_rawWhole = !name;
+    ++(name ? m_stats.namedByUpload : m_stats.wholeReads);
+    static const bool check = std::getenv("DQ8_GFX_CHECK_GPU_TEXTURES") != nullptr;
+    if (check && name && readTexels(key, whole) != texels)
+        std::fprintf(stderr, "[texture-check] %ux%u psm %02x at %x is not what was uploaded\n", key.width, key.height,
+                     key.psm, key.tbp0);
     settled = !entry.content && entry.own && !entry.clutUploadPending && texels == entry.identity.texels;
     entry.identity.texels = texels;
     if (!settled) {
-        const GsTextureContentKey name{entry.identity, key.texa};
-        auto found = m_contents.find(name);
+        const GsTextureContentKey shown{entry.identity, key.texa};
+        auto found = m_contents.find(shown);
         if (found != m_contents.end()) {
             ++m_stats.contentHits;
         } else {
             if (m_seen.size() >= kMaxSeenContents)
                 m_seen.clear();
-            if (m_seen.insert(GsTextureContentKeyHash{}(name)).second)
+            if (m_seen.insert(GsTextureContentKeyHash{}(shown)).second)
                 return true;
             Content content{};
             content.texture = createTexture(key, SDL_GPU_TEXTUREUSAGE_SAMPLER, error);
             if (!content.texture)
                 return false;
+            if (!m_rawWhole)
+                readTexels(key, whole);
+            m_rawWhole = true;
             if (!uploadRegion(key, content.texture, whole, true, error)) {
                 SDL_ReleaseGPUTexture(m_device.handle(), content.texture);
                 return false;
             }
             content.bytes = static_cast<uint64_t>(key.width) * key.height * 4u;
-            found = m_contents.emplace(name, content).first;
+            found = m_contents.emplace(shown, content).first;
         }
         setContent(entry, &found->second);
         settled = true;

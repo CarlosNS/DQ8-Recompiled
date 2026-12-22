@@ -5,6 +5,7 @@
 #pragma once
 
 #include "gfx/backends/sdlgpu/sdlgpu_scale.h"
+#include "gfx/backends/sdlgpu/sdlgpu_submitter.h"
 #include "gfx/gs/gs_state.h"
 
 #include <SDL3/SDL_gpu.h>
@@ -195,8 +196,10 @@ public:
     // Ends one operation in commands(). Submits when much is already queued,
     // or always with DQ8_GFX_SUBMIT_EACH=1.
     bool finishCommands();
-    // Submits everything recorded. `fence`, when given, completes with it.
-    bool submitCommands(SDL_GPUFence **fence = nullptr);
+    // Submits everything recorded. `fence`, when given, completes with it;
+    // submitter() waits for it.
+    bool submitCommands(GpuSubmissionFence *fence = nullptr);
+    GpuSubmitter &submitter() { return m_submitter; }
     // Changes at each submission: a texture last used under another serial is
     // not read by any work still open.
     uint64_t serial() const { return m_serial; }
@@ -247,7 +250,7 @@ public:
 
     bool composeDisplay(SDL_GPUTexture *circuit1, SDL_GPUTexture *circuit2,
                         SDL_GPUTexture *destination, uint32_t width, uint32_t height,
-                        const GsDisplayUniforms &uniforms, SDL_GPUFence *&completed, std::string &error);
+                        const GsDisplayUniforms &uniforms, GpuSubmissionFence &completed, std::string &error);
 
     // Creates the composition pipeline and checks it once against the CPU
     // result on a small test picture (some drivers compose nothing). False:
@@ -255,7 +258,7 @@ public:
     bool ensureDisplayComposition();
 
     bool downloadTexture(SDL_GPUTexture *texture, uint32_t width, uint32_t height,
-                         std::vector<uint8_t> &pixels, std::string &error) const;
+                         std::vector<uint8_t> &pixels, std::string &error);
 
     // One point-sampled clamp sampler. Filtering and GS wrap modes are done in
     // the fragment shader, which needs raw texel fetches, so the sampler's own
@@ -279,6 +282,7 @@ public:
 
 private:
     SDL_GPUDevice *m_device = nullptr;
+    GpuSubmitter m_submitter;
     SDL_GPUShader *m_vertexShader = nullptr;
     // Goes with the specialised fragment shaders.
     SDL_GPUShader *m_specialVertexShader = nullptr;
@@ -311,7 +315,7 @@ private:
     bool createDisplayPipeline(int shader, std::string &error);
     bool drawDisplay(SDL_GPUTexture *circuit1, SDL_GPUTexture *circuit2, SDL_GPUTexture *destination,
                      uint32_t width, uint32_t height, const GsDisplayUniforms &uniforms,
-                     SDL_GPUFence *&completed, std::string &error);
+                     GpuSubmissionFence &completed, std::string &error);
     bool testDisplayComposition(std::string &detail);
     SDL_GPUGraphicsPipeline *m_index8Pipeline = nullptr;
     SDL_GPUTexture *m_index8Palette = nullptr;

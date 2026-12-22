@@ -21,10 +21,12 @@ mkdir -p "$WORK"
 # The same patch also sets the offscreen desktop size from
 # SDL_OFFSCREEN_DISPLAY_MODE=WxH (the swapchain follows the window size) and,
 # with SDL_VULKAN_WAIT_BEFORE_PRESENT=1, waits for a frame before presenting
-# it (the PowerVR's display swapchain showed half-drawn frames).
+# it (the PowerVR's display swapchain showed half-drawn frames). In the
+# Vulkan renderer it adds the SDL_DQ8_* functions and lets a command buffer be
+# submitted by another thread than the one that recorded it.
 # Applied to clean copies of the files it touches, so a newer version of the
 # patch replaces an older one.
-git -C "$WORK/src" checkout -- src/video/offscreen src/gpu/vulkan
+git -C "$WORK/src" checkout -- include/SDL3/SDL_gpu.h src/video/offscreen src/gpu/vulkan
 patch -d "$WORK/src" -p1 < "$ROOT/tools/portmaster/sdl3-offscreen-vulkan-display.patch"
 cmake -S "$WORK/src" -B "$WORK/arm" -G Ninja \
   -DCMAKE_TOOLCHAIN_FILE="$ROOT/cmake/toolchains/linux-aarch64-clang.cmake" -DDQ8_SYSROOT="$DQ8_SYSROOT" \

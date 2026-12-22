@@ -245,9 +245,10 @@ int main(int argc, char **argv) try {
             static_cast<unsigned long long>(s.renderPasses),
             static_cast<unsigned long long>(s.feedbackCopies),
             static_cast<unsigned long long>(s.gpuLocalCopies));
-        std::printf("textures: builds=%llu updates=%llu content-hits=%llu uploaded-ktexels=%llu\n",
+        std::printf("textures: builds=%llu updates=%llu content-hits=%llu uploaded-ktexels=%llu named-by-upload=%llu whole-reads=%llu\n",
             static_cast<unsigned long long>(s.textureBuilds), static_cast<unsigned long long>(s.texturePartialUpdates),
-            static_cast<unsigned long long>(s.textureContentHits), static_cast<unsigned long long>(s.texelsUploaded / 1024u));
+            static_cast<unsigned long long>(s.textureContentHits), static_cast<unsigned long long>(s.texelsUploaded / 1024u),
+            static_cast<unsigned long long>(s.texturesNamedByUpload), static_cast<unsigned long long>(s.textureWholeReads));
         std::printf("presents: native=%llu cpu-composed=%llu gpu-composed=%llu\n",
             static_cast<unsigned long long>(s.nativePresents),
             static_cast<unsigned long long>(s.composedPresents),

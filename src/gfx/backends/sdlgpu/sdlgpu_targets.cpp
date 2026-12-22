@@ -876,16 +876,13 @@ bool GsTargetCache::resolveSurfaces(const std::vector<GsSurface *> &surfaces,
         offset += (source.w * source.h * 4u + 255u) & ~255u;
     }
     SDL_EndGPUCopyPass(copy);
-    SDL_GPUFence *fence = nullptr;
+    GpuSubmissionFence fence;
     if (!m_device.submitCommands(&fence)) {
         error = std::string("SDL_SubmitGPUCommandBufferAndAcquireFence(resolve batch): ") + SDL_GetError();
         release();
         return false;
     }
-    SDL_GPUFence *fences[] = {fence};
-    const bool waited = SDL_WaitForGPUFences(device, true, fences, 1u);
-    SDL_ReleaseGPUFence(device, fence);
-    if (!waited) {
+    if (!m_device.submitter().settle(fence)) {
         error = std::string("SDL_WaitForGPUFences(resolve batch): ") + SDL_GetError();
         release();
         return false;
@@ -1322,16 +1319,13 @@ bool GsTargetCache::downloadScaled(GsSurface &surface,
     SDL_DownloadFromGPUTexture(copy, &source, &destination);
     SDL_EndGPUCopyPass(copy);
 
-    SDL_GPUFence *fence = nullptr;
+    GpuSubmissionFence fence;
     if (!m_device.submitCommands(&fence)) {
         error = std::string("SDL_SubmitGPUCommandBufferAndAcquireFence(resolve): ") + SDL_GetError();
         release();
         return false;
     }
-    SDL_GPUFence *fences[] = {fence};
-    const bool waited = SDL_WaitForGPUFences(device, true, fences, 1u);
-    SDL_ReleaseGPUFence(device, fence);
-    if (!waited) {
+    if (!m_device.submitter().settle(fence)) {
         error = std::string("SDL_WaitForGPUFences(resolve): ") + SDL_GetError();
         release();
         return false;
