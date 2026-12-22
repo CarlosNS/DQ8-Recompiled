@@ -60,7 +60,8 @@ if [ "$RENDERER" = gpu ]; then
   $GPTOKEYB "dq8-gpu" &
   pm_platform_helper "$GAMEDIR/dq8-gpu"
   START=$SECONDS
-  (. "$GAMEDIR/gpu-env.sh"; exec ./dq8-gpu "${ARGS[@]}" --gs=sdlgpu)
+  # Short of memory, the system stops the game rather than locking up.
+  (echo 900 > /proc/self/oom_score_adj 2>/dev/null; . "$GAMEDIR/gpu-env.sh"; exec ./dq8-gpu "${ARGS[@]}" --gs=sdlgpu)
   STATUS=$?
   # 130, 137 and 143 are the player quitting through PortMaster's hotkey.
   case "$STATUS" in 0|130|137|143) STATUS="" ;; esac
