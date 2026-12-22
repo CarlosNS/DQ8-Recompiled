@@ -1062,9 +1062,11 @@ bool partialTargetRefreshCase(Harness &harness) {
         // A refresh at a nonzero origin must retain the target's other pages.
         harness.submit(spriteBatch(state, 8, 8, 16, 16, rgba(48, 160, 32, 128)));
         harness.finish();
-        if (reportBackendError(harness, "partial target refresh") ||
-            harness.gpu->stats().colorRefreshes != (scale == 1u ? 1u : 2u)) {
-            std::fprintf(stderr, "FAIL: partial target refresh upload count\n");
+        // Only the write is refreshed: the first sprite replaces the whole
+        // surface, so what guest memory held before it is never uploaded.
+        if (reportBackendError(harness, "partial target refresh") || harness.gpu->stats().colorRefreshes != 1u) {
+            std::fprintf(stderr, "FAIL: partial target refresh upload count: %llu at scale %u\n",
+                         static_cast<unsigned long long>(harness.gpu->stats().colorRefreshes), scale);
             return false;
         }
         for (uint32_t y = 0; y < kSurfaceHeight; ++y) {
