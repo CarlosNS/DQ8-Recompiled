@@ -45,6 +45,7 @@
 #include "gfx/backends/sdlgpu/sdlgpu_backend.h"
 #include "gfx/backends/sdlgpu/sdlgpu_scale.h"
 #include "gfx/backends/sdlgpu/sdlgpu_submitter.h"
+#include "game_menu_gpu.h"
 #include "ui/ui_overlay.h"
 #include "../../tools/runtime/gs_fan_probe.h"
 #include "runtime/ps2_pad_host.h"
@@ -54,9 +55,15 @@
 namespace
 {
     // Publish input after presenting when SDL owns the window.
+    struct SdlGpuPresenter
+    {
+        dq8::gfx::SdlGpuBackend *backend = nullptr;
+        dq8::GpuGameMenu *menu = nullptr; // on a handheld
+    };
+
     bool pumpSdlGpuPresenter(void *userData)
     {
-        auto *backend = static_cast<dq8::gfx::SdlGpuBackend *>(userData);
+        const auto &[backend, menu] = *static_cast<const SdlGpuPresenter *>(userData);
         if (!backend->pumpEvents())
         {
             return false;
@@ -66,6 +73,8 @@ namespace
         uint32_t sticks = 0u;
         backend->hostPadState(held, pressed, sticks);
         ps2PadPublishHostState(held, pressed, sticks);
+        if (menu)
+            menu->update();
         return true;
     }
 
@@ -419,6 +428,8 @@ int main(int argc, char **argv)
     std::unique_ptr<dq8::gfx::SdlGpuBackend> sdlBackend;
     // Declared after the runtime, so it goes before the backend it draws with.
     std::unique_ptr<dq8::ui::Overlay> menu;
+    std::unique_ptr<dq8::GpuGameMenu> handheldMenu;
+    SdlGpuPresenter presenter;
     std::string backendError;
     if (rasterBackend == "sdlgpu")
     {
@@ -462,9 +473,25 @@ int main(int argc, char **argv)
             }
             else
             {
-                runtime.setExternalPresenter(&pumpSdlGpuPresenter, sdlBackend.get());
-                menu = createMenu(runtime, *sdlBackend, std::move(settings), settingsPath,
-                                  configPath.empty() ? nullptr : &gameConfig, slots, sound);
+                presenter.backend = sdlBackend.get();
+                runtime.setExternalPresenter(&pumpSdlGpuPresenter, &presenter);
+                // Where the game has the whole screen, as the launchers of
+                // handhelds say: the menu the software renderer has there too.
+                const char *full = std::getenv("PS2X_FULLSCREEN");
+                if (full && full[0] == '1')
+                {
+                    std::string menuError;
+                    handheldMenu = dq8::createGpuGameMenu(runtime, *sdlBackend, gameConfig, slots, sound, menuError);
+                    if (!handheldMenu)
+                        std::fprintf(stderr, "[dq8] in-game menu unavailable: %s\n", menuError.c_str());
+                    presenter.menu = handheldMenu.get();
+                    sdlBackend->setOverlay(handheldMenu.get());
+                }
+                else
+                {
+                    menu = createMenu(runtime, *sdlBackend, std::move(settings), settingsPath,
+                                      configPath.empty() ? nullptr : &gameConfig, slots, sound);
+                }
             }
         }
     }
@@ -637,7 +664,7 @@ int main(int argc, char **argv)
     if (!std::getenv("DQ8_DISABLE_VU_BOUNDS_FIX") && !dq8::installVuBoundsComparisons(runtime))
         std::fprintf(stderr, "[dq8] VU bounds comparison repair could not be installed\n");
 
-    // Both menus have set the mode by now; DQ8_SHADOWS is for one run.
+    // The menus have set the mode by now; DQ8_SHADOWS is for one run.
     if (dq8::installShadowOption(runtime))
     {
         if (const char *shadows = std::getenv("DQ8_SHADOWS"))
@@ -686,7 +713,7 @@ int main(int argc, char **argv)
     std::printf("[dq8] starting execution at 0x%08X\n", entryPoint);
 #if defined(DQ8_HAS_SDLGPU)
     // Both feed the window's menu, so they are installed only with one.
-    const bool hasMenu = menu != nullptr;
+    const bool hasMenu = menu != nullptr || handheldMenu != nullptr;
     if (hasMenu && dq8::installScreenSizeProbe(runtime))
         sdlWindowBackend->setGameWidescreenQuery(&dq8::gameScreenSize);
 #else
@@ -754,6 +781,9 @@ int main(int argc, char **argv)
     if (sdlWindowBackend)
         sdlWindowBackend->setOverlay(nullptr);
     menu.reset();
+    if (handheldMenu)
+        handheldMenu->close(); // may start the game again
+    handheldMenu.reset();
 #endif
     slots.restartIfAsked(); // the other menu did it before its window closed
     std::printf("[dq8] PS2Runtime::run() returned\n");

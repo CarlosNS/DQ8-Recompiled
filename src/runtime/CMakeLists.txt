@@ -20,7 +20,7 @@ option(DQ8_LINK_OVERLAYS
 
 if(DQ8_LINK_GENERATED)
     target_sources(dq8 PRIVATE screen_size.cpp shadows.cpp vu_bounds.cpp perf_monitor.cpp game_config.cpp game_menu.cpp
-        save_slots.cpp)
+        game_menu_window.cpp save_slots.cpp)
     # The menu's font, Dear ImGui's Roboto Medium (Apache 2.0), compiled in.
     # Without the submodule the menu uses raylib's own.
     set(DQ8_MENU_FONT "${CMAKE_SOURCE_DIR}/thirdparty/imgui/misc/fonts/Roboto-Medium.ttf")
@@ -34,7 +34,7 @@ if(DQ8_LINK_GENERATED)
             COMMENT "Embedding the menu font"
             VERBATIM)
         target_sources(dq8 PRIVATE "${DQ8_MENU_FONT_SOURCE}")
-        set_source_files_properties(game_menu.cpp PROPERTIES COMPILE_DEFINITIONS DQ8_MENU_FONT=1)
+        set_source_files_properties(game_menu_window.cpp PROPERTIES COMPILE_DEFINITIONS DQ8_MENU_FONT=1)
     endif()
     if(NOT TARGET ps2_runtime)
         message(FATAL_ERROR
@@ -124,7 +124,8 @@ if(DQ8_LINK_GENERATED)
     # The hardware GS backend, when SDL3 was found. Selected at runtime with
     # --gs=sdlgpu; without it dq8 still runs on the software rasteriser.
     if(TARGET dq8_gfx_sdlgpu)
-        # The in-game menu (F1) draws over the same window.
+        # The in-game menus draw over the same window.
+        target_sources(dq8 PRIVATE game_menu_gpu.cpp)
         target_link_libraries(dq8 PRIVATE dq8_gfx_sdlgpu dq8_ui)
         target_compile_definitions(dq8 PRIVATE DQ8_HAS_SDLGPU=1)
         message(STATUS "dq8: SDL GPU backend available (--gs=sdlgpu)")

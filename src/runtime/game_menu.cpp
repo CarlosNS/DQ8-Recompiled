@@ -1,12 +1,11 @@
 #include "game_menu.h"
 
 #include "game_config.h"
+#include "game_menu_screen.h"
 #include "save_slots.h"
 #include "shadows.h"
 
 #include "ps2_runtime.h"
-#include "raylib.h"
-#include "rlgl.h"
 #include "runtime/ee_scheduler.h"
 #include "runtime/host_options.h"
 #include "runtime/ps2_native_iop.h"
@@ -14,6 +13,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -24,11 +24,6 @@
 #include <string>
 #include <utility>
 #include <vector>
-
-#if defined(DQ8_MENU_FONT)
-extern const unsigned char kGameMenuFont[];
-extern const unsigned int kGameMenuFont_size;
-#endif
 
 namespace dq8 {
 namespace {
@@ -113,6 +108,7 @@ struct Row {
     std::vector<Choice> choices;
     std::string fallback; // the value when dq8.conf has none
     bool atRestart = false;
+    bool already = false; // in effect by the time the menu is made
     std::function<void(const std::string &)> apply;
     std::function<void()> press;
     int chosen = 0;
@@ -131,10 +127,21 @@ ps2x::DisplayAspect aspectOf(const std::string &value) {
                                 : ps2x::DisplayAspect::Auto;
 }
 
-class GameMenu {
+double now() {
+    static const auto start = std::chrono::steady_clock::now();
+    return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+}
+
+constexpr MenuColor kPanel{16, 24, 58, 245}, kBorder{214, 220, 236, 255}, kGold{240, 200, 96, 255},
+    kWhite{240, 242, 250, 255}, kMuted{160, 168, 196, 255}, kRowShade{255, 255, 255, 28};
+} // namespace
+
+class GameMenu::Impl {
 public:
-    GameMenu(PS2Runtime &runtime, GameConfig &config, SaveSlots &slots, bool sound)
-        : m_runtime(runtime), m_config(config), m_slots(slots), m_sound(sound) {
+    Impl(PS2Runtime &runtime, GameConfig &config, SaveSlots &slots, MenuScreen &screen, bool sound,
+         std::function<void(int percent)> setScale)
+        : m_runtime(runtime), m_config(config), m_slots(slots), m_screen(screen), m_sound(sound),
+          m_setScale(std::move(setScale)) {
         buildRows();
         loadScript();
         for (Row &row : m_rows) {
@@ -146,17 +153,18 @@ public:
                     row.chosen = static_cast<int>(index);
         }
         for (Row &row : m_rows)
-            if (row.apply)
+            if (row.apply && !row.already)
                 row.apply(row.choices[row.chosen].value);
     }
 
-    void draw() {
+    // Reads the pad. `menuKey`: the key that opens and closes the menu went down.
+    void update(bool menuKey) {
         const uint32_t held = heldButtons() | scriptedButtons();
         const uint32_t pressed = held & ~m_held;
-        const bool toggle = IsKeyPressed(KEY_F1) || ((held & kSelect) != 0u && (pressed & (kTriangle | kSquare)) != 0u);
+        const bool toggle = menuKey || ((held & kSelect) != 0u && (pressed & (kTriangle | kSquare)) != 0u);
         m_held = held;
         if (toggle && !m_open)
-            takePicture();
+            m_screen.takePicture([this](SlotPicture picture) { m_picture = std::move(picture); });
         if (toggle)
             setOpen(!m_open);
         else if (m_open)
@@ -165,32 +173,26 @@ public:
             m_notice = *outcome == SaveSlots::Outcome::Saved ? text(kSaved) + (" " + std::to_string(m_savedSlot + 1))
                        : *outcome == SaveSlots::Outcome::NotNow ? text(kNotNow)
                                                                 : text(kSaveFailed);
-            m_noticeUntil = GetTime() + (*outcome == SaveSlots::Outcome::Saved ? 2.0 : 4.0);
+            m_noticeUntil = now() + (*outcome == SaveSlots::Outcome::Saved ? 2.0 : 4.0);
             readSlot();
         }
+    }
+
+    bool visible() const { return m_open || m_slots.saving() || now() < m_noticeUntil || !m_shot.empty(); }
+
+    void paint() {
         if (m_open)
-            paint();
+            paintPanel();
         else if (m_slots.saving())
             paintNotice(text(kSaving));
-        else if (GetTime() < m_noticeUntil)
+        else if (now() < m_noticeUntil)
             paintNotice(m_notice.c_str());
-        if (!m_shot.empty()) {
-            rlDrawRenderBatchActive();
-            const Image image = LoadImageFromScreen();
-            ExportImage(image, m_shot.c_str());
-            UnloadImage(image);
-            m_shot.clear();
-        }
+        if (!m_shot.empty())
+            m_screen.capture(std::exchange(m_shot, {}));
     }
 
     void close() {
         m_config.save();
-        if (m_fontLoaded)
-            UnloadFont(m_font);
-        m_fontLoaded = false;
-        if (m_slotTexture.id != 0u)
-            UnloadTexture(m_slotTexture);
-        m_slotTexture = {};
         m_slots.restartIfAsked();
     }
 
@@ -336,7 +338,7 @@ private:
                        "Weich mischt die Pixel beim Vergrößern; Scharf lässt sie, wie sie sind.",
                        "Morbido fonde i pixel nell'ingrandimento; Nitido li lascia come sono."};
         filter.key = "filter";
-        filter.fallback = "smooth";
+        filter.fallback = m_setScale ? "sharp" : "smooth";
         filter.choices = {{"smooth", {"Smooth", "Doux", "Suave", "Weich", "Morbido"}},
                           {"sharp", {"Sharp", "Net", "Nítido", "Scharf", "Nitido"}}};
         filter.apply = [](const std::string &value) { ps2x::hostOptions().sharpPixels = value == "sharp"; };
@@ -401,7 +403,8 @@ private:
         threads.fallback = "2";
         threads.atRestart = true;
         threads.choices = {{"1", same("1")}, {"2", same("2")}, {"3", same("3")}};
-        m_rows.push_back(std::move(threads));
+        if (!m_setScale) // the GPU renderer has none
+            m_rows.push_back(std::move(threads));
 
         Row geometry;
         geometry.page = 3;
@@ -447,7 +450,10 @@ private:
                       "Più bassa: più veloce e più sfocata."};
         scale.key = "gpu_scale";
         scale.fallback = "100";
-        scale.atRestart = true;
+        scale.atRestart = !m_setScale;
+        scale.already = true;
+        if (m_setScale)
+            scale.apply = [this](const std::string &value) { m_setScale(std::atoi(value.c_str())); };
         scale.choices = {{"100", same("100 %")}, {"75", same("75 %")}, {"50", same("50 %")}};
         m_rows.push_back(std::move(scale));
     }
@@ -487,10 +493,10 @@ private:
         if (m_script.empty())
             return 0u;
         if (m_scriptStart < 0.0)
-            m_scriptStart = GetTime();
+            m_scriptStart = now();
         uint32_t held = 0u;
         for (Step &step : m_script) {
-            const double since = GetTime() - m_scriptStart - step.at;
+            const double since = now() - m_scriptStart - step.at;
             if (since < 0.0 || step.done)
                 continue;
             m_shot = step.shot.empty() ? m_shot : step.shot;
@@ -514,14 +520,14 @@ private:
 
     uint32_t repeated(uint32_t held, uint32_t pressed) {
         const uint32_t directions = held & (kUp | kDown | kLeft | kRight);
-        const double now = GetTime();
+        const double time = now();
         if ((pressed & directions) != 0u || directions == 0u) {
-            m_repeatAt = now + 0.4;
+            m_repeatAt = time + 0.4;
             return 0u;
         }
-        if (now < m_repeatAt)
+        if (time < m_repeatAt)
             return 0u;
-        m_repeatAt = now + 0.12;
+        m_repeatAt = time + 0.12;
         return directions;
     }
 
@@ -579,89 +585,41 @@ private:
         }
     }
 
-    void loadFont(int size) {
-        if (size == m_fontSize)
-            return;
-        if (m_fontLoaded)
-            UnloadFont(m_font);
-        m_fontLoaded = false;
-        m_fontSize = size;
-        m_font = GetFontDefault();
-#if defined(DQ8_MENU_FONT)
-        std::vector<int> codepoints;
-        for (int code = 0x20; code < 0x180; ++code)
-            if (code < 0x7F || code >= 0xA0)
-                codepoints.push_back(code);
-        const Font font = LoadFontFromMemory(".ttf", kGameMenuFont, static_cast<int>(kGameMenuFont_size), size,
-                                             codepoints.data(), static_cast<int>(codepoints.size()));
-        if (font.texture.id != 0u && font.texture.id != m_font.texture.id) {
-            m_font = font;
-            m_fontLoaded = true;
-            SetTextureFilter(m_font.texture, TEXTURE_FILTER_BILINEAR);
-        }
-#endif
-    }
-
-    float width(const char *string, float size) const { return MeasureTextEx(m_font, string, size, 0.0f).x; }
-    void write(const char *string, float x, float y, float size, Color color) const {
-        DrawTextEx(m_font, string, Vector2{std::floor(x), std::floor(y)}, size, 0.0f, color);
+    float width(const char *string, float size) const { return m_screen.textWidth(string, size); }
+    void write(const char *string, float x, float y, float size, MenuColor color) const {
+        m_screen.text(string, std::floor(x), std::floor(y), size, color);
     }
 
     void readSlot() {
         m_slotInfo = m_slots.read(m_slot);
-        m_slotTextureStale = true;
-    }
-
-    // The game's picture before the menu covers it, for the slot.
-    void takePicture() {
-        rlDrawRenderBatchActive();
-        Image image = LoadImageFromScreen();
-        ImageFormat(&image, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8);
-        m_picture = SlotPicture::from(static_cast<const uint8_t *>(image.data), image.width, image.height);
-        UnloadImage(image);
-    }
-
-    void updateSlotTexture() {
-        if (!m_slotTextureStale)
-            return;
-        m_slotTextureStale = false;
-        if (m_slotTexture.id != 0u)
-            UnloadTexture(m_slotTexture);
-        m_slotTexture = {};
-        if (m_slotInfo.picture.rgba.empty())
-            return;
-        const Image image{m_slotInfo.picture.rgba.data(), SlotPicture::kWidth, SlotPicture::kHeight, 1,
-                          PIXELFORMAT_UNCOMPRESSED_R8G8B8A8};
-        m_slotTexture = LoadTextureFromImage(image);
-        SetTextureFilter(m_slotTexture, TEXTURE_FILTER_BILINEAR);
+        m_slotPictureStale = true;
     }
 
     float unitSize() const {
-        const float width = static_cast<float>(GetScreenWidth()), height = static_cast<float>(GetScreenHeight());
+        const float width = m_screen.width(), height = m_screen.height();
         return std::floor(std::max(12.0f, std::min(height / 20.0f, width / 27.0f)));
     }
 
     // A line over the running game, at the bottom.
     void paintNotice(const char *notice) {
         const float unit = unitSize();
-        loadFont(static_cast<int>(unit));
+        m_screen.prepareText(static_cast<int>(unit));
         const float wide = width(notice, unit) + unit * 1.6f;
-        const Rectangle box{std::floor((static_cast<float>(GetScreenWidth()) - wide) * 0.5f),
-                            std::floor(static_cast<float>(GetScreenHeight()) - unit * 2.6f), wide, unit * 1.8f};
-        DrawRectangleRounded(box, 0.4f, 6, Color{16, 24, 58, 230});
-        write(notice, box.x + unit * 0.8f, box.y + unit * 0.4f, unit, Color{240, 242, 250, 255});
+        const MenuBox box{std::floor((m_screen.width() - wide) * 0.5f), std::floor(m_screen.height() - unit * 2.6f), wide,
+                          unit * 1.8f};
+        m_screen.fill(box, unit * 0.36f, MenuColor{16, 24, 58, 230});
+        write(notice, box.x + unit * 0.8f, box.y + unit * 0.4f, unit, kWhite);
     }
 
-    void paint() {
-        updateSlotTexture();
-        constexpr Color kPanel{16, 24, 58, 245}, kBorder{214, 220, 236, 255}, kGold{240, 200, 96, 255},
-            kWhite{240, 242, 250, 255}, kMuted{160, 168, 196, 255}, kRowShade{255, 255, 255, 28};
-        const float screenWidth = static_cast<float>(GetScreenWidth());
-        const float screenHeight = static_cast<float>(GetScreenHeight());
+    void paintPanel() {
+        if (std::exchange(m_slotPictureStale, false))
+            m_screen.setPicture(m_slotInfo.picture);
+        const float screenWidth = m_screen.width();
+        const float screenHeight = m_screen.height();
         // Everything in units of a line of text, sized for the smallest side.
         const float unit = unitSize();
-        loadFont(static_cast<int>(unit));
-        DrawRectangle(0, 0, GetScreenWidth(), GetScreenHeight(), Color{0, 0, 0, 130});
+        m_screen.prepareText(static_cast<int>(unit));
+        m_screen.fill({0.0f, 0.0f, screenWidth, screenHeight}, 0.0f, MenuColor{0, 0, 0, 130});
         const float panelWidth = std::min(screenWidth - unit, unit * 26.0f);
         // Room for the fullest page, so that the panel keeps its size.
         size_t mostRows = 5u;
@@ -669,11 +627,10 @@ private:
             mostRows = std::max<size_t>(mostRows, std::count_if(m_rows.begin(), m_rows.end(),
                                                                 [page](const Row &row) { return row.page == page; }));
         const float panelHeight = unit * std::min(19.5f, 6.8f + 1.65f * static_cast<float>(mostRows));
-        const Rectangle panel{std::floor((screenWidth - panelWidth) * 0.5f),
-                              std::floor((screenHeight - panelHeight) * 0.5f), panelWidth, panelHeight};
-        const float roundness = unit * 0.8f / panelHeight;
-        DrawRectangleRounded(panel, roundness, 8, kPanel);
-        DrawRectangleRoundedLinesEx(panel, roundness, 8, std::max(2.0f, unit * 0.1f), kBorder);
+        const MenuBox panel{std::floor((screenWidth - panelWidth) * 0.5f),
+                            std::floor((screenHeight - panelHeight) * 0.5f), panelWidth, panelHeight};
+        m_screen.fill(panel, unit * 0.4f, kPanel);
+        m_screen.outline(panel, unit * 0.4f, std::max(2.0f, unit * 0.1f), kBorder);
 
         const float left = panel.x + unit * 1.1f;
         const float right = panel.x + panel.width - unit * 1.1f;
@@ -686,7 +643,7 @@ private:
             x -= width(name, unit);
             write(name, x, y + unit * 0.15f, unit, page == m_page ? kWhite : kMuted);
             if (page == m_page)
-                DrawRectangleRec(Rectangle{x, y + unit * 1.3f, width(name, unit), std::max(2.0f, unit * 0.1f)}, kGold);
+                m_screen.fill({x, y + unit * 1.3f, width(name, unit), std::max(2.0f, unit * 0.1f)}, 0.0f, kGold);
             x -= unit * 1.1f;
         }
         y += unit * 2.2f;
@@ -698,8 +655,7 @@ private:
             // Beside the slot's picture the rows end where it starts.
             const float shade = right - left + (m_page == 0 && index > 0u ? -unit * 8.4f : unit * 0.8f);
             if (here)
-                DrawRectangleRounded(Rectangle{left - unit * 0.4f, y - unit * 0.25f, shade, unit * 1.5f},
-                                     0.3f, 6, kRowShade);
+                m_screen.fill({left - unit * 0.4f, y - unit * 0.25f, shade, unit * 1.5f}, unit * 0.22f, kRowShade);
             write(text(row.label), left, y, unit, here ? kGold : kWhite);
             if (!row.choices.empty()) {
                 const std::string value = std::string("<  ") + text(row.choices[row.chosen].label) + "  >";
@@ -722,31 +678,29 @@ private:
         if (m_page == 0) {
             // The slot's picture, right of the buttons.
             const float height = unit * 6.3f;
-            const Rectangle frame{std::floor(right - height * 4.0f / 3.0f), std::floor(panel.y + unit * 4.6f),
-                                  std::floor(height * 4.0f / 3.0f), std::floor(height)};
-            DrawRectangleRec(frame, Color{0, 0, 0, 160});
-            if (m_slotTexture.id != 0u)
-                DrawTexturePro(m_slotTexture,
-                               Rectangle{0.0f, 0.0f, static_cast<float>(m_slotTexture.width),
-                                         static_cast<float>(m_slotTexture.height)},
-                               frame, Vector2{0.0f, 0.0f}, 0.0f, WHITE);
-            DrawRectangleLinesEx(frame, std::max(1.0f, unit * 0.06f), kMuted);
+            const MenuBox frame{std::floor(right - height * 4.0f / 3.0f), std::floor(panel.y + unit * 4.6f),
+                                std::floor(height * 4.0f / 3.0f), std::floor(height)};
+            m_screen.fill(frame, 0.0f, MenuColor{0, 0, 0, 160});
+            if (!m_slotInfo.picture.rgba.empty())
+                m_screen.picture(frame);
+            m_screen.outline(frame, 0.0f, std::max(1.0f, unit * 0.06f), kMuted);
         }
         if (selected.atRestart)
             write(text(kAtRestart), left, foot - unit * 2.9f, small, kMuted);
-        DrawLineEx(Vector2{left, foot - unit * 1.8f}, Vector2{right, foot - unit * 1.8f}, 1.0f, kMuted);
+        m_screen.fill({left, std::floor(foot - unit * 1.8f), right - left, 1.0f}, 0.0f, kMuted);
         write(text(kHints), left, foot - unit * 1.4f, small, kMuted);
     }
 
     PS2Runtime &m_runtime;
     GameConfig &m_config;
     SaveSlots &m_slots;
+    MenuScreen &m_screen;
     bool m_sound;
+    std::function<void(int percent)> m_setScale; // none: at the next start
     std::vector<Row> m_rows;
     int m_slot = 0;
     SaveSlots::Slot m_slotInfo;
-    Texture2D m_slotTexture{};
-    bool m_slotTextureStale = true;
+    bool m_slotPictureStale = true;
     SlotPicture m_picture;
     int m_savedSlot = 0;
     std::string m_notice;
@@ -758,16 +712,19 @@ private:
     int m_cursor = 0;
     uint32_t m_held = 0u;
     double m_repeatAt = 0.0;
-    Font m_font{};
-    int m_fontSize = 0;
     std::vector<Step> m_script;
     double m_scriptStart = -1.0;
     std::string m_shot;
-    bool m_fontLoaded = false;
 };
 
-std::unique_ptr<GameMenu> g_menu;
-} // namespace
+GameMenu::GameMenu(PS2Runtime &runtime, GameConfig &config, SaveSlots &slots, MenuScreen &screen, bool sound,
+                   std::function<void(int percent)> setScale)
+    : m_impl(std::make_unique<Impl>(runtime, config, slots, screen, sound, std::move(setScale))) {}
+GameMenu::~GameMenu() = default;
+void GameMenu::update(bool menuKey) { m_impl->update(menuKey); }
+bool GameMenu::visible() const { return m_impl->visible(); }
+void GameMenu::paint() { m_impl->paint(); }
+void GameMenu::close() { m_impl->close(); }
 
 void applyGameConfig(const GameConfig &config) {
     const auto pass = [&](const char *key, const char *variable) {
@@ -777,12 +734,6 @@ void applyGameConfig(const GameConfig &config) {
     pass("language", "PS2X_LANGUAGE");
     pass("gs_threads", "DQ8_GS_THREADS");
     pass("geometry_thread", "PS2X_GEOMETRY_THREAD");
-}
-
-void installGameMenu(PS2Runtime &runtime, GameConfig &config, SaveSlots &slots, bool sound) {
-    g_menu = std::make_unique<GameMenu>(runtime, config, slots, sound);
-    runtime.setDebugUiCallbacks([](PS2Runtime &, void *) {}, [](PS2Runtime &, void *) { g_menu->draw(); },
-                                [](PS2Runtime &, void *) { g_menu->close(); }, nullptr);
 }
 
 } // namespace dq8

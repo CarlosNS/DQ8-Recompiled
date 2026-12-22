@@ -31,7 +31,7 @@ everyone builds it from their own disc.
 Copy `out/ports/*` into the handheld's `ports` folder and your PAL disc image
 into `ports/dq8/game/`. The first launch copies about 4 MB of small files out of
 the image into `ports/dq8/disc/`; everything else is read from the image.
-Saves go to `ports/dq8/disc/mc0/`. Select + Y (F1 on a keyboard) pauses the game and opens a menu. Its first page saves and loads the game (below); the others are the settings: language, volume, frame rate counter, aspect ratio, scaling, frame skip, shadows, drawing threads and the geometry thread. They are kept in `ports/dq8/dq8.conf`, which can also be edited by hand:
+Saves go to `ports/dq8/disc/mc0/`. Select + Y, or the menu key (F1 on a keyboard), pauses the game and opens a menu. Its first page saves and loads the game (below); the others are the settings: language, volume, frame rate counter, aspect ratio, scaling, frame skip, shadows, drawing threads and the geometry thread. They are kept in `ports/dq8/dq8.conf`, which can also be edited by hand:
 
 | Key | Values |
 | --- | --- |
@@ -46,7 +46,7 @@ Saves go to `ports/dq8/disc/mc0/`. Select + Y (F1 on a keyboard) pauses the game
 | `gs_threads` | `1` to `3` drawing threads (at the next start) |
 | `geometry_thread` | `1` runs the 3D geometry on its own core (at the next start; experimental) |
 | `renderer` | `cpu`; `gpu` starts `dq8-gpu` instead, when it is there (at the next start; experimental) |
-| `gpu_scale` | resolution of the GPU renderer in percent: `100`, `75`, `50` (at the next start). Text and menus drawn over the 3D keep all their pixels |
+| `gpu_scale` | resolution of the GPU renderer in percent: `100`, `75`, `50` (at once when the GPU renderer is on). Text and menus drawn over the 3D keep all their pixels |
 
 `dq8-gpu` is the same program built with the SDL GPU renderer
 (`DQ8_GFX_ENABLE_SDLGPU=ON` and SDL3), stripped and copied next to `dq8`. Its

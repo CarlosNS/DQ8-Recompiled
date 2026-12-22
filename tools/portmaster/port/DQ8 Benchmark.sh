@@ -335,10 +335,13 @@ skipped: no $STATES/$STATE.sav$NEEDS"
     # The usual screenshots make the GPU renderer compose every frame on the
     # CPU as well; take a picture of what was shown every 8 s instead.
     unset DQ8_GFX_SCREENSHOT_DIR
+    # Its frame rate text costs a pass over the whole screen in every frame.
+    unset DQ8_SHOW_FPS
     export DQ8_GFX_NATIVE_CAPTURE="$RUN/shots/shown" DQ8_GFX_NATIVE_CAPTURE_SERIES=1
   else
     unset VK_ICD_FILENAMES DQ8_GFX_PIPELINE_DIR DQ8_GFX_NATIVE_CAPTURE DQ8_GFX_NATIVE_CAPTURE_SERIES SDL_VIDEO_DRIVER SDL_OFFSCREEN_VULKAN_DISPLAY \
       SDL_OFFSCREEN_DISPLAY_MODE SDL_VULKAN_WAIT_BEFORE_PRESENT
+    export DQ8_SHOW_FPS=1
   fi
   $BIN "$GAMEDIR/disc/SLES_539.74" --iso="$ISO" --cd-root="$GAMEDIR/disc" --mc-root="$WORK/mc0" --language=en $GSARG ${STATEARG:+--load-state="$STATEARG"} ${SAVEARG:+--save-state-at="$SAVEARG"} &
   DQ8_PID=$!
