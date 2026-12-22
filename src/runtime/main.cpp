@@ -220,10 +220,25 @@ namespace
 }
 #endif
 
-// Runs the game once. `restartFile` is the state to start again from when the
-// player loaded one from the menu.
-static int runGame(int argc, char **argv, std::string &restartFile)
+// A state is loaded as a process starts, so to load one from the menu the game
+// starts again, by the same name: launchers watch for it.
+[[noreturn]] static void restartFrom(const std::string &file, std::vector<std::string> arguments,
+                                     const std::vector<std::string> &environment)
 {
+    dq8::perf::finish();
+    std::erase_if(arguments, [](const std::string &argument) {
+        return argument.starts_with("--load-state=") || argument.starts_with("--save-state-at=");
+    });
+    arguments.push_back("--load-state=" + file);
+    std::_Exit(dq8::startAgain(arguments, environment));
+}
+
+int main(int argc, char **argv)
+{
+    // As this process got it, without what the settings add on the way.
+    std::vector<std::string> environment;
+    for (char **variable = environ; *variable != nullptr; ++variable)
+        environment.emplace_back(*variable);
     std::string elfPath;
     std::string isoPath;
     std::string cdRoot;
@@ -387,7 +402,9 @@ static int runGame(int argc, char **argv, std::string &restartFile)
     if (dq8::addr::kGuestHeapHardLimit != 0u)
         PS2Runtime::setGuestHeapHardLimit(dq8::addr::kGuestHeapHardLimit);
     PS2Runtime runtime;
-    dq8::SaveSlots slots(runtime, statesFolder);
+    dq8::SaveSlots slots(runtime, statesFolder, [&](const std::string &file) {
+        restartFrom(file, std::vector<std::string>(argv, argv + argc), environment);
+    });
 
 #if defined(DQ8_HAS_SDLGPU)
     // Built before initialize(), because that is where the runtime would open
@@ -698,7 +715,6 @@ static int runGame(int argc, char **argv, std::string &restartFile)
     // DQ8_PERF_LOG / DQ8_PROFILE / DQ8_EXIT_AFTER (benchmark runs).
     dq8::perf::start(runtime);
     runtime.run();
-    restartFile = slots.restartFile();
     dq8::perf::finish();
 
 #if defined(DQ8_HAS_SDLGPU)
@@ -706,29 +722,9 @@ static int runGame(int argc, char **argv, std::string &restartFile)
         sdlWindowBackend->setOverlay(nullptr);
     menu.reset();
 #endif
+    slots.restartIfAsked(); // the other menu did it before its window closed
     std::printf("[dq8] PS2Runtime::run() returned\n");
     return 0;
-}
-
-int main(int argc, char **argv)
-{
-    // As this process got them, without what the settings add on the way.
-    std::vector<std::string> variables;
-    for (char **variable = environ; *variable != nullptr; ++variable)
-        variables.emplace_back(*variable);
-    std::string restartFile;
-    const int status = runGame(argc, argv, restartFile);
-    if (restartFile.empty())
-        return status;
-
-    // A state is loaded as a process starts, so the game starts again, by the
-    // same name: launchers watch for it.
-    std::vector<std::string> arguments;
-    for (int i = 0; i < argc; ++i)
-        if (const std::string arg = argv[i]; arg.rfind("--load-state=", 0) != 0 && arg.rfind("--save-state-at=", 0) != 0)
-            arguments.push_back(arg);
-    arguments.push_back("--load-state=" + restartFile);
-    return dq8::startAgain(arguments, variables);
 }
 
 #else // !DQ8_LINK_GENERATED

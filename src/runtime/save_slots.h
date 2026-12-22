@@ -3,6 +3,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -33,7 +34,8 @@ public:
     };
     enum class Outcome { Saved, NotNow, Failed };
 
-    SaveSlots(PS2Runtime &runtime, std::string folder);
+    // `restart` starts the program again from a file; it does not return.
+    SaveSlots(PS2Runtime &runtime, std::string folder, std::function<void(const std::string &file)> restart);
 
     // Slots count from 0; the player sees them from 1.
     Slot read(int slot) const;
@@ -42,18 +44,21 @@ public:
     void save(int slot, SlotPicture picture);
     bool saving() const;
     std::optional<Outcome> takeOutcome();
-    // Ends the game to start again from the slot (restartFile()). False when
+    // Ends the game to start again from the slot (restartIfAsked()). False when
     // the slot cannot be loaded; the game then goes on.
     bool load(int slot);
 
-    // What to start again from once the game has ended, or empty.
-    const std::string &restartFile() const { return m_restartFile; }
+    // Once the game has ended: starts again if load() asked for it. Called with
+    // the window still open, because a graphics driver that fails to close it
+    // must not cost the player the load. The system closes it.
+    void restartIfAsked() const;
 
 private:
     std::string path(int slot, const char *extension) const;
 
     PS2Runtime &m_runtime;
     std::string m_folder;
+    std::function<void(const std::string &)> m_restart;
     std::string m_restartFile;
     mutable std::mutex m_mutex; // the two below, set by the thread that writes
     bool m_saving = false;

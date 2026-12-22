@@ -191,6 +191,7 @@ public:
         if (m_slotTexture.id != 0u)
             UnloadTexture(m_slotTexture);
         m_slotTexture = {};
+        m_slots.restartIfAsked();
     }
 
 private:

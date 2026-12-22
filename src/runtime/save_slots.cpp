@@ -95,7 +95,13 @@ SlotPicture SlotPicture::from(const uint8_t *rgba, int width, int height) {
     return picture;
 }
 
-SaveSlots::SaveSlots(PS2Runtime &runtime, std::string folder) : m_runtime(runtime), m_folder(std::move(folder)) {}
+SaveSlots::SaveSlots(PS2Runtime &runtime, std::string folder, std::function<void(const std::string &)> restart)
+    : m_runtime(runtime), m_folder(std::move(folder)), m_restart(std::move(restart)) {}
+
+void SaveSlots::restartIfAsked() const {
+    if (!m_restartFile.empty())
+        m_restart(m_restartFile);
+}
 
 std::string SaveSlots::path(int slot, const char *extension) const {
     return (std::filesystem::path(m_folder) / ("slot" + std::to_string(slot + 1) + extension)).string();
