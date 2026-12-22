@@ -337,7 +337,8 @@ skipped: no $STATES/$STATE.sav$NEEDS"
       AVAILABLE=$(awk '/^MemAvailable/ {print int($2 / 1024)}' /proc/meminfo)
       RSS=$(awk '/^VmRSS/ {print int($2 / 1024)}' "/proc/$DQ8_PID/status" 2>/dev/null)
       echo "$(date +%T) available ${AVAILABLE} MB, game ${RSS} MB, $(cat /sys/class/thermal/thermal_zone0/temp 2>/dev/null)"
-      sync "$RUN/watch.txt" "$OUT/log.txt" 2>/dev/null || sync
+      # DQ8_BENCH_SYNC=0: leave it to the system, to see what the card costs.
+      [ "${DQ8_BENCH_SYNC:-1}" = 0 ] || sync "$RUN/watch.txt" "$OUT/log.txt" 2>/dev/null || sync
       if [ "${AVAILABLE:-9999}" -lt "${DQ8_BENCH_MIN_MB:-120}" ]; then
         echo "too little memory left: game stopped"
         kill -9 "$DQ8_PID"
