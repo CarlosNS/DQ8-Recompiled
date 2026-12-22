@@ -612,8 +612,9 @@ struct SdlGpuBackend::Impl {
     struct PresentationPool {
         std::mutex mutex;
         std::condition_variable available;
-        // The frontend keeps up to five pictures on their way to the window.
-        std::array<PresentationSlot, 6> slots{};
+        // The frontend keeps up to seven pictures on their way to the window,
+        // which shows one more.
+        std::array<PresentationSlot, 8> slots{};
         bool closing = false;
     };
     struct PreparedFrame final : GSPreparedPresentation {

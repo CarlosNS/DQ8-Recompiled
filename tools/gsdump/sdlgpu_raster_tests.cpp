@@ -810,10 +810,11 @@ bool preparedPresentationSlotsCase(Harness &harness) {
     GSPresentationRequest request{};
     request.pmode = 3u | (1u << 5u) | (255u << 8u);
     request.dispfb1 = request.dispfb2 = kFramePage | (uint64_t(kFrameWidthBlocks) << 9u);
-    std::array<GSPresentationTicket, 6> tickets; // as many as there are slots
+    std::array<GSPresentationTicket, 8> tickets; // as many as there are slots
     const uint32_t colors[] = {rgba(21, 53, 187, 128), rgba(173, 37, 91, 128), rgba(77, 201, 17, 128),
-                               rgba(5, 99, 140, 128), rgba(240, 12, 60, 128), rgba(33, 180, 222, 128)};
-    const uint32_t widths[] = {128, 64, 128, 64, 128, 64}, heights[] = {64, 64, 128, 128, 64, 64};
+                               rgba(5, 99, 140, 128), rgba(240, 12, 60, 128), rgba(33, 180, 222, 128),
+                               rgba(90, 14, 201, 128), rgba(150, 160, 20, 128)};
+    const uint32_t widths[] = {128, 64, 128, 64, 128, 64, 64, 128}, heights[] = {64, 64, 128, 128, 64, 64, 128, 128};
     auto state = baseState();
     state.context.scissor.y1 = 127;
     for (size_t index = 0; index < tickets.size(); ++index) {
@@ -873,7 +874,7 @@ bool preparedPresentationCancellationCase() {
     if (!backend) return false;
     std::vector<uint8_t> vram(kVramBytes);
     backend->Initialize(vram.data(), kVramBytes);
-    std::array<GSPresentationTicket, 6> held;
+    std::array<GSPresentationTicket, 8> held;
     for (auto &ticket : held) ticket = backend->PreparePresentation({});
     auto blocked = std::async(std::launch::async, [&] {
         try { backend->PreparePresentation({}); }
