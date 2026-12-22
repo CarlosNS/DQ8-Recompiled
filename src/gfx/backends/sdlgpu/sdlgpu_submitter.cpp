@@ -19,6 +19,12 @@ namespace {
 constexpr size_t kMostJobs = 3u;
 constexpr size_t kMostRunning = 3u;
 
+// Between two looks at whether the GPU is done, where two threads may wait for
+// the same submission. A frame takes it tens of milliseconds.
+constexpr std::chrono::microseconds kFencePoll{200};
+// A lost device never finishes: go on, and let the next submission report it.
+constexpr std::chrono::seconds kFencePatience{10};
+
 bool threadAllowed(SDL_GPUDevice *device) {
 #if defined(SDL_DQ8_GPU_EXTENSIONS) && SDL_DQ8_GPU_EXTENSIONS >= 2
     const char *value = std::getenv("DQ8_GFX_SUBMIT_THREAD");
@@ -88,22 +94,30 @@ void GpuSubmitter::stop() {
 }
 
 // The GPU finishes them in the order they were submitted.
-void GpuSubmitter::letGoOfOldest() {
-    SDL_ReleaseGPUFence(m_device, m_running.front().fence);
-    m_finished.store(m_running.front().serial, std::memory_order_release);
-    m_running.pop_front();
+void GpuSubmitter::collectFinished() {
+    while (!m_running.empty() && SDL_QueryGPUFence(m_device, m_running.front().fence)) {
+        SDL_ReleaseGPUFence(m_device, m_running.front().fence);
+        m_finished.store(m_running.front().serial, std::memory_order_release);
+        m_running.pop_front();
+    }
+}
+
+uint64_t GpuSubmitter::finished() {
+    std::lock_guard lock(m_runningMutex);
+    collectFinished();
+    return m_finished.load(std::memory_order_acquire);
 }
 
 void GpuSubmitter::waitForRoom() {
-    while (!m_running.empty()) {
-        SDL_GPUFence *oldest = m_running.front().fence;
-        if (!SDL_QueryGPUFence(m_device, oldest)) {
-            if (m_running.size() < kMostRunning)
+    const auto deadline = std::chrono::steady_clock::now() + kFencePatience;
+    for (;;) {
+        {
+            std::lock_guard lock(m_runningMutex);
+            collectFinished();
+            if (m_running.size() < kMostRunning || std::chrono::steady_clock::now() > deadline)
                 return;
-            // A lost device: the submission itself reports it.
-            SDL_WaitForGPUFences(m_device, true, &oldest, 1u);
         }
-        letGoOfOldest();
+        std::this_thread::sleep_for(kFencePoll);
     }
 }
 
@@ -132,8 +146,10 @@ bool GpuSubmitter::perform(Job &job) {
     // A fence somebody asked for is waited for by them.
     if (job.fence)
         job.fence->fence = fence;
-    else if (fence)
+    else if (fence) {
+        std::lock_guard lock(m_runningMutex);
         m_running.push_back({fence, serial});
+    }
     return fence != nullptr && submitted;
 }
 
@@ -207,22 +223,29 @@ void GpuSubmitter::waitFinished(uint64_t serial) {
     if (finished() >= serial)
         return;
     Timed timed(gpuSubmissionTimes().room);
-    {
-        std::unique_lock lock(m_mutex);
-        m_performed.wait(lock, [&] { return m_jobs.empty() || finished() >= serial; });
+    // Not for the jobs still to be made, which are later ones: the submitting
+    // thread goes on with those meanwhile.
+    const auto deadline = std::chrono::steady_clock::now() + kFencePatience;
+    while (std::chrono::steady_clock::now() < deadline) {
+        bool made;
+        {
+            std::lock_guard lock(m_mutex);
+            made = m_jobs.empty();
+        }
+        {
+            std::lock_guard lock(m_runningMutex);
+            collectFinished();
+            if (m_finished.load(std::memory_order_acquire) >= serial)
+                return;
+            // All made and nothing left to ask about: its fence went to
+            // somebody else.
+            if (made && m_running.empty())
+                break;
+        }
+        std::this_thread::sleep_for(kFencePoll);
     }
-    if (finished() >= serial)
-        return;
-    while (!m_running.empty() && finished() < serial) {
-        SDL_GPUFence *oldest = m_running.front().fence;
-        SDL_WaitForGPUFences(m_device, true, &oldest, 1u);
-        letGoOfOldest();
-    }
-    // Its fence went to somebody else.
-    if (finished() < serial) {
-        SDL_WaitForGPUIdle(m_device);
-        m_finished.store(serial, std::memory_order_release);
-    }
+    SDL_WaitForGPUIdle(m_device);
+    m_finished.store(serial, std::memory_order_release);
 }
 
 bool GpuSubmitter::done(const GpuSubmissionFence &fence) {

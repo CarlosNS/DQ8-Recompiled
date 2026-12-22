@@ -73,8 +73,8 @@ public:
     // call, failed.
     bool submit(GpuWork &work, GpuSubmissionFence *fence);
     // The serial of the last work the GPU is known to have finished, with all
-    // before it. It may have finished more.
-    uint64_t finished() const { return m_finished.load(std::memory_order_acquire); }
+    // before it. Asks the driver first about what was not finished last time.
+    uint64_t finished();
     // Until that is `serial` or later. For the thread that calls submit(), with
     // the serial of something submitted.
     void waitFinished(uint64_t serial);
@@ -94,7 +94,9 @@ private:
         GpuSubmissionFence *fence = nullptr;
     };
     bool perform(Job &job);
-    void letGoOfOldest();
+    // Lets go of the submissions the GPU has finished. Caller holds
+    // m_runningMutex.
+    void collectFinished();
     void waitForRoom();
     void run();
     void waitMade(uint64_t submission);
@@ -109,8 +111,9 @@ private:
     uint64_t m_submitted = 0u; // by submit()
     uint64_t m_made = 0u;      // passed on to the driver
     std::string m_error;       // of a job whose submit() call had returned
-    // Submissions the GPU may still be at, oldest first. For the thread that
-    // performs the jobs, or any other while there are none.
+    // Submissions the GPU may still be at, oldest first. Nobody holds their
+    // mutex while waiting for one of them.
+    std::mutex m_runningMutex;
     struct Running {
         SDL_GPUFence *fence = nullptr;
         uint64_t serial = 0u;
