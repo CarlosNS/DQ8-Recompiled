@@ -204,7 +204,7 @@ void GsTransferEngine::performLocalToHost() {
 }
 
 // Takes the data for later, and advances the transfer as if it were written.
-bool GsTransferEngine::hold(const uint8_t *data, uint32_t sizeBytes) {
+bool GsTransferEngine::hold(const uint8_t *data, uint32_t sizeBytes, std::vector<uint8_t> *owner) {
     GsHeldWrites &held = m_vram.held();
     if (m_state.copiedPixels == 0u && m_partialPixelBytes == 0u && m_mayHold && GsHeldWrites::canHold(m_command))
         held.begin(m_vram.data(), m_vram.size(), m_command);
@@ -216,7 +216,7 @@ bool GsTransferEngine::hold(const uint8_t *data, uint32_t sizeBytes) {
         held.endCollecting(m_vram.data(), m_vram.size());
         return false;
     }
-    held.collect(data, sizeBytes);
+    held.collect(data, sizeBytes, owner);
     const uint32_t count = std::min(sizeBytes / pixelBytes, left);
     m_state.copiedPixels += count;
     if (count == left) {
@@ -230,7 +230,7 @@ bool GsTransferEngine::hold(const uint8_t *data, uint32_t sizeBytes) {
     return true;
 }
 
-void GsTransferEngine::upload(const uint8_t *data, uint32_t sizeBytes) {
+void GsTransferEngine::upload(const uint8_t *data, uint32_t sizeBytes, std::vector<uint8_t> *owner) {
     if (!data || sizeBytes == 0u || !m_vram.attached() ||
         m_state.direction != kHostToLocal)
         return;
@@ -238,7 +238,7 @@ void GsTransferEngine::upload(const uint8_t *data, uint32_t sizeBytes) {
         m_state.totalPixels == 0u)
         return;
 
-    if (hold(data, sizeBytes)) {
+    if (hold(data, sizeBytes, owner)) {
         if (m_invalidate)
             m_invalidate(destinationPages());
         return;

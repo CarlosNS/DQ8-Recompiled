@@ -70,7 +70,16 @@ void GsHeldWrites::begin(uint8_t *memory, uint32_t size, const GSTransferCommand
     m_arrived.clear();
 }
 
-void GsHeldWrites::collect(const uint8_t *data, uint32_t bytes) {
+void GsHeldWrites::collect(const uint8_t *data, uint32_t bytes, std::vector<uint8_t> *owner) {
+    // A transfer in one piece keeps the buffer it came in.
+    if (owner && m_arrived.empty() && data == owner->data() && bytes >= m_arrivingBytes) {
+        recycle(std::move(m_arrived));
+        m_arrived = std::move(*owner);
+        m_arrived.resize(m_arrivingBytes);
+        m_collecting = false;
+        add(m_arriving, std::move(m_arrived));
+        return;
+    }
     // The last quadword can reach past the last pixel.
     bytes = std::min(bytes, m_arrivingBytes - static_cast<uint32_t>(m_arrived.size()));
     m_arrived.insert(m_arrived.end(), data, data + bytes);

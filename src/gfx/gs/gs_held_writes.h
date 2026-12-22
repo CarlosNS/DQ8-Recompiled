@@ -44,7 +44,8 @@ public:
     // has to follow it.
     void begin(uint8_t *memory, uint32_t size, const GSTransferCommand &command);
     bool collecting() const { return m_collecting; }
-    void collect(const uint8_t *data, uint32_t bytes);
+    // `owner` is the vector that holds data, when the caller is done with it.
+    void collect(const uint8_t *data, uint32_t bytes, std::vector<uint8_t> *owner = nullptr);
     // Another transfer begins; an incomplete one lands.
     void endCollecting(uint8_t *memory, uint32_t size);
 

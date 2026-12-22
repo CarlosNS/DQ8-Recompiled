@@ -43,7 +43,8 @@ public:
     // Local->local and local->host execute here, exactly as they do on the GS:
     // the direction field in TRXDIR is what starts them.
     void begin(const GSTransferCommand &command);
-    void upload(const uint8_t *data, uint32_t sizeBytes);
+    // `owner`, if given, is the vector that holds data; it may be taken.
+    void upload(const uint8_t *data, uint32_t sizeBytes, std::vector<uint8_t> *owner = nullptr);
     uint32_t consumeLocalToHost(uint8_t *dst, uint32_t maxBytes);
 
     GSTransferSnapshot snapshot() const { return m_state; }
@@ -52,7 +53,7 @@ public:
     }
 
 private:
-    bool hold(const uint8_t *data, uint32_t sizeBytes);
+    bool hold(const uint8_t *data, uint32_t sizeBytes, std::vector<uint8_t> *owner);
     void settleSource();
     void settleDestination();
     void performLocalToLocal();

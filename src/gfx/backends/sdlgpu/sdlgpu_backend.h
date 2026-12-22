@@ -130,6 +130,7 @@ public:
     void SubmitRun(const GSDrawState &state, const GSRunPrimitive *primitives, size_t count) override;
     void BeginTransfer(const GSTransferCommand &command) override;
     void UploadImage(const uint8_t *data, uint32_t sizeBytes) override;
+    void UploadImageOwned(std::vector<uint8_t> &bytes) override;
 
     void Flush() override;
     void TextureFlush() override;
@@ -206,6 +207,7 @@ public:
     void resetStats();
 
 private:
+    void upload(const uint8_t *data, uint32_t sizeBytes, std::vector<uint8_t> *owner);
     friend std::unique_ptr<SdlGpuBackend> createSdlGpuBackend(std::string &error);
 
     struct Impl;
