@@ -1,6 +1,7 @@
 #include "game_menu.h"
 
 #include "game_config.h"
+#include "save_slots.h"
 #include "shadows.h"
 
 #include "ps2_runtime.h"
@@ -57,6 +58,33 @@ constexpr Text kHints{"L1/R1: page    Left/Right: change    Select + Y: close",
 constexpr Text kAtRestart{"Applied the next time the game starts.", "Appliqué au prochain démarrage du jeu.",
                           "Se aplica la próxima vez que arranque el juego.", "Gilt ab dem nächsten Start des Spiels.",
                           "Si applica al prossimo avvio del gioco."};
+constexpr Text kSaving{"Saving...", "Sauvegarde...", "Guardando...", "Speichern...", "Salvataggio..."};
+constexpr Text kSaved{"Saved in slot", "Sauvegardé dans l'emplacement", "Guardado en la ranura", "Gespeichert in Platz",
+                      "Salvato nello slot"};
+constexpr Text kNotNow{"The game cannot be saved here (during a video, for example).",
+                       "Impossible de sauvegarder ici (pendant une vidéo, par exemple).",
+                       "Aquí no se puede guardar (durante un vídeo, por ejemplo).",
+                       "Hier kann nicht gespeichert werden (etwa während eines Videos).",
+                       "Qui non si può salvare (durante un video, per esempio)."};
+constexpr Text kSaveFailed{"Could not save. Is the card full?", "Échec de la sauvegarde. Carte pleine ?",
+                           "No se ha podido guardar. ¿Está llena la tarjeta?",
+                           "Speichern fehlgeschlagen. Ist die Karte voll?", "Salvataggio non riuscito. Scheda piena?"};
+constexpr Text kEmptySlot{"Empty", "Vide", "Vacía", "Leer", "Vuoto"};
+constexpr Text kBadSlot{"Damaged, or saved by another version of the port.",
+                        "Endommagé, ou sauvegardé par une autre version du portage.",
+                        "Dañada, o guardada con otra versión del port.",
+                        "Beschädigt oder von einer anderen Version des Ports.",
+                        "Danneggiato, o salvato da un'altra versione del port."};
+constexpr Text kConfirmOverwrite{"Press again to replace what this slot holds.",
+                                 "Appuyez encore pour remplacer cet emplacement.",
+                                 "Pulsa otra vez para sustituir lo que hay en esta ranura.",
+                                 "Erneut drücken, um diesen Platz zu ersetzen.",
+                                 "Premi di nuovo per sostituire questo slot."};
+constexpr Text kConfirmLoad{"Press again to load. Unsaved progress is lost.",
+                            "Appuyez encore pour charger. La progression non sauvegardée sera perdue.",
+                            "Pulsa otra vez para cargar. Se pierde lo que no hayas guardado.",
+                            "Zum Laden erneut drücken. Nicht Gespeichertes geht verloren.",
+                            "Premi di nuovo per caricare. I progressi non salvati andranno persi."};
 constexpr Text kConfirmQuit{"Press again to quit. Unsaved progress is lost.",
                             "Appuyez encore pour quitter. La progression non sauvegardée sera perdue.",
                             "Pulsa otra vez para salir. Se pierde lo que no hayas guardado.",
@@ -65,7 +93,8 @@ constexpr Text kConfirmQuit{"Press again to quit. Unsaved progress is lost.",
 constexpr Text kOn{"Yes", "Oui", "Sí", "Ja", "Sì"};
 constexpr Text kOff{"No", "Non", "No", "Nein", "No"};
 
-constexpr std::array<Text, 3> kPages{{
+constexpr std::array<Text, 4> kPages{{
+    {"Saves", "Parties", "Partida", "Stände", "Partita"},
     {"Game", "Jeu", "Juego", "Spiel", "Gioco"},
     {"Screen", "Écran", "Pantalla", "Bild", "Schermo"},
     {"Performance", "Performances", "Rendimiento", "Leistung", "Prestazioni"},
@@ -104,8 +133,8 @@ ps2x::DisplayAspect aspectOf(const std::string &value) {
 
 class GameMenu {
 public:
-    GameMenu(PS2Runtime &runtime, GameConfig &config, bool sound)
-        : m_runtime(runtime), m_config(config), m_sound(sound) {
+    GameMenu(PS2Runtime &runtime, GameConfig &config, SaveSlots &slots, bool sound)
+        : m_runtime(runtime), m_config(config), m_slots(slots), m_sound(sound) {
         buildRows();
         loadScript();
         for (Row &row : m_rows) {
@@ -126,12 +155,25 @@ public:
         const uint32_t pressed = held & ~m_held;
         const bool toggle = IsKeyPressed(KEY_F1) || ((held & kSelect) != 0u && (pressed & (kTriangle | kSquare)) != 0u);
         m_held = held;
+        if (toggle && !m_open)
+            takePicture();
         if (toggle)
             setOpen(!m_open);
         else if (m_open)
             navigate(pressed | repeated(held, pressed));
+        if (const auto outcome = m_slots.takeOutcome()) {
+            m_notice = *outcome == SaveSlots::Outcome::Saved ? text(kSaved) + (" " + std::to_string(m_savedSlot + 1))
+                       : *outcome == SaveSlots::Outcome::NotNow ? text(kNotNow)
+                                                                : text(kSaveFailed);
+            m_noticeUntil = GetTime() + (*outcome == SaveSlots::Outcome::Saved ? 2.0 : 4.0);
+            readSlot();
+        }
         if (m_open)
             paint();
+        else if (m_slots.saving())
+            paintNotice(text(kSaving));
+        else if (GetTime() < m_noticeUntil)
+            paintNotice(m_notice.c_str());
         if (!m_shot.empty()) {
             rlDrawRenderBatchActive();
             const Image image = LoadImageFromScreen();
@@ -146,13 +188,80 @@ public:
         if (m_fontLoaded)
             UnloadFont(m_font);
         m_fontLoaded = false;
+        if (m_slotTexture.id != 0u)
+            UnloadTexture(m_slotTexture);
+        m_slotTexture = {};
     }
 
 private:
     const char *text(const Text &text) const { return text[m_language]; }
 
+    // The first press only asks `question`; true for the second one in a row.
+    bool confirmed(const Text &question) {
+        if (m_confirm == &question)
+            return true;
+        m_confirm = &question;
+        return false;
+    }
+
     void buildRows() {
+        Row slot;
+        slot.label = {"Slot", "Emplacement", "Ranura", "Platz", "Slot"};
+        slot.key = "save_slot";
+        slot.fallback = "1";
+        static std::array<std::string, SaveSlots::kCount> numbers;
+        for (int index = 0; index < SaveSlots::kCount; ++index) {
+            numbers[index] = std::to_string(index + 1);
+            slot.choices.push_back({numbers[index], same(numbers[index].c_str())});
+        }
+        slot.apply = [this](const std::string &value) {
+            m_slot = std::clamp(std::atoi(value.c_str()) - 1, 0, SaveSlots::kCount - 1);
+            readSlot();
+        };
+        m_rows.push_back(std::move(slot));
+
+        Row save;
+        save.label = {"Save here", "Sauvegarder ici", "Guardar aquí", "Hier speichern", "Salva qui"};
+        save.press = [this] {
+            if (m_slotInfo.used && !confirmed(kConfirmOverwrite))
+                return;
+            m_savedSlot = m_slot;
+            m_slots.save(m_slot, m_picture);
+            setOpen(false); // it is saved as the game goes on
+        };
+        m_rows.push_back(std::move(save));
+
+        Row load;
+        load.label = {"Load", "Charger", "Cargar", "Laden", "Carica"};
+        load.press = [this] {
+            if (!m_slotInfo.loadable || !confirmed(kConfirmLoad))
+                return;
+            if (m_slots.load(m_slot))
+                setOpen(false);
+            else {
+                m_slotInfo.loadable = false; // the page says so
+                m_confirm = nullptr;
+            }
+        };
+        m_rows.push_back(std::move(load));
+
+        Row resume;
+        resume.label = {"Back to the game", "Retour au jeu", "Volver al juego", "Zurück zum Spiel", "Torna al gioco"};
+        resume.press = [this] { setOpen(false); };
+        m_rows.push_back(std::move(resume));
+
+        Row quit;
+        quit.label = {"Quit the game", "Quitter le jeu", "Salir del juego", "Spiel beenden", "Esci dal gioco"};
+        quit.press = [this] {
+            if (!confirmed(kConfirmQuit))
+                return;
+            setOpen(false);
+            m_runtime.requestStop();
+        };
+        m_rows.push_back(std::move(quit));
+
         Row language;
+        language.page = 1;
         language.label = {"Language", "Langue", "Idioma", "Sprache", "Lingua"};
         language.key = "language";
         language.fallback = "en";
@@ -170,6 +279,7 @@ private:
 
         if (m_sound) {
             Row volume;
+            volume.page = 1;
             volume.label = {"Volume", "Volume", "Volumen", "Lautstärke", "Volume"};
             volume.key = "volume";
             volume.fallback = "100";
@@ -185,6 +295,7 @@ private:
         }
 
         Row fps;
+        fps.page = 1;
         fps.label = {"Show the frame rate", "Afficher les images par seconde", "Mostrar los fps", "Bildrate anzeigen",
                      "Mostra gli fps"};
         fps.help = {"Frames per second and speed, top left.", "Images par seconde et vitesse, en haut à gauche.",
@@ -197,25 +308,8 @@ private:
         fps.apply = [](const std::string &value) { ps2x::hostOptions().showFps = value == "1"; };
         m_rows.push_back(std::move(fps));
 
-        Row resume;
-        resume.label = {"Back to the game", "Retour au jeu", "Volver al juego", "Zurück zum Spiel", "Torna al gioco"};
-        resume.press = [this] { setOpen(false); };
-        m_rows.push_back(std::move(resume));
-
-        Row quit;
-        quit.label = {"Quit the game", "Quitter le jeu", "Salir del juego", "Spiel beenden", "Esci dal gioco"};
-        quit.press = [this] {
-            if (!m_confirmQuit) {
-                m_confirmQuit = true;
-                return;
-            }
-            setOpen(false);
-            m_runtime.requestStop();
-        };
-        m_rows.push_back(std::move(quit));
-
         Row aspect;
-        aspect.page = 1;
+        aspect.page = 2;
         aspect.label = {"Aspect ratio", "Format de l'image", "Formato", "Seitenverhältnis", "Formato"};
         aspect.help = {"Auto follows the game's own Normal or Wide Screen option.",
                        "Auto suit l'option Normal ou Écran large du jeu.",
@@ -233,7 +327,7 @@ private:
         m_rows.push_back(std::move(aspect));
 
         Row filter;
-        filter.page = 1;
+        filter.page = 2;
         filter.label = {"Scaling", "Mise à l'échelle", "Suavizado", "Skalierung", "Ridimensionamento"};
         filter.help = {"Smooth blends the pixels when the picture is enlarged; Sharp keeps them as they are.",
                        "Doux mélange les pixels en agrandissant l'image ; Net les garde tels quels.",
@@ -248,7 +342,7 @@ private:
         m_rows.push_back(std::move(filter));
 
         Row integer;
-        integer.page = 1;
+        integer.page = 2;
         integer.label = {"Whole multiples only", "Multiples entiers seulement", "Solo tamaños exactos",
                          "Nur ganze Vielfache", "Solo multipli interi"};
         integer.help = {"Even lines, with a black border around the picture.",
@@ -263,7 +357,7 @@ private:
         m_rows.push_back(std::move(integer));
 
         Row skip;
-        skip.page = 2;
+        skip.page = 3;
         skip.label = {"Frame skip", "Saut d'images", "Salto de imágenes", "Bilder überspringen", "Salto fotogrammi"};
         skip.help = {"Auto skips pictures only while the game runs behind.",
                      "Auto ne saute des images que si le jeu prend du retard.",
@@ -279,7 +373,7 @@ private:
 
         if (shadowOptionKnown()) {
             Row shadows;
-            shadows.page = 2;
+            shadows.page = 3;
             shadows.label = {"Shadows", "Ombres", "Sombras", "Schatten", "Ombre"};
             shadows.help = {"Simple leaves their edges hard; Off is the fastest.",
                             "Simples : bords nets ; Aucune : le plus rapide.",
@@ -296,7 +390,7 @@ private:
         }
 
         Row threads;
-        threads.page = 2;
+        threads.page = 3;
         threads.label = {"Drawing threads", "Threads de dessin", "Hilos de dibujo", "Zeichen-Threads",
                          "Thread di disegno"};
         threads.help = {"Processor cores that draw the picture.", "Cœurs du processeur qui dessinent l'image.",
@@ -309,7 +403,7 @@ private:
         m_rows.push_back(std::move(threads));
 
         Row geometry;
-        geometry.page = 2;
+        geometry.page = 3;
         geometry.label = {"3D geometry on its own core", "Géométrie 3D sur son propre cœur",
                           "Geometría 3D en otro núcleo", "3D-Geometrie auf eigenem Kern",
                           "Geometria 3D su un altro core"};
@@ -329,7 +423,7 @@ private:
         if (!gpuBuild || std::string(gpuBuild) != "1")
             return;
         Row renderer;
-        renderer.page = 2;
+        renderer.page = 3;
         renderer.label = {"Draw with", "Dessiner avec", "Dibujar con", "Zeichnen mit", "Disegna con"};
         renderer.help = {"Experimental: the graphics chip can be faster in 3D scenes.",
                          "Expérimental : la puce graphique peut être plus rapide en 3D.",
@@ -344,7 +438,7 @@ private:
         m_rows.push_back(std::move(renderer));
 
         Row scale;
-        scale.page = 2;
+        scale.page = 3;
         scale.label = {"Graphics chip resolution", "Résolution (puce graphique)", "Resolución con la gráfica",
                        "Auflösung (Grafikchip)", "Risoluzione con la grafica"};
         scale.help = {"Lower is faster and blurrier.", "Plus bas : plus rapide et plus flou.",
@@ -434,7 +528,7 @@ private:
         if (m_open == open)
             return;
         m_open = open;
-        m_confirmQuit = false;
+        m_confirm = nullptr;
         ps2PadSetCaptured(open);
         m_runtime.eeScheduler().setHostPaused(open);
         ps2_native_iop::setPaused(open);
@@ -457,14 +551,14 @@ private:
         if ((pressed & (kL1 | kR1)) != 0u) {
             m_page = (m_page + ((pressed & kR1) != 0u ? 1 : pages - 1)) % pages;
             m_cursor = 0;
-            m_confirmQuit = false;
+            m_confirm = nullptr;
             return;
         }
         const std::vector<int> rows = pageRows();
         const int count = static_cast<int>(rows.size());
         if ((pressed & (kUp | kDown)) != 0u) {
             m_cursor = (m_cursor + ((pressed & kDown) != 0u ? 1 : count - 1)) % count;
-            m_confirmQuit = false;
+            m_confirm = nullptr;
             return;
         }
         Row &row = m_rows[rows[m_cursor]];
@@ -512,13 +606,59 @@ private:
         DrawTextEx(m_font, string, Vector2{std::floor(x), std::floor(y)}, size, 0.0f, color);
     }
 
+    void readSlot() {
+        m_slotInfo = m_slots.read(m_slot);
+        m_slotTextureStale = true;
+    }
+
+    // The game's picture before the menu covers it, for the slot.
+    void takePicture() {
+        rlDrawRenderBatchActive();
+        Image image = LoadImageFromScreen();
+        ImageFormat(&image, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8);
+        m_picture = SlotPicture::from(static_cast<const uint8_t *>(image.data), image.width, image.height);
+        UnloadImage(image);
+    }
+
+    void updateSlotTexture() {
+        if (!m_slotTextureStale)
+            return;
+        m_slotTextureStale = false;
+        if (m_slotTexture.id != 0u)
+            UnloadTexture(m_slotTexture);
+        m_slotTexture = {};
+        if (m_slotInfo.picture.rgba.empty())
+            return;
+        const Image image{m_slotInfo.picture.rgba.data(), SlotPicture::kWidth, SlotPicture::kHeight, 1,
+                          PIXELFORMAT_UNCOMPRESSED_R8G8B8A8};
+        m_slotTexture = LoadTextureFromImage(image);
+        SetTextureFilter(m_slotTexture, TEXTURE_FILTER_BILINEAR);
+    }
+
+    float unitSize() const {
+        const float width = static_cast<float>(GetScreenWidth()), height = static_cast<float>(GetScreenHeight());
+        return std::floor(std::max(12.0f, std::min(height / 20.0f, width / 27.0f)));
+    }
+
+    // A line over the running game, at the bottom.
+    void paintNotice(const char *notice) {
+        const float unit = unitSize();
+        loadFont(static_cast<int>(unit));
+        const float wide = width(notice, unit) + unit * 1.6f;
+        const Rectangle box{std::floor((static_cast<float>(GetScreenWidth()) - wide) * 0.5f),
+                            std::floor(static_cast<float>(GetScreenHeight()) - unit * 2.6f), wide, unit * 1.8f};
+        DrawRectangleRounded(box, 0.4f, 6, Color{16, 24, 58, 230});
+        write(notice, box.x + unit * 0.8f, box.y + unit * 0.4f, unit, Color{240, 242, 250, 255});
+    }
+
     void paint() {
+        updateSlotTexture();
         constexpr Color kPanel{16, 24, 58, 245}, kBorder{214, 220, 236, 255}, kGold{240, 200, 96, 255},
             kWhite{240, 242, 250, 255}, kMuted{160, 168, 196, 255}, kRowShade{255, 255, 255, 28};
         const float screenWidth = static_cast<float>(GetScreenWidth());
         const float screenHeight = static_cast<float>(GetScreenHeight());
         // Everything in units of a line of text, sized for the smallest side.
-        const float unit = std::floor(std::max(12.0f, std::min(screenHeight / 20.0f, screenWidth / 27.0f)));
+        const float unit = unitSize();
         loadFont(static_cast<int>(unit));
         DrawRectangle(0, 0, GetScreenWidth(), GetScreenHeight(), Color{0, 0, 0, 130});
         const float panelWidth = std::min(screenWidth - unit, unit * 26.0f);
@@ -554,8 +694,10 @@ private:
         for (size_t index = 0; index < rows.size(); ++index) {
             const Row &row = m_rows[rows[index]];
             const bool here = static_cast<int>(index) == m_cursor;
+            // Beside the slot's picture the rows end where it starts.
+            const float shade = right - left + (m_page == 0 && index > 0u ? -unit * 8.4f : unit * 0.8f);
             if (here)
-                DrawRectangleRounded(Rectangle{left - unit * 0.4f, y - unit * 0.25f, right - left + unit * 0.8f, unit * 1.5f},
+                DrawRectangleRounded(Rectangle{left - unit * 0.4f, y - unit * 0.25f, shade, unit * 1.5f},
                                      0.3f, 6, kRowShade);
             write(text(row.label), left, y, unit, here ? kGold : kWhite);
             if (!row.choices.empty()) {
@@ -568,9 +710,27 @@ private:
         const Row &selected = m_rows[rows[m_cursor]];
         const float small = unit * 0.8f;
         const float foot = panel.y + panel.height;
-        const char *help = m_confirmQuit ? text(kConfirmQuit) : selected.help[m_language];
+        const std::string slotLine = !m_slotInfo.used       ? text(kEmptySlot)
+                                     : !m_slotInfo.loadable ? text(kBadSlot)
+                                                            : m_slotInfo.date + "    " + m_slotInfo.played;
+        const char *help = m_confirm        ? text(*m_confirm)
+                           : m_page == 0    ? slotLine.c_str()
+                                            : selected.help[m_language];
         if (help)
-            write(help, left, foot - unit * 3.9f, small, m_confirmQuit ? kGold : kWhite);
+            write(help, left, foot - unit * 3.9f, small, m_confirm ? kGold : kWhite);
+        if (m_page == 0) {
+            // The slot's picture, right of the buttons.
+            const float height = unit * 6.3f;
+            const Rectangle frame{std::floor(right - height * 4.0f / 3.0f), std::floor(panel.y + unit * 4.6f),
+                                  std::floor(height * 4.0f / 3.0f), std::floor(height)};
+            DrawRectangleRec(frame, Color{0, 0, 0, 160});
+            if (m_slotTexture.id != 0u)
+                DrawTexturePro(m_slotTexture,
+                               Rectangle{0.0f, 0.0f, static_cast<float>(m_slotTexture.width),
+                                         static_cast<float>(m_slotTexture.height)},
+                               frame, Vector2{0.0f, 0.0f}, 0.0f, WHITE);
+            DrawRectangleLinesEx(frame, std::max(1.0f, unit * 0.06f), kMuted);
+        }
         if (selected.atRestart)
             write(text(kAtRestart), left, foot - unit * 2.9f, small, kMuted);
         DrawLineEx(Vector2{left, foot - unit * 1.8f}, Vector2{right, foot - unit * 1.8f}, 1.0f, kMuted);
@@ -579,11 +739,20 @@ private:
 
     PS2Runtime &m_runtime;
     GameConfig &m_config;
+    SaveSlots &m_slots;
     bool m_sound;
     std::vector<Row> m_rows;
+    int m_slot = 0;
+    SaveSlots::Slot m_slotInfo;
+    Texture2D m_slotTexture{};
+    bool m_slotTextureStale = true;
+    SlotPicture m_picture;
+    int m_savedSlot = 0;
+    std::string m_notice;
+    double m_noticeUntil = 0.0;
     int m_language = kEnglish;
     bool m_open = false;
-    bool m_confirmQuit = false;
+    const Text *m_confirm = nullptr; // the question waiting for a second press
     int m_page = 0;
     int m_cursor = 0;
     uint32_t m_held = 0u;
@@ -609,8 +778,8 @@ void applyGameConfig(const GameConfig &config) {
     pass("geometry_thread", "PS2X_GEOMETRY_THREAD");
 }
 
-void installGameMenu(PS2Runtime &runtime, GameConfig &config, bool sound) {
-    g_menu = std::make_unique<GameMenu>(runtime, config, sound);
+void installGameMenu(PS2Runtime &runtime, GameConfig &config, SaveSlots &slots, bool sound) {
+    g_menu = std::make_unique<GameMenu>(runtime, config, slots, sound);
     runtime.setDebugUiCallbacks([](PS2Runtime &, void *) {}, [](PS2Runtime &, void *) { g_menu->draw(); },
                                 [](PS2Runtime &, void *) { g_menu->close(); }, nullptr);
 }

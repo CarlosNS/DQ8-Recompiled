@@ -31,7 +31,7 @@ everyone builds it from their own disc.
 Copy `out/ports/*` into the handheld's `ports` folder and your PAL disc image
 into `ports/dq8/game/`. The first launch copies about 4 MB of small files out of
 the image into `ports/dq8/disc/`; everything else is read from the image.
-Saves go to `ports/dq8/disc/mc0/`. Select + Y (F1 on a keyboard) pauses the game and opens the settings: language, volume, frame rate counter, aspect ratio, scaling, frame skip, shadows, drawing threads and the geometry thread. They are kept in `ports/dq8/dq8.conf`, which can also be edited by hand:
+Saves go to `ports/dq8/disc/mc0/`. Select + Y (F1 on a keyboard) pauses the game and opens a menu. Its first page saves and loads the game (below); the others are the settings: language, volume, frame rate counter, aspect ratio, scaling, frame skip, shadows, drawing threads and the geometry thread. They are kept in `ports/dq8/dq8.conf`, which can also be edited by hand:
 
 | Key | Values |
 | --- | --- |
@@ -51,6 +51,18 @@ Saves go to `ports/dq8/disc/mc0/`. Select + Y (F1 on a keyboard) pauses the game
 `dq8-gpu` is the same program built with the SDL GPU renderer
 (`DQ8_GFX_ENABLE_SDLGPU=ON` and SDL3), stripped and copied next to `dq8`. Its
 own menu opens with Select + Y too, and its Display page goes back to `cpu`.
+
+### Saving anywhere
+
+The first page of the menu keeps the game exactly as it is, in the middle of a
+battle or a conversation, in one of six slots, each with a picture. Loading starts the
+program again at that point. Nothing can be saved while a movie plays, the
+prologue included. The files are `ports/dq8/states/slot1.sav` to `slot6.sav` (up
+to about 17 MB each; the `.ppm` beside each is its picture), and `--states=DIR` picks another
+folder. They hold the game's memory, so never share them, and an update of the
+port can make them useless: keep using the game's own save points too. A slot also
+holds what the game had read of the memory card, so after loading an old slot save at a
+save point with care.
 
 ## Measuring speed
 
@@ -88,6 +100,11 @@ files in `ports/dq8/bench/states/`, made once on a PC and copied:
 A state holds the game's memory: like the binary, never share it. An update of
 the port can make old states useless; the test then says so, and they have to be
 saved again.
+
+To measure any place without a PC, save there in a slot of the menu and use
+`slot=1` instead of `state=`: `DQ8_BENCH_THREADS="2:slot=1 2:gpu:slot=1"`. It
+measures 200 vsyncs, one second after the saved point (`FROM=+50`, `TO=+250`; a `+`
+counts from the state), or what `ports/dq8/states/slot1.conf` says.
 
 The same instrumentation works on any Linux build through environment
 variables (`src/runtime/perf_monitor.h`).

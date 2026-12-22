@@ -124,6 +124,8 @@ void Overlay::setMenuOpen(bool open) {
     if (m_menuOpen == open)
         return;
     m_menuOpen = open;
+    m_slotsStale = true;
+    m_askSave = m_askLoad = -1;
     if (!open) {
         m_settingsOpen = m_aboutOpen = m_shortcutsOpen = false;
         m_capture.active = false;
@@ -476,6 +478,11 @@ void Overlay::drawFrame() {
         m_closePopups = false;
     }
     collectSavedScreenshots();
+    if (m_host.slotOutcome)
+        if (const char *outcome = m_host.slotOutcome()) {
+            m_slotsStale = true;
+            notify(outcome, Icon::Disc);
+        }
     sampleFrameRate();
     if (m_pendingPercent != 0u) {
         // A new scale is applied as a frame is prepared, and a paused game
@@ -586,7 +593,7 @@ void Overlay::drawMenuBar() {
             ImGui::EndMenu();
         }
         if (beginMenu("Settings")) {
-            static constexpr const char *kPages[] = {"Display", "Sound", "Controls", "Interface"};
+            static constexpr const char *kPages[] = {"Save slots", "Display", "Sound", "Controls", "Interface"};
             for (int page = 0; page < static_cast<int>(SettingsPage::Count); ++page)
                 if (menuItem(kPages[page], nullptr, m_settingsOpen && m_page == static_cast<SettingsPage>(page)))
                     openSettings(static_cast<SettingsPage>(page));
@@ -932,6 +939,25 @@ void Overlay::takeScreenshot(bool withMenu) {
         });
         m_savers.push_back({std::move(saver), std::move(done)});
     });
+}
+
+void Overlay::saveSlot(int slot) {
+    if (!m_host.saveSlot)
+        return;
+    m_backend.requestCapture(false, [this, slot](gfx::SdlGpuCapture capture) {
+        m_host.saveSlot(slot, capture.rgba.empty() ? nullptr : capture.rgba.data(), static_cast<int>(capture.width),
+                        static_cast<int>(capture.height));
+        // It is saved as the game goes on.
+        setUserPaused(false);
+        setMenuOpen(false);
+    });
+}
+
+void Overlay::loadSlot(int slot) {
+    if (!m_host.loadSlot || m_host.loadSlot(slot))
+        return;
+    m_slotsStale = true;
+    notify("This slot is damaged, or was saved by another version", Icon::Warning);
 }
 
 void Overlay::collectSavedScreenshots() {

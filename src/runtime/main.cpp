@@ -12,8 +12,12 @@
 
 #include <cstdint>
 #include <cstdlib>
+#include <filesystem>
 #include <memory>
 #include <string>
+#include <vector>
+
+#include <unistd.h>
 
 #include "ps2_runtime.h"
 #include "ThreadPlacement.h"
@@ -21,6 +25,7 @@
 #include "game_config.h"
 #include "game_menu.h"
 #include "perf_monitor.h"
+#include "save_slots.h"
 #include "game_addresses.h"
 #include "ps2_recompiled_functions.h"
 #include "runtime/ps2_save_state.h"
@@ -77,7 +82,7 @@ namespace
 
     std::unique_ptr<dq8::ui::Overlay> createMenu(PS2Runtime &runtime, dq8::gfx::SdlGpuBackend &backend,
                                                  dq8::ui::Settings settings, const std::string &settingsPath,
-                                                 dq8::GameConfig *config, bool sound)
+                                                 dq8::GameConfig *config, dq8::SaveSlots &slots, bool sound)
     {
         dq8::ui::HostServices host;
         host.version = DQ8_VERSION;
@@ -94,6 +99,24 @@ namespace
             return dq8::diagnostics::RenderCadenceProbe::instance().publishedCompletedRoutines();
         };
         host.guestFrame = [] { return ps2PadCurrentGuestFrame(); };
+        host.readSlot = [&slots](int index) {
+            dq8::SaveSlots::Slot slot = slots.read(index);
+            return dq8::ui::SlotView{slot.used, slot.loadable, std::move(slot.date), std::move(slot.played),
+                                     std::move(slot.picture.rgba)};
+        };
+        host.saveSlot = [&slots](int index, const uint8_t *rgba, int width, int height) {
+            slots.save(index, dq8::SlotPicture::from(rgba, width, height));
+        };
+        host.loadSlot = [&slots](int index) { return slots.load(index); };
+        host.slotOutcome = [&slots]() -> const char * {
+            const auto outcome = slots.takeOutcome();
+            if (!outcome)
+                return nullptr;
+            return *outcome == dq8::SaveSlots::Outcome::Saved ? "Game saved"
+                   : *outcome == dq8::SaveSlots::Outcome::NotNow
+                       ? "The game cannot be saved here (during a video, for example)"
+                       : "The game could not be saved";
+        };
         if (config)
         {
             host.saveGameSetting = [config](const char *key, const std::string &value) {
@@ -197,7 +220,9 @@ namespace
 }
 #endif
 
-int main(int argc, char **argv)
+// Runs the game once. `restartFile` is the state to start again from when the
+// player loaded one from the menu.
+static int runGame(int argc, char **argv, std::string &restartFile)
 {
     std::string elfPath;
     std::string isoPath;
@@ -210,6 +235,7 @@ int main(int argc, char **argv)
     std::string configPath;
     uint32_t resolutionPercent = 0u; // 0: the menu's saved setting
     std::string statePath;
+    std::string statesFolder;
 
     for (int i = 1; i < argc; ++i)
     {
@@ -259,6 +285,10 @@ int main(int argc, char **argv)
         {
             statePath = arg.substr(13);
         }
+        else if (arg.rfind("--states=", 0) == 0)
+        {
+            statesFolder = arg.substr(9);
+        }
         else if (arg.rfind("--save-state-at=", 0) == 0)
         {
             const std::string value = arg.substr(16);
@@ -293,6 +323,8 @@ int main(int argc, char **argv)
                         "                   NTSC-U one); can be given several times\n"
                         "  --load-state=FILE\n"
                         "                   go on from a saved state instead of starting the game\n"
+                        "  --states=DIR     where the menu's save slots are kept (default: states, beside\n"
+                        "                   the settings file, or the game's ELF without one)\n"
                         "  --gs=BACKEND     raster backend: sw (default) or sdlgpu\n"
                         "  --scale=N        internal resolution multiplier for --gs=sdlgpu, for this run:\n"
                         "                   1 to 8, or 0.75 or 0.5 for a slow GPU\n"
@@ -327,6 +359,9 @@ int main(int argc, char **argv)
     dq8::GameConfig gameConfig(configPath);
     dq8::applyGameConfig(gameConfig);
 
+    if (statesFolder.empty())
+        statesFolder = (std::filesystem::path(configPath.empty() ? elfPath : configPath).parent_path() / "states").string();
+
 #if defined(DQ8_GAME_PAL)
     // The PAL disc renders 512x512 for a TV to stretch to 4:3; show it that way
     // unless the caller chose another aspect. Without one, the software window
@@ -352,6 +387,7 @@ int main(int argc, char **argv)
     if (dq8::addr::kGuestHeapHardLimit != 0u)
         PS2Runtime::setGuestHeapHardLimit(dq8::addr::kGuestHeapHardLimit);
     PS2Runtime runtime;
+    dq8::SaveSlots slots(runtime, statesFolder);
 
 #if defined(DQ8_HAS_SDLGPU)
     // Built before initialize(), because that is where the runtime would open
@@ -403,7 +439,7 @@ int main(int argc, char **argv)
             {
                 runtime.setExternalPresenter(&pumpSdlGpuPresenter, sdlBackend.get());
                 menu = createMenu(runtime, *sdlBackend, std::move(settings), settingsPath,
-                                  configPath.empty() ? nullptr : &gameConfig, sound);
+                                  configPath.empty() ? nullptr : &gameConfig, slots, sound);
             }
         }
     }
@@ -412,7 +448,7 @@ int main(int argc, char **argv)
 
     // The software renderer's window; another presenter brings its own menu.
     if (!runtime.hasExternalPresenter())
-        dq8::installGameMenu(runtime, gameConfig, sound);
+        dq8::installGameMenu(runtime, gameConfig, slots, sound);
 
     if (!runtime.initialize("DQ8Recomp"))
     {
@@ -646,8 +682,6 @@ int main(int argc, char **argv)
             return dq8::diagnostics::RenderCadenceProbe::instance().publishedCompletedRoutines();
         });
 #endif
-    // DQ8_PERF_LOG / DQ8_PROFILE / DQ8_EXIT_AFTER (benchmark runs).
-    dq8::perf::start(runtime);
     // DQ8_HOST_SPEED=0 runs the guest unpaced (as fast as the host can):
     // throughput measurements. Other values scale real time.
     if (const char *speed = std::getenv("DQ8_HOST_SPEED"))
@@ -661,7 +695,10 @@ int main(int argc, char **argv)
             return 1;
         }
     }
+    // DQ8_PERF_LOG / DQ8_PROFILE / DQ8_EXIT_AFTER (benchmark runs).
+    dq8::perf::start(runtime);
     runtime.run();
+    restartFile = slots.restartFile();
     dq8::perf::finish();
 
 #if defined(DQ8_HAS_SDLGPU)
@@ -671,6 +708,27 @@ int main(int argc, char **argv)
 #endif
     std::printf("[dq8] PS2Runtime::run() returned\n");
     return 0;
+}
+
+int main(int argc, char **argv)
+{
+    // As this process got them, without what the settings add on the way.
+    std::vector<std::string> variables;
+    for (char **variable = environ; *variable != nullptr; ++variable)
+        variables.emplace_back(*variable);
+    std::string restartFile;
+    const int status = runGame(argc, argv, restartFile);
+    if (restartFile.empty())
+        return status;
+
+    // A state is loaded as a process starts, so the game starts again, by the
+    // same name: launchers watch for it.
+    std::vector<std::string> arguments;
+    for (int i = 0; i < argc; ++i)
+        if (const std::string arg = argv[i]; arg.rfind("--load-state=", 0) != 0 && arg.rfind("--save-state-at=", 0) != 0)
+            arguments.push_back(arg);
+    arguments.push_back("--load-state=" + restartFile);
+    return dq8::startAgain(arguments, variables);
 }
 
 #else // !DQ8_LINK_GENERATED
