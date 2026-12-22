@@ -4,6 +4,7 @@
 
 #include <SDL3/SDL_error.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -86,8 +87,10 @@ void GpuSubmitter::stop() {
         m_thread.join();
         m_stopping = false;
     }
-    for (const Running &running : m_running)
-        SDL_ReleaseGPUFence(m_device, running.fence);
+    for (const Running &running : m_running) {
+        if (!running.shared)
+            SDL_ReleaseGPUFence(m_device, running.fence);
+    }
     m_running.clear();
     m_spare.clear();
     m_finished = 0u;
@@ -96,7 +99,9 @@ void GpuSubmitter::stop() {
 // The GPU finishes them in the order they were submitted.
 void GpuSubmitter::collectFinished() {
     while (!m_running.empty() && SDL_QueryGPUFence(m_device, m_running.front().fence)) {
-        SDL_ReleaseGPUFence(m_device, m_running.front().fence);
+        // Else settle() does it.
+        if (!m_running.front().shared)
+            SDL_ReleaseGPUFence(m_device, m_running.front().fence);
         m_finished.store(m_running.front().serial, std::memory_order_release);
         m_running.pop_front();
     }
@@ -143,13 +148,12 @@ bool GpuSubmitter::perform(Job &job) {
     const uint64_t serial = work.serial;
     work.early.clear();
     work.main.clear();
-    // A fence somebody asked for is waited for by them.
+    if (fence) {
+        std::lock_guard lock(m_runningMutex);
+        m_running.push_back({fence, serial, job.fence != nullptr});
+    }
     if (job.fence)
         job.fence->fence = fence;
-    else if (fence) {
-        std::lock_guard lock(m_runningMutex);
-        m_running.push_back({fence, serial});
-    }
     return fence != nullptr && submitted;
 }
 
@@ -237,8 +241,7 @@ void GpuSubmitter::waitFinished(uint64_t serial) {
             collectFinished();
             if (m_finished.load(std::memory_order_acquire) >= serial)
                 return;
-            // All made and nothing left to ask about: its fence went to
-            // somebody else.
+            // All made and nothing left to ask about: it failed.
             if (made && m_running.empty())
                 break;
         }
@@ -271,8 +274,15 @@ bool GpuSubmitter::settle(GpuSubmissionFence &fence) {
         Timed timed(gpuSubmissionTimes().fences);
         return wait(fence);
     }();
-    if (fence.fence)
-        SDL_ReleaseGPUFence(m_device, fence.fence);
+    if (fence.fence) {
+        std::lock_guard lock(m_runningMutex);
+        const auto running = std::find_if(m_running.begin(), m_running.end(),
+                                          [&](const Running &entry) { return entry.fence == fence.fence; });
+        if (running != m_running.end())
+            running->shared = false;
+        else
+            SDL_ReleaseGPUFence(m_device, fence.fence);
+    }
     fence = {};
     return waited;
 }

@@ -26,6 +26,8 @@ struct GpuSubmissionTimes {
     std::atomic<uint64_t> submitting{0u};
     std::atomic<uint64_t> room{0u};     // the renderer, waiting for an upload buffer
     std::atomic<uint64_t> uploadBytes{0u}; // not a time: the memory of the upload buffers
+    std::atomic<uint64_t> textureBytes{0u}, vertexBytes{0u}; // nor these: sent through them
+    std::atomic<uint64_t> submissions{0u};
     std::atomic<uint64_t> pictures{0u}; // the renderer, waiting for a picture to be shown
 };
 GpuSubmissionTimes &gpuSubmissionTimes();
@@ -117,6 +119,7 @@ private:
     struct Running {
         SDL_GPUFence *fence = nullptr;
         uint64_t serial = 0u;
+        bool shared = false; // somebody asked for it and has not settled it yet
     };
     std::deque<Running> m_running;
     bool m_stopping = false;

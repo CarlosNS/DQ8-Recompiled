@@ -717,22 +717,25 @@ int main(int argc, char **argv)
     // DQ8_PERF_LOG / DQ8_PROFILE / DQ8_EXIT_AFTER (benchmark runs).
 #if defined(DQ8_HAS_SDLGPU)
     if (sdlWindowBackend)
-        dq8::perf::setExtraReport([last = std::array<uint64_t, 7>{}](double seconds) mutable {
+        dq8::perf::setExtraReport([last = std::array<uint64_t, 10>{}](double seconds) mutable {
             const auto &times = dq8::gfx::gpuSubmissionTimes();
-            const std::array<uint64_t, 7> now{times.full.load(), times.fences.load(), times.recording.load(),
+            const std::array<uint64_t, 10> now{times.full.load(), times.fences.load(), times.recording.load(),
                                               times.gpu.load(), times.submitting.load(), times.pictures.load(),
-                                              times.room.load()};
-            std::array<double, 7> percent{};
+                                              times.room.load(), times.textureBytes.load(),
+                                               times.vertexBytes.load(), times.submissions.load()};
+            std::array<double, 10> percent{};
             for (size_t i = 0; i < now.size(); ++i)
                 percent[i] = double(now[i] - last[i]) / (1e7 * seconds);
             last = now;
-            char line[280];
+            char line[360];
             std::snprintf(line, sizeof(line),
                           "GPU: renderer waited %.1f%% (jobs full), %.1f%% (results), %.1f%% (an upload buffer) and %.1f%% "
                           "(a free picture); submitting thread %.1f%% recording, %.1f%% waiting for the GPU, %.1f%% "
-                          "submitting; %.0f MB of upload buffers",
+                          "submitting; %.0f MB of upload buffers, sending %.0f MB/s of textures and %.0f of vertices in "
+                          "%.0f submissions/s",
                           percent[0], percent[1], percent[6], percent[5], percent[2], percent[3], percent[4],
-                          double(times.uploadBytes.load()) / (1024.0 * 1024.0));
+                          double(times.uploadBytes.load()) / (1024.0 * 1024.0), percent[7] * 1e7 / (1024.0 * 1024.0),
+                          percent[8] * 1e7 / (1024.0 * 1024.0), percent[9] * 1e7);
             return std::string(line);
         });
 #endif

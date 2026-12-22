@@ -276,8 +276,10 @@ bool SdlGpuDevice::submitCommands(GpuSubmissionFence *fence) {
         gpu::EndCopyPass(&m_work.early);
     m_operations = 0u;
     m_stagedBytes = 0u;
-    if (!m_work.empty() || fence)
+    if (!m_work.empty() || fence) {
         ++m_submissions;
+        gpuSubmissionTimes().submissions.fetch_add(1u, std::memory_order_relaxed);
+    }
     m_work.serial = m_serial++;
     return m_submitter.submit(m_work, fence);
 }
@@ -353,6 +355,8 @@ bool SdlGpuDevice::reserve(UploadBuffers &from, uint32_t bytes, uint32_t alignme
     buffer.serial = m_serial;
     from.used = offset + bytes;
     m_stagedBytes += bytes;
+    auto &sent = &from == &m_staging ? gpuSubmissionTimes().textureBytes : gpuSubmissionTimes().vertexBytes;
+    sent.fetch_add(bytes, std::memory_order_relaxed);
     staging = {buffer.buffer, offset, mapped + offset};
     return true;
 }
