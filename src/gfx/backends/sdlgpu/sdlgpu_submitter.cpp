@@ -4,6 +4,7 @@
 
 #include <SDL3/SDL_error.h>
 
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 
@@ -29,7 +30,26 @@ bool threadAllowed(SDL_GPUDevice *device) {
 #endif
 }
 
+// Adds the time it lives to a total.
+class Timed {
+public:
+    explicit Timed(std::atomic<uint64_t> &total) : m_total(total), m_start(std::chrono::steady_clock::now()) {}
+    ~Timed() {
+        const auto spent = std::chrono::steady_clock::now() - m_start;
+        m_total.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(spent).count(), std::memory_order_relaxed);
+    }
+
+private:
+    std::atomic<uint64_t> &m_total;
+    std::chrono::steady_clock::time_point m_start;
+};
+
 } // namespace
+
+GpuSubmissionTimes &gpuSubmissionTimes() {
+    static GpuSubmissionTimes times;
+    return times;
+}
 
 void GpuWork::releaseAll(SDL_GPUDevice *device) {
     for (SDL_GPUTexture *texture : releasedTextures)
@@ -87,9 +107,16 @@ bool GpuSubmitter::perform(Job &job) {
     SDL_GPUFence *fence = nullptr;
     // One buffer for both: the early part is a copy pass before the rest.
     if (SDL_GPUCommandBuffer *commands = SDL_AcquireGPUCommandBuffer(m_device)) {
-        submitted = work.early.replay(commands);
-        submitted = work.main.replay(commands) && submitted;
-        waitForRoom();
+        {
+            Timed timed(gpuSubmissionTimes().recording);
+            submitted = work.early.replay(commands);
+            submitted = work.main.replay(commands) && submitted;
+        }
+        {
+            Timed timed(gpuSubmissionTimes().gpu);
+            waitForRoom();
+        }
+        Timed timed(gpuSubmissionTimes().submitting);
         fence = SDL_SubmitGPUCommandBufferAndAcquireFence(commands);
     }
     work.releaseAll(m_device);
@@ -119,7 +146,10 @@ bool GpuSubmitter::submit(GpuWork &work, GpuSubmissionFence *fence) {
     std::string error;
     {
         std::unique_lock lock(m_mutex);
-        m_performed.wait(lock, [&] { return m_jobs.size() < kMostJobs; });
+        if (m_jobs.size() >= kMostJobs) {
+            Timed timed(gpuSubmissionTimes().full);
+            m_performed.wait(lock, [&] { return m_jobs.size() < kMostJobs; });
+        }
         ++m_submitted;
         if (fence)
             fence->submission = m_submitted;
@@ -186,7 +216,10 @@ bool GpuSubmitter::wait(const GpuSubmissionFence &fence) {
 }
 
 bool GpuSubmitter::settle(GpuSubmissionFence &fence) {
-    const bool waited = wait(fence);
+    const bool waited = [&] {
+        Timed timed(gpuSubmissionTimes().fences);
+        return wait(fence);
+    }();
     if (fence.fence)
         SDL_ReleaseGPUFence(m_device, fence.fence);
     fence = {};

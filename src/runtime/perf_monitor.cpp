@@ -217,6 +217,7 @@ uint64_t g_measureStartFrames = 0u;
 std::unordered_map<std::vector<uintptr_t>, uint64_t, StackHash> g_stacks;
 uint64_t g_sampleCount = 0u;
 std::map<uint32_t, std::string> g_threadNames;
+std::function<std::string(double)> g_extraReport;
 std::vector<Interval> g_intervals;
 
 void logLine(const char *format, ...)
@@ -616,6 +617,8 @@ void reportInterval(double span, uint64_t vsyncs, uint64_t frames, const std::ma
                 static_cast<double>(geometry.drains - s_geometry.drains) / span);
     }
     s_geometry = geometry;
+    if (g_extraReport)
+        logLine("[perf]   %s", g_extraReport(span).c_str());
 }
 
 // What else keeps the processor busy, the GPU driver's kernel threads above
@@ -875,6 +878,11 @@ void logSystemInfo()
 }
 } // namespace
 
+void setExtraReport(std::function<std::string(double seconds)> report)
+{
+    g_extraReport = std::move(report);
+}
+
 void start(PS2Runtime &runtime)
 {
     Config config;
@@ -943,6 +951,7 @@ void finish()
 
 namespace dq8::perf
 {
+void setExtraReport(std::function<std::string(double seconds)>) {}
 void start(PS2Runtime &) {}
 void finish() {}
 } // namespace dq8::perf

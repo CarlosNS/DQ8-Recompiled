@@ -1,3 +1,4 @@
+#include <array>
 #include <cstring>
 // DQ8_LINK_GENERATED enables the game launcher. Without it, the executable
 // reports its version so the project can build without a game dump.
@@ -43,6 +44,7 @@
 #if defined(DQ8_HAS_SDLGPU)
 #include "gfx/backends/sdlgpu/sdlgpu_backend.h"
 #include "gfx/backends/sdlgpu/sdlgpu_scale.h"
+#include "gfx/backends/sdlgpu/sdlgpu_submitter.h"
 #include "ui/ui_overlay.h"
 #include "../../tools/runtime/gs_fan_probe.h"
 #include "runtime/ps2_pad_host.h"
@@ -713,6 +715,24 @@ int main(int argc, char **argv)
         }
     }
     // DQ8_PERF_LOG / DQ8_PROFILE / DQ8_EXIT_AFTER (benchmark runs).
+#if defined(DQ8_HAS_SDLGPU)
+    if (sdlWindowBackend)
+        dq8::perf::setExtraReport([last = std::array<uint64_t, 6>{}](double seconds) mutable {
+            const auto &times = dq8::gfx::gpuSubmissionTimes();
+            const std::array<uint64_t, 6> now{times.full.load(), times.fences.load(), times.recording.load(),
+                                              times.gpu.load(), times.submitting.load(), times.pictures.load()};
+            std::array<double, 6> percent{};
+            for (size_t i = 0; i < now.size(); ++i)
+                percent[i] = double(now[i] - last[i]) / (1e7 * seconds);
+            last = now;
+            char line[200];
+            std::snprintf(line, sizeof(line),
+                          "GPU: renderer waited %.1f%% (jobs full), %.1f%% (results) and %.1f%% (a free picture); "
+                          "submitting thread %.1f%% recording, %.1f%% waiting for the GPU, %.1f%% submitting",
+                          percent[0], percent[1], percent[5], percent[2], percent[3], percent[4]);
+            return std::string(line);
+        });
+#endif
     dq8::perf::start(runtime);
     runtime.run();
     dq8::perf::finish();

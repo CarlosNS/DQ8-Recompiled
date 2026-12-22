@@ -3476,10 +3476,14 @@ struct SdlGpuBackend::Impl {
 
     std::shared_ptr<PreparedFrame> leasePresentation() {
         std::unique_lock lock(presentationPool->mutex);
+        const auto waitStart = std::chrono::steady_clock::now();
         presentationPool->available.wait(lock, [&] {
             return presentationPool->closing || std::any_of(presentationPool->slots.begin(),
                 presentationPool->slots.end(), [](const auto &slot) { return !slot.leased; });
         });
+        gpuSubmissionTimes().pictures.fetch_add(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - waitStart).count(),
+            std::memory_order_relaxed);
         if (presentationPool->closing)
             throw std::runtime_error("SDL GPU presentation cancelled");
         size_t selected = presentationPool->slots.size();

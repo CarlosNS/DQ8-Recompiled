@@ -1,5 +1,8 @@
 #pragma once
 
+#include <functional>
+#include <string>
+
 class PS2Runtime;
 
 namespace dq8::perf
@@ -27,6 +30,10 @@ namespace dq8::perf
 //
 // Linux only; on other systems these variables are ignored.
 void start(PS2Runtime &runtime);
+
+// A line of its own in every report, for what this file knows nothing about.
+// `report` gets the seconds since the last one. Set it before start().
+void setExtraReport(std::function<std::string(double seconds)> report);
 
 // Stops sampling and writes the reports. Safe to call more than once.
 void finish();

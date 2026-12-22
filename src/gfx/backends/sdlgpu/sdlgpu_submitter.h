@@ -17,6 +17,17 @@
 
 namespace dq8::gfx {
 
+// Where the way to the GPU spends its time, in nanoseconds since the start.
+struct GpuSubmissionTimes {
+    std::atomic<uint64_t> full{0u};     // the renderer, waiting for a job to finish
+    std::atomic<uint64_t> fences{0u};   // the renderer, waiting for the GPU's results
+    std::atomic<uint64_t> recording{0u}; // telling SDL
+    std::atomic<uint64_t> gpu{0u};      // waiting for the GPU to finish older work
+    std::atomic<uint64_t> submitting{0u};
+    std::atomic<uint64_t> pictures{0u}; // the renderer, waiting for a picture to be shown
+};
+GpuSubmissionTimes &gpuSubmissionTimes();
+
 // The fence of a submission that may still be on its way to the driver. Only
 // GpuSubmitter reads or writes it until that submission has been made.
 struct GpuSubmissionFence {
