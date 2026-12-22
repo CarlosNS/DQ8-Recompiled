@@ -35,6 +35,11 @@ public:
 
     void reset();
 
+    // Whether textures from the host may wait in GsVram::held() instead of
+    // going into local memory at once. Off unless everything that looks at
+    // local memory settles it first.
+    void allowHolding(bool allowed) { m_mayHold = allowed; }
+
     // Local->local and local->host execute here, exactly as they do on the GS:
     // the direction field in TRXDIR is what starts them.
     void begin(const GSTransferCommand &command);
@@ -47,12 +52,16 @@ public:
     }
 
 private:
+    bool hold(const uint8_t *data, uint32_t sizeBytes);
+    void settleSource();
+    void settleDestination();
     void performLocalToLocal();
     void performLocalToHost();
     GsPageSet destinationPages() const;
     GsPageSet sourcePages() const;
 
     GsVram &m_vram;
+    bool m_mayHold = false;
     PageHook m_resolve;
     PageHook m_invalidate;
 

@@ -16,5 +16,5 @@ if ! ls /usr/lib/libgbm.so* /usr/lib/*/libgbm.so* >/dev/null 2>&1; then
   # the screen's size, and wait for each frame before it goes to the
   # screen (the PowerVR showed frames half drawn).
   export SDL_OFFSCREEN_DISPLAY_MODE="${DISPLAY_WIDTH:-1280}x${DISPLAY_HEIGHT:-720}"
-  export SDL_VULKAN_WAIT_BEFORE_PRESENT=1
+  export SDL_VULKAN_WAIT_BEFORE_PRESENT="${SDL_VULKAN_WAIT_BEFORE_PRESENT:-1}"
 fi

@@ -1,7 +1,13 @@
 #include "gfx/gs/gs_vram.h"
 
+#include "gfx/gs/gs_held_writes.h"
+
 #include "runtime/gs/gs_types.h"
 #include "runtime/gs/ps2_gs_memory.h"
+#include "runtime/gs/ps2_gs_psmct16.h"
+#include "runtime/gs/ps2_gs_psmct32.h"
+#include "runtime/gs/ps2_gs_psmt4.h"
+#include "runtime/gs/ps2_gs_psmt8.h"
 
 #include <algorithm>
 #include <mutex>
@@ -39,6 +45,32 @@ GsPageExtent gsPageExtent(uint32_t psm) {
         return {128u, 128u};
     default:
         return {};
+    }
+}
+
+GsPageExtent gsBlockExtent(uint32_t psm) {
+    switch (psm) {
+    case GS_PSM_CT32:
+    case GS_PSM_CT24:
+    case GS_PSM_T8H:
+    case GS_PSM_T4HL:
+    case GS_PSM_T4HH: return {8u, 8u};
+    case GS_PSM_CT16:
+    case GS_PSM_CT16S: return {16u, 8u};
+    case GS_PSM_T8: return {16u, 16u};
+    case GS_PSM_T4: return {32u, 16u};
+    default: return {};
+    }
+}
+
+uint32_t gsBlockAt(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y) {
+    constexpr uint32_t kMask = kGsPageCount * 32u - 1u;
+    switch (psm) {
+    case GS_PSM_CT16: return (GSPSMCT16::addrPSMCT16(base, bw, x, y) >> 8u) & kMask;
+    case GS_PSM_CT16S: return (GSPSMCT16::addrPSMCT16S(base, bw, x, y) >> 8u) & kMask;
+    case GS_PSM_T8: return (GSPSMT8::addrPSMT8(base, bw, x, y) >> 8u) & kMask;
+    case GS_PSM_T4: return (GSPSMT4::addrPSMT4(base, bw, x, y) >> 9u) & kMask; // nibbles
+    default: return (GSPSMCT32::addrPSMCT32(base, bw, x, y) >> 8u) & kMask;
     }
 }
 
@@ -105,6 +137,16 @@ void gsMarkPages(GsPageSet &pages,
     const uint32_t lastRow = (y + height - 1u) / extent.height;
     const uint32_t basePage = baseBlock >> 5u;
 
+    // From inside a page only the blocks say which pages it reaches. DQ8 keeps
+    // its palettes at the end of one, next to the targets of its effects.
+    if (const GsPageExtent block = gsBlockExtent(psm);
+        (baseBlock & 31u) != 0u && block.valid() && width <= 4u * block.width && height <= 4u * block.height) {
+        for (uint32_t by = y / block.height * block.height; by < y + height; by += block.height)
+            for (uint32_t bx = x / block.width * block.width; bx < x + width; bx += block.width)
+                pages.set(gsBlockAt(psm, baseBlock, std::max(bufferWidth, 1u), bx, by) >> 5u);
+        return;
+    }
+
     for (uint32_t row = y / extent.height; row <= lastRow; ++row) {
         for (uint32_t column = x / extent.width; column <= lastColumn; ++column) {
             const uint32_t page = basePage + row * pagesPerRow + column;
@@ -142,12 +184,27 @@ void gsMarkCoveredPages(GsPageSet &pages,
             pages.set(((baseBlock >> 5u) + row * pagesPerRow + column) % kGsPageCount);
 }
 
-GsVram::GsVram() {
+GsVram::GsVram() : m_held(std::make_unique<GsHeldWrites>()) {
     ensureLookupTables();
+}
+
+GsVram::~GsVram() = default;
+
+void GsVram::settle(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1) {
+    m_held->land(m_data, m_size, psm, base, bw, x0, y0, x1, y1);
+}
+
+void GsVram::settle(const GsPageSet &pages) {
+    m_held->land(m_data, m_size, pages);
+}
+
+void GsVram::settleAll() {
+    m_held->landAll(m_data, m_size);
 }
 
 void GsVram::attach(uint8_t *storage, uint32_t sizeBytes) {
     ensureLookupTables();
+    m_held->clear();
     m_data = storage;
     m_size = storage != nullptr ? sizeBytes : 0u;
 }

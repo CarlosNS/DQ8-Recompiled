@@ -4,6 +4,7 @@
 #include "gfx/backends/sdlgpu/sdlgpu_input.h"
 #include "gfx/backends/sdlgpu/sdlgpu_targets.h"
 #include "gfx/backends/sdlgpu/sdlgpu_textures.h"
+#include "gfx/gs/gs_held_writes.h"
 #include "gfx/gs/gs_state.h"
 #include "gfx/gs/gs_transfer.h"
 #include "gfx/gs/gs_vram.h"
@@ -467,6 +468,8 @@ struct SdlGpuBackend::Impl {
     std::unique_ptr<GsTransferEngine> transfer;
     GSTransferCommand transferCommand{};
     bool patchingHostWrite = false;
+    uint64_t primitivesSubmitted = 0u;
+    uint64_t hostWriteStart = 0u; // its value when the open CT32 write began
     // A host write that can be patched into the targets block by block once all
     // of it is here; its first fragments wait in blockPayload.
     bool blockWrite = false;
@@ -1247,6 +1250,9 @@ struct SdlGpuBackend::Impl {
                 if (piece.owner)
                     continue;
                 wide.resize(piece.texels.width());
+                vram.settle(surface.psm, surface.base, surface.bufferWidth, scale.gsPixel(piece.texels.x0),
+                            scale.gsPixel(piece.texels.y0), scale.gsPixel(piece.texels.x1 - 1u) + 1u,
+                            scale.gsPixel(piece.texels.y1 - 1u) + 1u);
                 for (uint32_t y = piece.texels.y0; y < piece.texels.y1; ++y) {
                     for (uint32_t x = piece.texels.x0; x < piece.texels.x1; ++x) {
                         uint32_t color = vram.read(surface.psm, surface.base, surface.bufferWidth,
@@ -1426,8 +1432,31 @@ struct SdlGpuBackend::Impl {
             rescale(*picture, GsScale{});
     }
 
+    // Whether filtering this primitive's texture never reads below its first
+    // `rows` rows.
+    static bool samplesFirstRows(const GSPrimitiveBatch &batch, uint32_t rows) {
+        const GSDrawState &state = batch.state;
+        const GsClampState wrap = gsDecodeClamp(state.context.clamp);
+        if (wrap.wrapV > kWrapClamp)
+            return wrap.wrapV == kWrapRegionClamp && wrap.maxV < rows;
+        for (uint8_t i = 0u; i < batch.vertexCount; ++i) {
+            const GSVertex &vertex = batch.vertices[i];
+            float v = static_cast<float>(vertex.v) / 16.0f;
+            if (!state.prim.fst) {
+                if (!(vertex.q > 0.0f))
+                    return false;
+                v = vertex.t / vertex.q * static_cast<float>(state.textureHeight);
+            }
+            // The row above the first one is the last one when it repeats.
+            if (!(v + 1.0f <= static_cast<float>(rows)) || (wrap.wrapV == kWrapRepeat && !(v >= 0.5f)))
+                return false;
+        }
+        return true;
+    }
+
     void submit(const GSPrimitiveBatch &batch) {
         ++stats.primitivesSubmitted;
+        ++primitivesSubmitted;
         noteTransferInterrupted();
         if (!device.valid() || !vram.attached() || batch.vertexCount == 0u)
             return;
@@ -1637,6 +1666,8 @@ struct SdlGpuBackend::Impl {
             SDL_GPUTexture *texture = nullptr;
             GsSurface *sampled = nullptr;
             FeedbackPadding feedbackPadding;
+            if (const uint32_t rows = textures->rowsSent(state); rows != 0u && samplesFirstRows(batch, rows))
+                textures->loadOnly(rows);
             const GsPageSet sourcePages = textures->sourcePagesFor(state);
             // A live target that owes nothing to local memory needs no flush:
             // draws queued into it stay ahead of this one within the flush. The
@@ -2799,6 +2830,7 @@ struct SdlGpuBackend::Impl {
         std::string error;
         if (!targets->resolve(pages, error, gsByteLanes(sourcePsm)))
             setError(std::move(error));
+        vram.settle(pages);
 
         for (uint32_t y = 0u; y < height; ++y) {
             const uint32_t sourceRow = nativeRowFor(y);
@@ -3915,6 +3947,7 @@ void SdlGpuBackend::Initialize(uint8_t *vram, uint32_t vramSize) {
     m_impl->blockWrite = false;
     m_impl->blockPayload.clear();
     m_impl->transfer = std::make_unique<GsTransferEngine>(m_impl->vram);
+    m_impl->transfer->allowHolding(std::getenv("DQ8_GFX_WRITE_UPLOADS") == nullptr);
     m_impl->transfer->setResolveHook([impl = m_impl.get()](const GsPageSet &pages) {
         // A local copy also asks for the pages it writes: every byte of them
         // when its two formats differ.
@@ -3944,6 +3977,8 @@ void SdlGpuBackend::Reset() {
     m_impl->patchingHostWrite = false;
     m_impl->blockWrite = false;
     m_impl->blockPayload.clear();
+    if (m_impl->vram.attached())
+        m_impl->vram.settleAll();
     if (m_impl->transfer)
         m_impl->transfer->reset();
     if (m_impl->textures)
@@ -4017,6 +4052,8 @@ void SdlGpuBackend::BeginTransfer(const GSTransferCommand &command) {
     }
     m_impl->transferCommand = command;
     m_impl->transfer->begin(command);
+    if (const auto changed = m_impl->vram.held().copiedTo(); changed && m_impl->textures)
+        m_impl->textures->nameHeld(*changed);
 }
 
 void SdlGpuBackend::UploadImage(const uint8_t *data, uint32_t sizeBytes) {
@@ -4061,8 +4098,19 @@ void SdlGpuBackend::UploadImage(const uint8_t *data, uint32_t sizeBytes) {
     }
     if (m_impl->patchingHostWrite) {
         const auto after = m_impl->transfer->snapshot();
+        // Pages written whole, with nothing drawn since the first fragment,
+        // belong to local memory again: the targets that own them are what an
+        // earlier picture left there, and textures read back out of those
+        // would lose the name they came with.
+        if (before.copiedPixels == 0u)
+            m_impl->hostWriteStart = m_impl->primitivesSubmitted;
+        GsPageSet whole;
+        if (after.copiedPixels == before.totalPixels && m_impl->hostWriteStart == m_impl->primitivesSubmitted)
+            gsMarkCoveredPages(whole, command.bitbltbuf.dbp, std::max<uint32_t>(command.bitbltbuf.dbw, 1u),
+                               GS_PSM_CT32, command.trxreg.rrw, command.trxreg.rrh,
+                               command.trxpos.dsax, command.trxpos.dsay);
         if (after.copiedPixels > before.copiedPixels)
-            m_impl->targets->patchHostWrite(pages, command.bitbltbuf.dbp,
+            m_impl->targets->patchHostWrite(pages, whole, command.bitbltbuf.dbp,
                 std::max<uint32_t>(command.bitbltbuf.dbw, 1u),
                 command.trxpos.dsax, command.trxpos.dsay, command.trxreg.rrw,
                 before.copiedPixels, after.copiedPixels);
@@ -4215,6 +4263,7 @@ uint32_t SdlGpuBackend::ReadVram(uint32_t psm, uint32_t base, uint32_t bw,
     gsMarkPages(pages, base, bw, psm, x + 1u, y + 1u);
     m_impl->finishBlockWrite();
     m_impl->settleFor(pages, psm);
+    m_impl->vram.settle(pages);
     return m_impl->vram.read(psm, base, bw, x, y);
 }
 
@@ -4225,6 +4274,7 @@ void SdlGpuBackend::WriteVram(uint32_t psm, uint32_t base, uint32_t bw,
     gsMarkPages(pages, base, bw, psm, x + 1u, y + 1u);
     m_impl->finishBlockWrite();
     m_impl->settleFor(pages, psm, true);
+    m_impl->vram.settle(pages);
     m_impl->vram.write(psm, base, bw, x, y, value);
     m_impl->invalidatePages(pages, psm);
 }
@@ -4232,6 +4282,7 @@ void SdlGpuBackend::WriteVram(uint32_t psm, uint32_t base, uint32_t bw,
 void SdlGpuBackend::SnapshotVram(std::vector<uint8_t> &out) const {
     std::lock_guard lock(m_impl->mutex);
     m_impl->settleAll();
+    m_impl->vram.settleAll();
     out.assign(m_impl->vram.data(), m_impl->vram.data() + m_impl->vram.size());
 }
 
@@ -4440,6 +4491,10 @@ SdlGpuStats SdlGpuBackend::stats() const {
         result.texelsUploaded = cache.texelsUploaded;
         result.texturesFromRenderTargets = cache.renderTargetSources;
     }
+    const GsHeldWriteStats &uploads = m_impl->vram.held().stats();
+    result.heldUploadBytes = uploads.heldBytes;
+    result.landedUploadBytes = uploads.landedBytes;
+    result.droppedUploadBytes = uploads.droppedBytes;
     result.pipelinesCreated = m_impl->device.pipelineCount();
     return result;
 }

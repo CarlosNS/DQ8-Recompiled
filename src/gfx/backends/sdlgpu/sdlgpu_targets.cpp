@@ -1,6 +1,7 @@
 #include "gfx/backends/sdlgpu/sdlgpu_targets.h"
 
 #include "gfx/backends/sdlgpu/sdlgpu_device.h"
+#include "gfx/gs/gs_held_writes.h"
 #include "runtime/gs/gs_types.h"
 #include "runtime/gs/ps2_gs_memory.h"
 #include "runtime/gs/ps2_gs_psmct16.h"
@@ -587,9 +588,22 @@ bool GsTargetCache::canPatchHostWrite(const GsPageSet &pages) const {
     return owned;
 }
 
-void GsTargetCache::patchHostWrite(const GsPageSet &pages, uint32_t base, uint32_t bw,
+void GsTargetCache::patchHostWrite(const GsPageSet &pages, const GsPageSet &whole, uint32_t base, uint32_t bw,
                                   uint32_t x, uint32_t y, uint32_t width,
                                   uint32_t firstPixel, uint32_t endPixel) {
+    if (whole.any()) {
+        invalidate(whole);
+        // Earlier fragments of the same write.
+        for (auto &candidate : m_surfaces) {
+            GsSurface &surface = *candidate;
+            std::erase_if(surface.cpuPatches, [&](const GsRegion &region) {
+                GsPageSet touched;
+                gsMarkPages(touched, surface.base, surface.bufferWidth, surface.psm, region.width(), region.height(),
+                            region.x0, region.y0);
+                return (touched & ~whole).none();
+            });
+        }
+    }
     auto patchRect = [&](const GsRegion &rect) {
         for (uint32_t ty = rect.y0; ty < rect.y1;) {
             const uint32_t ey = std::min(rect.y1, (ty | 7u) + 1u);
@@ -632,7 +646,7 @@ void GsTargetCache::patchHostWrite(const GsPageSet &pages, uint32_t base, uint32
     }
     if (firstPixel < endPixel)
         patchRect({x, y + firstPixel / width, x + endPixel - firstPixel, y + firstPixel / width + 1u});
-    invalidate(pages, true);
+    invalidate(pages & ~whole, true);
 }
 
 bool GsTargetCache::canPatchHostBlocks(const GsPageSet &pages, uint32_t psm, uint32_t base,
@@ -935,6 +949,7 @@ void GsTargetCache::writeResolved(GsSurface &surface, GsRegion region,
         traceSurface("resolve", surface, nonBlack);
     }
 
+    m_vram.settle(surface.psm, surface.base, surface.bufferWidth, region.x0, region.y0, region.x1, region.y1);
     const uint32_t regionWidth = region.width();
     GsPageSet resolvedPages;
     gsMarkPages(resolvedPages, surface.base, surface.bufferWidth, surface.psm,
@@ -997,6 +1012,7 @@ bool GsTargetCache::refresh(GsSurface &surface, std::string &error) {
         return true;
     }
 
+    m_vram.settle(surface.psm, surface.base, surface.bufferWidth, region.x0, region.y0, region.x1, region.y1);
     const uint32_t regionWidth = region.width();
     const uint32_t regionHeight = region.height();
     m_staging.resize(static_cast<size_t>(regionWidth) * regionHeight * 4u);
@@ -1382,6 +1398,7 @@ bool GsTargetCache::applyCpuPatches(GsSurface &surface, std::string &error) {
     std::vector<uint32_t> row, wide;
     for (const auto &region : surface.cpuPatches) {
         const uint32_t width = region.width();
+        m_vram.settle(GS_PSM_CT32, surface.base, surface.bufferWidth, region.x0, region.y0, region.x1, region.y1);
         if (scale.native() && surface.psm == GS_PSM_CT32) {
             for (uint32_t y = region.y0; y < region.y1; ++y)
                 GSMem::ReadRowCT32(m_vram.data(), surface.base, surface.bufferWidth, region.x0, y, width,

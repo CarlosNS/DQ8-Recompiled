@@ -37,33 +37,15 @@ void tile(GsTransferEngine &transfers, uint32_t x, uint32_t y, uint32_t color) {
 
 bool pixelsMatch(SdlGpuDevice &device, SDL_GPUTexture *texture, GsVram &vram,
                  uint32_t base) {
-    // The uploads wait in the frame's own command buffer.
-    if (!device.submitCommands())
+    vram.settleAll();
+    // The uploads wait in the frame's own command buffer, and the device may
+    // submit from a thread of its own: only its own reads come after them.
+    std::vector<uint8_t> bytes;
+    std::string error;
+    if (!device.submitCommands() || !device.downloadTexture(texture, 512u, 512u, bytes, error))
         return false;
-    SDL_GPUTransferBufferCreateInfo info{};
-    info.usage = SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD;
-    info.size = 512 * 512 * 4;
-    auto *download = SDL_CreateGPUTransferBuffer(device.handle(), &info);
-    auto *commands = SDL_AcquireGPUCommandBuffer(device.handle());
-    if (!download || !commands)
-        return false;
-    auto *copy = SDL_BeginGPUCopyPass(commands);
-    SDL_GPUTextureRegion source{};
-    source.texture = texture;
-    source.w = source.h = 512;
-    source.d = 1;
-    SDL_GPUTextureTransferInfo destination{};
-    destination.transfer_buffer = download;
-    destination.pixels_per_row = destination.rows_per_layer = 512;
-    SDL_DownloadFromGPUTexture(copy, &source, &destination);
-    SDL_EndGPUCopyPass(copy);
-    auto *fence = SDL_SubmitGPUCommandBufferAndAcquireFence(commands);
-    if (!fence)
-        return false;
-    SDL_WaitForGPUFences(device.handle(), true, &fence, 1);
-    auto *pixels = static_cast<const uint32_t *>(
-        SDL_MapGPUTransferBuffer(device.handle(), download, false));
-    bool same = pixels != nullptr;
+    const auto *pixels = reinterpret_cast<const uint32_t *>(bytes.data());
+    bool same = true;
     for (uint32_t y = 0; same && y < 512; ++y)
         for (uint32_t x = 0; x < 512; ++x)
             if (pixels[y * 512 + x] != vram.read(GS_PSM_CT32, base, 8, x, y)) {
@@ -71,10 +53,6 @@ bool pixelsMatch(SdlGpuDevice &device, SDL_GPUTexture *texture, GsVram &vram,
                 same = false;
                 break;
             }
-    if (pixels)
-        SDL_UnmapGPUTransferBuffer(device.handle(), download);
-    SDL_ReleaseGPUFence(device.handle(), fence);
-    SDL_ReleaseGPUTransferBuffer(device.handle(), download);
     return same;
 }
 
@@ -85,6 +63,7 @@ bool run(SdlGpuDevice &device, bool benchmarkOnly) {
     GsTargetCache targets(device, vram);
     GsTextureCache textures(device, vram, targets);
     GsTransferEngine transfers(vram);
+    transfers.allowHolding(true);
     transfers.setInvalidateHook([&](const GsPageSet &pages) {
         textures.invalidate(pages, GsTextureCache::InvalidationSource::HostWrite);
     });
@@ -128,6 +107,7 @@ bool run(SdlGpuDevice &device, bool benchmarkOnly) {
         if (!textures.acquire(state, 0u, error))
             return false;
     }
+    device.submitCommands();
     SDL_WaitForGPUIdle(device.handle());
     const double ms = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - start).count();

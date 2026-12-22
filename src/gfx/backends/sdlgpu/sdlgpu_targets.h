@@ -187,7 +187,8 @@ public:
     // `allowScaled`: also an upscaled owner, for readers that sample it at
     // each GS pixel's sample point.
     GsSurface *nativeOwner(const GsPageSet &pages, bool allowScaled = false);
-    void patchHostWrite(const GsPageSet &pages, uint32_t base, uint32_t bw,
+    // `whole`: pages this write replaces completely; they leave the targets.
+    void patchHostWrite(const GsPageSet &pages, const GsPageSet &whole, uint32_t base, uint32_t bw,
                         uint32_t x, uint32_t y, uint32_t width,
                         uint32_t firstPixel, uint32_t endPixel);
     // The same for a write of whole 256-byte blocks in a 4, 8 or 16-bit format,

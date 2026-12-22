@@ -4,6 +4,7 @@
 // they are checked here rather than in the GPU tests: a failure in this file is
 // a GS semantics bug, never a driver one.
 
+#include "gfx/gs/gs_held_writes.h"
 #include "gfx/gs/gs_transfer.h"
 #include "gfx/gs/gs_vram.h"
 
@@ -14,6 +15,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -401,6 +404,123 @@ bool localToHostCase() {
     return true;
 }
 
+// Uploads that wait in GsVram::held(): whoever settles a rectangle has to read
+// there what an engine that writes at once left, and at the end all of local
+// memory is the same.
+bool heldWritesCase() {
+    using namespace dq8::gfx;
+    std::mt19937 random(7u);
+    const auto pick = [&random](uint32_t count) { return static_cast<uint32_t>(random() % count); };
+    std::vector<uint8_t> direct = seedVram(9u), waiting = direct;
+    GsVram directVram, waitingVram;
+    directVram.attach(direct.data(), kVramBytes);
+    waitingVram.attach(waiting.data(), kVramBytes);
+    GsTransferEngine directEngine(directVram), waitingEngine(waitingVram);
+    waitingEngine.allowHolding(true);
+    constexpr uint32_t kPsms[] = {GS_PSM_T8H, GS_PSM_T8H, GS_PSM_T8H, GS_PSM_CT32, GS_PSM_CT32, GS_PSM_T8,
+                                  GS_PSM_T4, GS_PSM_CT16, GS_PSM_CT24, GS_PSM_T4HL, GS_PSM_Z32};
+
+    for (uint32_t step = 0u; step < 6000u; ++step) {
+        // Few places and sizes, so that they keep meeting each other.
+        const uint32_t psm = kPsms[pick(std::size(kPsms))];
+        const uint32_t base = pick(24u) * (pick(4u) == 0u ? 5u : 32u), bw = 2u << pick(2u);
+        const uint32_t width = 16u << pick(4u), height = 16u << pick(4u);
+        if (pick(4u) != 0u) {
+            GSTransferCommand command = makeTransfer(pick(12u) == 0u ? 2u : 0u, base, bw, static_cast<uint8_t>(psm),
+                                                     pick(5u) == 0u ? 8u : 0u, 0u, width, height);
+            command.bitbltbuf.sbp = static_cast<uint16_t>(pick(24u) * 32u);
+            command.bitbltbuf.sbw = 4u;
+            command.bitbltbuf.spsm = command.bitbltbuf.dpsm;
+            if (command.direction == 2u) {
+                command.bitbltbuf.sbw = static_cast<uint8_t>(bw);
+                command.trxreg.rrw = static_cast<uint16_t>(1u + pick(width));
+                command.trxreg.rrh = static_cast<uint16_t>(1u + pick(height));
+                command.trxpos.ssax = static_cast<uint16_t>(pick(16u));
+                command.trxpos.ssay = static_cast<uint16_t>(pick(16u));
+                command.trxpos.dsay = static_cast<uint16_t>(pick(16u));
+            }
+            directEngine.begin(command);
+            waitingEngine.begin(command);
+            if (command.direction != 0u)
+                continue;
+            std::vector<uint8_t> payload((size_t(width) * height * gsBitsPerPixel(psm) / 8u + 15u) / 16u * 16u);
+            const uint32_t value = random();
+            for (size_t i = 0u; i < payload.size(); ++i)
+                payload[i] = static_cast<uint8_t>(i * 31u + value + (i >> 8u));
+            const size_t chunk = pick(3u) == 0u ? 16u * (1u + pick(100u)) : payload.size();
+            for (size_t offset = 0u; offset < payload.size() && (offset == 0u || pick(200u) != 0u); offset += chunk) {
+                const uint32_t count = static_cast<uint32_t>(std::min(chunk, payload.size() - offset));
+                directEngine.upload(payload.data() + offset, count);
+                waitingEngine.upload(payload.data() + offset, count);
+                const GSTransferSnapshot a = directEngine.snapshot(), b = waitingEngine.snapshot();
+                // The position of a finished transfer means nothing.
+                if ((a.direction == 0u && (a.x != b.x || a.y != b.y)) || a.copiedPixels != b.copiedPixels || a.totalPixels != b.totalPixels ||
+                    a.direction != b.direction) {
+                    std::fprintf(stderr, "FAIL: a held upload advances another way\n");
+                    return false;
+                }
+                if (pick(40u) == 0u)
+                    waitingVram.settle(psm, base, bw, 0u, 0u, 8u, 8u);
+            }
+            continue;
+        }
+        if (pick(3u) == 0u) {
+            // A face, a sheet of eyes, and one of them put on the face.
+            const uint32_t face = pick(8u) * 32u, sheet = (8u + pick(8u)) * 32u;
+            std::vector<uint8_t> payload(128u * 128u);
+            for (const uint32_t place : {face, sheet}) {
+                for (uint8_t &texel : payload)
+                    texel = static_cast<uint8_t>(random());
+                const GSTransferCommand sent = makeTransfer(0u, place, 2u, GS_PSM_T8H, 0u, 0u, 128u, 128u);
+                for (GsTransferEngine *engine : {&directEngine, &waitingEngine}) {
+                    engine->begin(sent);
+                    engine->upload(payload.data(), static_cast<uint32_t>(payload.size()));
+                }
+            }
+            GSTransferCommand patch = makeTransfer(2u, face, 2u, GS_PSM_T8H, static_cast<uint32_t>(pick(64u)),
+                                                   static_cast<uint32_t>(pick(64u)), 1u + pick(64u), 1u + pick(64u));
+            patch.bitbltbuf.sbp = static_cast<uint16_t>(sheet);
+            patch.bitbltbuf.sbw = 2u;
+            patch.bitbltbuf.spsm = GS_PSM_T8H;
+            patch.trxpos.ssax = static_cast<uint16_t>(pick(64u));
+            patch.trxpos.ssay = static_cast<uint16_t>(pick(64u));
+            directEngine.begin(patch);
+            waitingEngine.begin(patch);
+            const uint8_t *texels = waitingVram.held().texture(GS_PSM_T8H, face, 2u, 128u, 128u);
+            for (uint32_t i = 0u; i < 128u * 128u && texels; ++i) {
+                if (texels[i] != directVram.read(GS_PSM_T8H, face, 2u, i % 128u, i / 128u)) {
+                    std::fprintf(stderr, "FAIL: a held texture is not what local memory should have\n");
+                    return false;
+                }
+            }
+        }
+        const uint32_t x = pick(width), y = pick(height);
+        waitingVram.settle(psm, base, bw, x, y, width, height);
+        for (uint32_t row = y; row < height; ++row) {
+            for (uint32_t column = x; column < width; ++column) {
+                if (directVram.read(psm, base, bw, column, row) == waitingVram.read(psm, base, bw, column, row))
+                    continue;
+                std::fprintf(stderr, "FAIL: settled rectangle, step %u, psm %02x\n", step, psm);
+                return false;
+            }
+        }
+    }
+    const GsHeldWriteStats &stats = waitingVram.held().stats();
+    if (stats.dropped == 0u || stats.landed == 0u || stats.copies == 0u ||
+        stats.readDirectly == 0u) {
+        std::fprintf(stderr, "FAIL: the held writes were not exercised: dropped %llu, landed %llu, copies %llu, read %llu\n",
+                     static_cast<unsigned long long>(stats.dropped), static_cast<unsigned long long>(stats.landed),
+                     static_cast<unsigned long long>(stats.copies), static_cast<unsigned long long>(stats.readDirectly));
+        return false;
+    }
+    waitingVram.settleAll();
+    if (direct != waiting) {
+        std::fprintf(stderr, "FAIL: local memory differs once everything has landed\n");
+        return false;
+    }
+    return true;
+}
+
 // Page marking drives cache invalidation, so an under-marked range is a
 // silently stale texture. Checked against pixel addresses rather than itself.
 bool pageMarkingCase() {
@@ -581,7 +701,7 @@ bool rasterThreadsCase() {
 int main() {
     if (!hostToLocalCase() || !hostToLocalChunkedCase() || !hostToLocalOddWidthCase() || !payloadCarryCase() ||
         !ct24CarryCase() || !localToLocalCase() || !localToHostCase() ||
-        !pageMarkingCase() || !offsetPageMarkingCase() || !rasterThreadsCase())
+        !heldWritesCase() || !pageMarkingCase() || !offsetPageMarkingCase() || !rasterThreadsCase())
         return 1;
     std::printf("PASS: GS transfer engine matches the CPU oracle\n");
     return 0;

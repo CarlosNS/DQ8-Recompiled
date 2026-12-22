@@ -10,6 +10,7 @@
 
 #include <bitset>
 #include <cstdint>
+#include <memory>
 
 namespace dq8::gfx {
 
@@ -31,6 +32,11 @@ struct GsPageExtent {
 };
 
 GsPageExtent gsPageExtent(uint32_t psm);
+
+// The same for its 256-byte blocks, and which of the 16384 blocks holds a pixel.
+// Zero for the depth formats, whose blocks nobody has needed yet.
+GsPageExtent gsBlockExtent(uint32_t psm);
+uint32_t gsBlockAt(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y);
 
 bool gsIsIndexedPsm(uint32_t psm);
 bool gsIsDepthPsm(uint32_t psm);
@@ -65,12 +71,17 @@ void gsMarkCoveredPages(GsPageSet &pages,
                         uint32_t x = 0u,
                         uint32_t y = 0u);
 
+class GsHeldWrites;
+
 // A view over externally owned GS local memory. GS::init() hands the backend
 // the frontend's allocation and other code may read it, so backends write
 // through to it rather than keeping a private copy that can silently diverge.
+// The exception are the host writes in held(), which whoever goes through
+// data(), read() or write() settles first for the pixels it is about to touch.
 class GsVram {
 public:
     GsVram();
+    ~GsVram();
 
     void attach(uint8_t *storage, uint32_t sizeBytes);
     bool attached() const { return m_data != nullptr && m_size != 0u; }
@@ -82,9 +93,16 @@ public:
     uint32_t read(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y) const;
     void write(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y, uint32_t value);
 
+    // Puts the held writes under a rectangle, or some pages, into memory.
+    void settle(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1);
+    void settle(const GsPageSet &pages);
+    void settleAll();
+    GsHeldWrites &held() { return *m_held; }
+
 private:
     uint8_t *m_data = nullptr;
     uint32_t m_size = 0u;
+    std::unique_ptr<GsHeldWrites> m_held;
 };
 
 } // namespace dq8::gfx

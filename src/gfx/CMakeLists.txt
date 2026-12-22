@@ -18,6 +18,7 @@ endif()
 # ---------------------------------------------------------------------------
 set(DQ8_GFX_GS_SOURCES
     gs/gs_vram.cpp
+    gs/gs_held_writes.cpp
     gs/gs_transfer.cpp
     gs/gs_state.cpp
 )

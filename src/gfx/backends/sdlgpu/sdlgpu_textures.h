@@ -17,6 +17,7 @@
 #include <SDL3/SDL_gpu.h>
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -33,6 +34,9 @@ struct GsTextureKey {
     uint32_t psm = 0u;
     uint32_t width = 1u;
     uint32_t height = 1u;
+    // The rows that are loaded, from the first: fewer than `height` when the
+    // game sent no more and what is drawn does not reach further.
+    uint32_t rows = 1u;
     uint32_t cbp = 0u;
     uint32_t cpsm = 0u;
     uint32_t csm = 0u;
@@ -141,6 +145,9 @@ public:
     // `after` being the transfer's progress. A texture sent whole gets its
     // name from the bytes on their way in: reading them back out of local
     // memory misses the cache for nearly every word on a small device.
+    // Names a texture that waits in GsVram::held() again after a local copy
+    // changed part of it there.
+    void nameHeld(const GSTransferCommand &command);
     void nameUpload(const GSTransferCommand &command, const GSTransferSnapshot &before,
                     const GSTransferSnapshot &after, const uint8_t *data, uint32_t sizeBytes);
 
@@ -154,6 +161,13 @@ public:
 
     // Pages a draw state's texture would be built from, so a caller can tell
     // whether queued work still owes it content.
+    // DQ8 sends 288 rows of a texture and draws with it as 512 high, the size
+    // the GS makes it say. The rest is whatever lay there, often an earlier
+    // picture that only the GPU has. rowsSent says how many rows of this
+    // draw's texture came if that is not all; the caller then passes them to
+    // loadOnly if the draw keeps to them. It holds until the next rowsSent.
+    uint32_t rowsSent(const GSDrawState &state);
+    void loadOnly(uint32_t rows) { m_loadRows = rows; }
     GsPageSet sourcePagesFor(const GSDrawState &state) const;
 
 private:
@@ -208,7 +222,11 @@ private:
         GsPageSet pages;
         uint64_t texels = 0u; // as readTexels names them
     };
-    const UploadName *findName(const GsTextureKey &key) const;
+    // The name of a texture that is exactly what one write left, also when the
+    // game sent it as 32-bit pixels of the same pages: DQ8 does so with most
+    // of its T8 and T4 textures.
+    std::optional<uint64_t> findName(const GsTextureKey &key) const;
+    static uint32_t rowsOf(const UploadName &name, const GsTextureKey &key);
 
     bool build(const GsTextureKey &key, Entry &entry, std::string &error);
     bool resolveSource(const GsTextureKey &key, const GsRegion &region, std::string &error);
@@ -220,6 +238,7 @@ private:
     bool expandFromTarget(const GsTextureKey &key, Entry &entry, GsRegion region, bool &handled,
                           std::string &error);
     // Fills m_clutRgba with the texture's palette as final RGBA.
+    void settleClut(const GsTextureKey &key) const;
     void buildPalette(const GsTextureKey &key);
     void checkAgainstCpu(const GsTextureKey &key, Entry &entry, const GsRegion &region);
     SDL_GPUTexture *createTexture(const GsTextureKey &key, SDL_GPUTextureUsageFlags usage, std::string &error);
@@ -243,7 +262,7 @@ private:
     void markClutPages(const GsTextureKey &key, GsPageSet &pages) const;
     // Which texels of a texture a set of local-memory pages covers.
     GsRegion regionForPages(const GsTextureKey &key, const GsPageSet &pages) const;
-    static GsTextureKey keyFor(const GSDrawState &state);
+    GsTextureKey keyFor(const GSDrawState &state) const;
 
     SdlGpuDevice &m_device;
     GsVram &m_vram;
@@ -259,6 +278,12 @@ private:
     mutable GsPageSet m_lastSourcePages{};
     mutable bool m_lastSourceValid = false;
     std::vector<UploadName> m_names;
+    uint64_t m_namesSerial = 1u;
+    uint32_t m_loadRows = 0u;
+    // rowsSent's last answer.
+    uint64_t m_rowsSentSerial = 0u;
+    GsTextureKey m_rowsSentKey{};
+    uint32_t m_rowsSent = 0u;
     // The write still arriving, the hash of what has, and how many times its
     // pages were invalidated since the last payload: once is its own doing.
     UploadName m_arriving;

@@ -1,5 +1,7 @@
 #include "gfx/gs/gs_transfer.h"
 
+#include "gfx/gs/gs_held_writes.h"
+
 #include "runtime/gs/gs_upload.h"
 
 #include <algorithm>
@@ -54,6 +56,18 @@ GsPageSet GsTransferEngine::sourcePages() const {
     return pages;
 }
 
+void GsTransferEngine::settleSource() {
+    const uint32_t x = m_command.trxpos.ssax, y = m_command.trxpos.ssay;
+    m_vram.settle(m_command.bitbltbuf.spsm, m_command.bitbltbuf.sbp, m_command.bitbltbuf.sbw, x, y,
+                  x + m_command.trxreg.rrw, y + m_command.trxreg.rrh);
+}
+
+void GsTransferEngine::settleDestination() {
+    const uint32_t x = m_command.trxpos.dsax, y = m_command.trxpos.dsay;
+    m_vram.settle(m_command.bitbltbuf.dpsm, m_command.bitbltbuf.dbp, m_command.bitbltbuf.dbw, x, y,
+                  x + m_command.trxreg.rrw, y + m_command.trxreg.rrh);
+}
+
 void GsTransferEngine::begin(const GSTransferCommand &command) {
     m_command = command;
     m_partialPixelBytes = 0u;
@@ -65,6 +79,8 @@ void GsTransferEngine::begin(const GSTransferCommand &command) {
     m_state.direction = command.direction;
     m_state.localToHostPendingBytes = 0u;
 
+    if (m_vram.attached() && !m_vram.held().empty())
+        m_vram.held().endCollecting(m_vram.data(), m_vram.size());
     if (command.direction == kLocalToLocal)
         performLocalToLocal();
     else if (command.direction == kLocalToHost)
@@ -85,6 +101,15 @@ void GsTransferEngine::performLocalToLocal() {
         touched |= destinationPages();
         m_resolve(touched);
     }
+    if (m_vram.held().copy(m_command)) {
+        m_state.copiedPixels = total;
+        m_state.direction = kTransferIdle;
+        if (m_invalidate)
+            m_invalidate(destinationPages());
+        return;
+    }
+    settleSource();
+    settleDestination();
 
     const uint32_t sbw = std::max<uint32_t>(m_command.bitbltbuf.sbw, 1u);
     const uint32_t dbw = std::max<uint32_t>(m_command.bitbltbuf.dbw, 1u);
@@ -119,6 +144,7 @@ void GsTransferEngine::performLocalToHost() {
 
     if (m_resolve)
         m_resolve(sourcePages());
+    settleSource();
 
     const uint32_t rrw = m_command.trxreg.rrw;
     const uint32_t rrh = m_command.trxreg.rrh;
@@ -177,6 +203,33 @@ void GsTransferEngine::performLocalToHost() {
     m_state.localToHostPendingBytes = m_localToHost.size();
 }
 
+// Takes the data for later, and advances the transfer as if it were written.
+bool GsTransferEngine::hold(const uint8_t *data, uint32_t sizeBytes) {
+    GsHeldWrites &held = m_vram.held();
+    if (m_state.copiedPixels == 0u && m_partialPixelBytes == 0u && m_mayHold && GsHeldWrites::canHold(m_command))
+        held.begin(m_vram.data(), m_vram.size(), m_command);
+    else if (!held.collecting())
+        return false;
+    const uint32_t pixelBytes = gsBitsPerPixel(m_command.bitbltbuf.dpsm) / 8u;
+    const uint32_t left = m_state.totalPixels - m_state.copiedPixels;
+    if (sizeBytes % pixelBytes != 0u && sizeBytes / pixelBytes < left) {
+        held.endCollecting(m_vram.data(), m_vram.size());
+        return false;
+    }
+    held.collect(data, sizeBytes);
+    const uint32_t count = std::min(sizeBytes / pixelBytes, left);
+    m_state.copiedPixels += count;
+    if (count == left) {
+        // As gsUploadToMemory leaves a complete transfer.
+        m_state.direction = kTransferIdle;
+        m_state.totalPixels = 0u;
+    } else {
+        m_state.x = m_command.trxpos.dsax + m_state.copiedPixels % m_command.trxreg.rrw;
+        m_state.y = m_command.trxpos.dsay + m_state.copiedPixels / m_command.trxreg.rrw;
+    }
+    return true;
+}
+
 void GsTransferEngine::upload(const uint8_t *data, uint32_t sizeBytes) {
     if (!data || sizeBytes == 0u || !m_vram.attached() ||
         m_state.direction != kHostToLocal)
@@ -184,6 +237,13 @@ void GsTransferEngine::upload(const uint8_t *data, uint32_t sizeBytes) {
     if (m_command.trxreg.rrw == 0u || m_command.trxreg.rrh == 0u ||
         m_state.totalPixels == 0u)
         return;
+
+    if (hold(data, sizeBytes)) {
+        if (m_invalidate)
+            m_invalidate(destinationPages());
+        return;
+    }
+    settleDestination();
 
     const uint32_t pixelBytes = gsBitsPerPixel(m_command.bitbltbuf.dpsm) / 8u;
     const uint32_t before = m_state.copiedPixels;

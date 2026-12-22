@@ -86,6 +86,11 @@ struct SdlGpuStats {
     uint64_t texturesNamedByUpload = 0u;
     uint64_t textureWholeReads = 0u;
     uint64_t texelsUploaded = 0u;
+    // Host writes that waited to go into local memory, those that did after
+    // all, and those replaced before anything looked at them. In bytes.
+    uint64_t heldUploadBytes = 0u;
+    uint64_t landedUploadBytes = 0u;
+    uint64_t droppedUploadBytes = 0u;
     uint64_t texturesFromRenderTargets = 0u;
     // Textured draws that bound a live render target instead of rebuilding a
     // native-resolution copy of it.
