@@ -6,6 +6,7 @@
 #include "gs_draw.frag.special.spv.h"
 #include "gs_draw.frag.special.second.spv.h"
 #include "gs_draw.frag.spv.h"
+#include "gs_draw.vert.special.spv.h"
 #include "gs_draw.vert.spv.h"
 #include "gs_index8.frag.spv.h"
 #include "gs_local_copy.frag.spv.h"
@@ -511,6 +512,16 @@ bool SdlGpuDevice::create(std::string &error) {
     const char *choice = std::getenv("DQ8_GFX_SHADER");
     m_specialisedShaders = fragmentInfo.format == SDL_GPU_SHADERFORMAT_SPIRV &&
                            !(choice && std::strcmp(choice, "general") == 0);
+    if (m_specialisedShaders) {
+        vertexInfo.code = reinterpret_cast<const uint8_t *>(kGsDrawSpecialVertSpirv);
+        vertexInfo.code_size = sizeof(kGsDrawSpecialVertSpirv);
+        m_specialVertexShader = SDL_CreateGPUShader(m_device, &vertexInfo);
+        if (!m_specialVertexShader) {
+            error = std::string("SDL_CreateGPUShader(specialised vertex): ") + SDL_GetError();
+            destroy();
+            return false;
+        }
+    }
     return true;
 }
 
@@ -523,6 +534,7 @@ std::string pipelineListHeader() {
         for (const uint32_t word : words)
             hash = (hash ^ word) * 0x100000001b3ull;
     };
+    mix(kGsDrawSpecialVertSpirv);
     mix(kGsDrawSpecialSpirv);
     mix(kGsDrawSecondSpirv);
     mix(kGsBlurTapsSpirv);
@@ -652,6 +664,9 @@ void SdlGpuDevice::destroy() {
         SDL_ReleaseGPUShader(m_device, m_fragmentShader);
     if (m_vertexShader)
         SDL_ReleaseGPUShader(m_device, m_vertexShader);
+    if (m_specialVertexShader)
+        SDL_ReleaseGPUShader(m_device, m_specialVertexShader);
+    m_specialVertexShader = nullptr;
     m_sampler = nullptr;
     m_fragmentShader = nullptr;
     m_vertexShader = nullptr;
@@ -1199,7 +1214,7 @@ SDL_GPUGraphicsPipeline *SdlGpuDevice::pipeline(const GsPipelineKey &key, std::s
     }
 
     SDL_GPUGraphicsPipelineCreateInfo info{};
-    info.vertex_shader = m_vertexShader;
+    info.vertex_shader = key.shaderVariant != 0u ? m_specialVertexShader : m_vertexShader;
     info.fragment_shader = key.shaderVariant != 0u ? variantShader(key.shaderVariant, key.secondTarget, error) : m_fragmentShader;
     if (!info.fragment_shader)
         return nullptr;

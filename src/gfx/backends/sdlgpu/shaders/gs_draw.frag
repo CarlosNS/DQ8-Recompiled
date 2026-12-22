@@ -19,10 +19,13 @@
 #ifdef DQ8_SPECIALIZED
 #define COLOR_PRECISION mediump
 // Every vertex has w = 1, so plain interpolation is linear in screen space.
+// Full precision here and in gs_draw.vert: Vulkan lets the two stages differ,
+// but on the TrimUI Smart Pro's PowerVR a mediump input fed by a highp output
+// came out as pure green pictures.
 layout(location = 0) in highp vec2 vTexCoord;
 layout(location = 1) in highp float vQ;
-layout(location = 2) in COLOR_PRECISION vec4 vColor;
-layout(location = 3) in COLOR_PRECISION float vFog;
+layout(location = 2) in highp vec4 vColor;
+layout(location = 3) in highp float vFog;
 #else
 #define COLOR_PRECISION
 layout(location = 0) noperspective in vec2 vTexCoord;

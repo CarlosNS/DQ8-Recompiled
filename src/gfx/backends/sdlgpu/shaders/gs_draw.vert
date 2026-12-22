@@ -21,10 +21,19 @@ layout(set = 1, binding = 0) uniform VertexParams {
     vec4 adjust;
 } params;
 
+// Declared as gs_draw.frag reads them, precision and interpolation both: see
+// the note there.
+#ifdef DQ8_SPECIALIZED
+layout(location = 0) out highp vec2 vTexCoord;
+layout(location = 1) out highp float vQ;
+layout(location = 2) out highp vec4 vColor;
+layout(location = 3) out highp float vFog;
+#else
 layout(location = 0) noperspective out vec2 vTexCoord;
 layout(location = 1) noperspective out float vQ;
 layout(location = 2) noperspective out vec4 vColor;
 layout(location = 3) noperspective out float vFog;
+#endif
 
 void main() {
     vec2 normalised = (inPosition + params.adjust.xy) * params.targetSize.zw;

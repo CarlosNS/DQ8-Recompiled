@@ -66,6 +66,55 @@ uint64_t ct32Words(uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1) {
     return mask;
 }
 
+// The same area in as few rectangles as a greedy pass finds. What the game
+// writes block by block arrives in slivers that together fill a rectangle,
+// and each upload is a job of its own for the GPU driver, whatever its size.
+void joinRegions(std::vector<GsRegion> &regions) {
+    if (regions.size() < 2u)
+        return;
+    std::vector<uint32_t> xs, ys;
+    for (const GsRegion &region : regions) {
+        xs.insert(xs.end(), {region.x0, region.x1});
+        ys.insert(ys.end(), {region.y0, region.y1});
+    }
+    for (auto *edges : {&xs, &ys}) {
+        std::sort(edges->begin(), edges->end());
+        edges->erase(std::unique(edges->begin(), edges->end()), edges->end());
+    }
+    const auto index = [](const std::vector<uint32_t> &edges, uint32_t value) {
+        return size_t(std::lower_bound(edges.begin(), edges.end(), value) - edges.begin());
+    };
+    const size_t columns = xs.size() - 1u, rows = ys.size() - 1u;
+    std::vector<uint8_t> covered(columns * rows, 0u);
+    for (const GsRegion &region : regions) {
+        const size_t x0 = index(xs, region.x0), x1 = index(xs, region.x1);
+        for (size_t y = index(ys, region.y0), y1 = index(ys, region.y1); y < y1; ++y)
+            std::fill(covered.begin() + y * columns + x0, covered.begin() + y * columns + x1, uint8_t(1));
+    }
+    std::vector<GsRegion> joined;
+    for (size_t y = 0u; y < rows; ++y) {
+        for (size_t x = 0u; x < columns; ++x) {
+            if (!covered[y * columns + x])
+                continue;
+            size_t endX = x + 1u, endY = y + 1u;
+            while (endX < columns && covered[y * columns + endX])
+                ++endX;
+            const auto full = [&](size_t row) {
+                return std::all_of(covered.begin() + row * columns + x, covered.begin() + row * columns + endX,
+                                   [](uint8_t cell) { return cell != 0u; });
+            };
+            while (endY < rows && full(endY))
+                ++endY;
+            for (size_t row = y; row < endY; ++row)
+                std::fill(covered.begin() + row * columns + x, covered.begin() + row * columns + endX, uint8_t(0));
+            joined.push_back({xs[x], ys[y], xs[endX], ys[endY]});
+        }
+    }
+    // Cutting along every edge can also make more of them.
+    if (joined.size() < regions.size())
+        regions = std::move(joined);
+}
+
 void addCpuPatch(GsSurface &surface, GsRegion region) {
     if (region.empty()) return;
     // Join rectangles only along a complete edge; bounding disjoint writes
@@ -1081,20 +1130,47 @@ bool GsTargetCache::importColorPages(GsSurface &surface,
     }
     for (auto *source : sources) {
         const GsPageSet shared = source->ownedPages & surface.pages;
-        for (uint32_t page = 0u; page < kGsPageCount; ++page) {
-            if (!shared.test(page)) continue;
-            const uint32_t srcPage = (page + kGsPageCount - (source->base >> 5u)) % kGsPageCount;
-            const uint32_t dstPage = (page + kGsPageCount - (surface.base >> 5u)) % kGsPageCount;
-            const uint32_t pageWidth = surface.scale.size(64u), pageHeight = surface.scale.size(32u);
+        const uint32_t sourceWidth = source->bufferWidth, width = surface.bufferWidth;
+        const uint32_t sourceBase = source->base >> 5u, base = surface.base >> 5u;
+        const uint32_t pageWidth = surface.scale.size(64u), pageHeight = surface.scale.size(32u);
+        // Neighbouring pages go in one copy: each copy is a job of its own for
+        // the GPU driver, whatever its size, and a frame of the forest used to
+        // make 480 of them (0.16 ms of CPU each on the TrimUI Smart Pro).
+        GsPageSet left = shared;
+        const auto take = [&](uint32_t page) { return left.test(page % kGsPageCount); };
+        for (uint32_t dstPage = 0u; dstPage < kGsPageCount; ++dstPage) {
+            const uint32_t page = (base + dstPage) % kGsPageCount;
+            if (!left.test(page)) continue;
+            const uint32_t srcPage = (page + kGsPageCount - sourceBase) % kGsPageCount;
+            const uint32_t column = dstPage % width, sourceColumn = srcPage % sourceWidth;
+            uint32_t columns = 1u;
+            while (column + columns < width && sourceColumn + columns < sourceWidth &&
+                   srcPage + columns < kGsPageCount && take(page + columns))
+                ++columns;
+            // Further rows only line up between buffers of the same width.
+            uint32_t rows = 1u;
+            const auto rowIsLeft = [&](uint32_t row) {
+                const uint32_t first = row * width;
+                if (dstPage + first + columns > kGsPageCount || srcPage + first + columns > kGsPageCount)
+                    return false;
+                for (uint32_t i = 0u; i < columns; ++i)
+                    if (!take(page + first + i)) return false;
+                return true;
+            };
+            while (sourceWidth == width && rowIsLeft(rows))
+                ++rows;
+            for (uint32_t row = 0u; row < rows; ++row)
+                for (uint32_t i = 0u; i < columns; ++i)
+                    left.reset((page + row * width + i) % kGsPageCount);
             SDL_GPUTextureLocation from{};
             from.texture = source->texture;
-            from.x = (srcPage % source->bufferWidth) * pageWidth;
-            from.y = (srcPage / source->bufferWidth) * pageHeight;
+            from.x = sourceColumn * pageWidth;
+            from.y = (srcPage / sourceWidth) * pageHeight;
             SDL_GPUTextureLocation to{};
             to.texture = surface.texture;
-            to.x = (dstPage % surface.bufferWidth) * pageWidth;
-            to.y = (dstPage / surface.bufferWidth) * pageHeight;
-            SDL_CopyGPUTextureToTexture(copy, &from, &to, pageWidth, pageHeight, 1u, false);
+            to.x = column * pageWidth;
+            to.y = (dstPage / width) * pageHeight;
+            SDL_CopyGPUTextureToTexture(copy, &from, &to, columns * pageWidth, rows * pageHeight, 1u, false);
         }
     }
     SDL_EndGPUCopyPass(copy);
@@ -1287,6 +1363,7 @@ bool GsTargetCache::downloadScaled(GsSurface &surface,
 
 bool GsTargetCache::applyCpuPatches(GsSurface &surface, std::string &error) {
     if (surface.cpuPatches.empty()) return true;
+    joinRegions(surface.cpuPatches);
     // Patches are in GS pixels; the texture pixels standing for them take
     // theirs, like an upload of the whole surface would.
     const GsScale scale = surface.scale;

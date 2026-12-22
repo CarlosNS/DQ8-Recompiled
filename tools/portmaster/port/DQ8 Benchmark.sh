@@ -169,13 +169,18 @@ SUMMARY=""
 # (PS2X_IOP_QUERY_RPC empty), "nodraw" to draw nothing at all, which
 # measures how fast the game logic alone can go, "geo" to run VIF1, VU1 and
 # the GIF on a thread of their own (PS2X_GEOMETRY_THREAD), "scale=N" for the GPU renderer's
-# resolution (0.75, 0.5), "shadows=simple" or "shadows=off". The same entry can be listed
+# resolution (0.75, 0.5), "shadows=simple" or "shadows=off", "env=NAME=VALUE"
+# for any other setting of that run only (more than one is fine; the value
+# cannot hold a colon or a space). The same entry can be listed
 # more than once to repeat a run; each gets its own folder.
 RUNINDEX=0
+EXTRANAMES=""
 for VARIANT in ${DQ8_BENCH_THREADS:-$DQ8_GS_THREADS}; do
   RUNINDEX=$((RUNINDEX + 1))
   THREADS="${VARIANT%%:*}"
   SKIP=""; PIN=""; NICE=""; AUDIO=""; NOCACHE=""; PLACE=""; GPU=""; NODRAW=""; GEO=""; SCALE=""; STATE=""; SAVE=""; SHADOWS=""
+  for NAME in $EXTRANAMES; do unset "$NAME"; done
+  EXTRANAMES=""; EXTRAS=""
   REST=""
   [ "$VARIANT" != "$THREADS" ] && REST="${VARIANT#*:}"
   while [ -n "$REST" ]; do
@@ -195,6 +200,10 @@ for VARIANT in ${DQ8_BENCH_THREADS:-$DQ8_GS_THREADS}; do
       geo) GEO=1 ;;
       scale=*) SCALE="${OPT#scale=}" ;;
       shadows=*) SHADOWS="${OPT#shadows=}" ;;
+      env=*=*)
+        OPT="${OPT#env=}"
+        export "$OPT"
+        EXTRANAMES="$EXTRANAMES ${OPT%%=*}"; EXTRAS="$EXTRAS $OPT" ;;
       *) SKIP="$OPT" ;;
     esac
   done
@@ -202,7 +211,7 @@ for VARIANT in ${DQ8_BENCH_THREADS:-$DQ8_GS_THREADS}; do
   # Without an adventure log only the boot is left to choose.
   if [ "$PLACE" = boot ] || [ "$SCENE" = prologue ]; then RUNSCENE="${PLACE:-$SCENE}"; fi
   [ -n "$STATE" ] && RUNSCENE="state $STATE${SAVE:+ and save}"
-  LABEL="$RUNSCENE, ${GPU:+GPU renderer${SCALE:+ at $SCALE}, }$THREADS raster threads${SKIP:+, frame skip $SKIP}${PIN:+, game thread on CPU $PIN}${NICE:+, nice $NICE}${AUDIO:+, audio recorded}${NOCACHE:+, no IOP query cache}${GEO:+, geometry thread}${SHADOWS:+, shadows $SHADOWS}${NODRAW:+, nothing drawn}"
+  LABEL="$RUNSCENE, ${GPU:+GPU renderer${SCALE:+ at $SCALE}, }$THREADS raster threads${SKIP:+, frame skip $SKIP}${PIN:+, game thread on CPU $PIN}${NICE:+, nice $NICE}${AUDIO:+, audio recorded}${NOCACHE:+, no IOP query cache}${GEO:+, geometry thread}${SHADOWS:+, shadows $SHADOWS}${NODRAW:+, nothing drawn}${EXTRAS:+,$EXTRAS}"
   RUN="$OUT"
   [ -n "$DQ8_BENCH_THREADS" ] && RUN="$OUT/$RUNINDEX-threads-$THREADS${SKIP:+-skip-$SKIP}${PIN:+-pin-$PIN}${NICE:+-nice$NICE}${AUDIO:+-audio}${NOCACHE:+-nocache}${PLACE:+-$PLACE}${STATE:+-state-$STATE${SAVE:+-save}}${GPU:+-gpu}${SCALE:+-scale$SCALE}${GEO:+-geo}${SHADOWS:+-shadows-$SHADOWS}${NODRAW:+-nodraw}"
   mkdir -p "$RUN/shots"
@@ -291,7 +300,7 @@ skipped: no bench/states/$STATE.sav with its .conf"
     . "$GAMEDIR/gpu-env.sh"
     [ -n "$SCALE" ] && GSARG="$GSARG --scale=$SCALE"
     # The usual screenshots make the GPU renderer compose every frame on the
-    # CPU as well; take a picture of what was shown every 20 s instead.
+    # CPU as well; take a picture of what was shown every 8 s instead.
     unset DQ8_GFX_SCREENSHOT_DIR
     export DQ8_GFX_NATIVE_CAPTURE="$RUN/shots/shown" DQ8_GFX_NATIVE_CAPTURE_SERIES=1
   else
@@ -301,7 +310,7 @@ skipped: no bench/states/$STATE.sav with its .conf"
   $BIN "$GAMEDIR/disc/SLES_539.74" --iso="$ISO" --cd-root="$GAMEDIR/disc" --mc-root="$GAMEDIR/bench/mc0" --language=en $GSARG ${STATEARG:+--load-state="$STATEARG"} ${SAVEARG:+--save-state-at="$SAVEARG"} &
   DQ8_PID=$!
   if [ -n "$DQ8_GFX_NATIVE_CAPTURE" ]; then
-    ( while kill -0 "$DQ8_PID" 2>/dev/null; do sleep 20; touch "$DQ8_GFX_NATIVE_CAPTURE.trigger"; done ) &
+    ( while kill -0 "$DQ8_PID" 2>/dev/null; do sleep 8; touch "$DQ8_GFX_NATIVE_CAPTURE.trigger"; done ) &
   fi
   # Every 30 s, per thread: CPU time, time spent waiting for a CPU, and how
   # often it slept by itself or was pushed off (sched.txt).

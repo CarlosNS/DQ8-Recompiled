@@ -280,6 +280,8 @@ public:
 private:
     SDL_GPUDevice *m_device = nullptr;
     SDL_GPUShader *m_vertexShader = nullptr;
+    // Goes with the specialised fragment shaders.
+    SDL_GPUShader *m_specialVertexShader = nullptr;
     SDL_GPUShader *m_fragmentShader = nullptr;
     SDL_GPUSampler *m_sampler = nullptr;
     std::array<SDL_GPUSampler *, 4> m_filteringSamplers{};

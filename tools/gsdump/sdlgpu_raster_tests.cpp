@@ -1783,6 +1783,60 @@ bool gpuPageOwnershipCase(Harness &harness) {
     return true;
 }
 
+// Pages handed from one target to another go in joined copies. Every page has
+// marks of its own here, so one copied from or to the wrong place shows, for
+// buffers of the same and of different widths, shifted, wrapping round the end
+// of memory, and with a hole the first target no longer owns.
+bool joinedPageCopiesCase(Harness &harness) {
+    struct Layout {
+        uint32_t page, width, shift, otherWidth;
+        bool hole;
+    };
+    constexpr std::array<Layout, 7> kLayouts{{{0u, 4u, 0u, 4u, false},
+                                              {0u, 4u, 4u, 4u, false},
+                                              {0u, 4u, 5u, 4u, true},
+                                              {0u, 8u, 6u, 3u, false},
+                                              {16u, 3u, 0u, 8u, true},
+                                              {504u, 4u, 4u, 4u, false},
+                                              {0u, 4u, 3u, 1u, false}}};
+    for (size_t index = 0u; index < kLayouts.size(); ++index) {
+        const Layout &layout = kLayouts[index];
+        harness.begin(0x27u);
+        auto source = baseState();
+        source.context.frame.fbp = layout.page;
+        source.context.frame.fbw = layout.width;
+        source.context.scissor = {0u, uint16_t(layout.width * 64u - 1u), 0u, 127u};
+        for (uint32_t i = 0u; i < layout.width * 4u; ++i) {
+            const float x = float(i % layout.width * 64u), y = float(i / layout.width * 32u);
+            harness.submit(spriteBatch(source, x, y, x + 64.0f, y + 32.0f, rgba(i * 7u + 3u, 200u - i * 5u, i * 3u, 128u)));
+            harness.submit(spriteBatch(source, x + 3.0f, y + 1.0f, x + 5.0f + float(i), y + 9.0f, rgba(i, 90u, 255u - i, 64u)));
+        }
+        harness.gpu->Flush();
+        if (layout.hole) {
+            // A third target takes one page in the middle.
+            auto third = source;
+            third.context.frame.fbp = (layout.page + layout.width + 1u) % 512u;
+            third.context.frame.fbw = 1u;
+            third.context.scissor = {0u, 63u, 0u, 31u};
+            harness.submit(spriteBatch(third, 8, 8, 30, 20, rgba(1, 2, 3, 4)));
+            harness.gpu->Flush();
+        }
+        auto other = source;
+        other.context.frame.fbp = (layout.page + layout.shift) % 512u;
+        other.context.frame.fbw = layout.otherWidth;
+        other.context.scissor = {0u, uint16_t(layout.otherWidth * 64u - 1u), 0u, 95u};
+        harness.submit(spriteBatch(other, 11, 40, 17, 70, rgba(250, 10, 20, 128)));
+        harness.gpu->Flush();
+        harness.submit(spriteBatch(source, 20, 5, 90, 101, rgba(9, 8, 7, 128)));
+        harness.finish();
+        if (reportBackendError(harness, "joined page copies") || harness.snapshot != harness.cpuVram) {
+            std::fprintf(stderr, "FAIL: joined page copies must keep every page in its place (layout %zu)\n", index);
+            return false;
+        }
+    }
+    return true;
+}
+
 bool hostPaletteOwnershipCase(Harness &harness) {
     harness.begin();
     dq8::gfx::GsVram cpuMemory;
@@ -2377,6 +2431,7 @@ int main(int argc, char **argv) {
         {"reinterpretedColorTargetsCase", [&] { return reinterpretedColorTargetsCase(harness); }},
         {"hostPatchOwnershipCase", [&] { return hostPatchOwnershipCase(harness); }},
         {"gpuPageOwnershipCase", [&] { return gpuPageOwnershipCase(harness); }},
+        {"joinedPageCopiesCase", [&] { return joinedPageCopiesCase(harness); }},
         {"hostPaletteOwnershipCase", [&] { return hostPaletteOwnershipCase(harness); }},
         {"disjointHostInvalidationCase", [&] { return disjointHostInvalidationCase(harness); }},
         {"paddedLiveTargetCase", [&] { return paddedLiveTargetCase(harness); }},
