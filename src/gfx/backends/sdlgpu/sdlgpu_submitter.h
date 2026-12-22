@@ -24,6 +24,8 @@ struct GpuSubmissionTimes {
     std::atomic<uint64_t> recording{0u}; // telling SDL
     std::atomic<uint64_t> gpu{0u};      // waiting for the GPU to finish older work
     std::atomic<uint64_t> submitting{0u};
+    std::atomic<uint64_t> room{0u};     // the renderer, waiting for an upload buffer
+    std::atomic<uint64_t> uploadBytes{0u}; // not a time: the memory of the upload buffers
     std::atomic<uint64_t> pictures{0u}; // the renderer, waiting for a picture to be shown
 };
 GpuSubmissionTimes &gpuSubmissionTimes();
@@ -70,9 +72,12 @@ public:
     // (SDL_GetError): this submission, or one made by the thread since the last
     // call, failed.
     bool submit(GpuWork &work, GpuSubmissionFence *fence);
-    // The serial of the last work SDL has been told of: every later one may
-    // still be only noted down.
-    uint64_t recorded() const { return m_recorded.load(std::memory_order_acquire); }
+    // The serial of the last work the GPU is known to have finished, with all
+    // before it. It may have finished more.
+    uint64_t finished() const { return m_finished.load(std::memory_order_acquire); }
+    // Until that is `serial` or later. For the thread that calls submit(), with
+    // the serial of something submitted.
+    void waitFinished(uint64_t serial);
     // Until the driver has everything submitted so far.
     void flush();
 
@@ -89,6 +94,7 @@ private:
         GpuSubmissionFence *fence = nullptr;
     };
     bool perform(Job &job);
+    void letGoOfOldest();
     void waitForRoom();
     void run();
     void waitMade(uint64_t submission);
@@ -99,13 +105,17 @@ private:
     std::condition_variable m_queued, m_performed;
     std::deque<Job> m_jobs;
     std::vector<GpuWork> m_spare; // done and emptied; they keep their memory
-    std::atomic<uint64_t> m_recorded{0u};
+    std::atomic<uint64_t> m_finished{0u};
     uint64_t m_submitted = 0u; // by submit()
     uint64_t m_made = 0u;      // passed on to the driver
     std::string m_error;       // of a job whose submit() call had returned
-    // Of submissions the GPU may still be at, oldest first. For the thread
-    // that performs the jobs.
-    std::deque<SDL_GPUFence *> m_running;
+    // Submissions the GPU may still be at, oldest first. For the thread that
+    // performs the jobs, or any other while there are none.
+    struct Running {
+        SDL_GPUFence *fence = nullptr;
+        uint64_t serial = 0u;
+    };
+    std::deque<Running> m_running;
     bool m_stopping = false;
 };
 

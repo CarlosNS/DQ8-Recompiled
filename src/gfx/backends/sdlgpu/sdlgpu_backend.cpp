@@ -579,7 +579,7 @@ struct SdlGpuBackend::Impl {
     // One or the other, see verticesFromStaging().
     SDL_GPUBuffer *vertexBuffer = nullptr;
     SDL_GPUTransferBuffer *vertexStaging = nullptr;
-    SdlGpuDevice::UploadBuffers vertexUploads{2u * 1024u * 1024u, {}, 0u, 0u};
+    SdlGpuDevice::UploadBuffers vertexUploads{2u * 1024u * 1024u, 24u * 1024u * 1024u, {}, 0u, 0u};
     uint32_t vertexBufferCapacity = 0u;
     // Each flush appends its vertices after the last one's.
     uint32_t vertexBufferUsed = 0u;

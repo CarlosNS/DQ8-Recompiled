@@ -215,6 +215,9 @@ public:
             uint64_t serial = 0u; // of the last work that reads it
         };
         uint32_t size = 0u; // of each; more only where one piece needs it
+        // Of all: past it, one waits for the GPU to finish with a buffer rather
+        // than make another. Only what a single submission needs goes over it.
+        uint32_t most = 0u;
         std::vector<Buffer> buffers;
         size_t current = 0u;
         uint32_t used = 0u;
@@ -229,6 +232,7 @@ public:
     bool beginStaging(uint32_t bytes, Staging &staging) { return reserve(m_staging, bytes, 256u, staging); }
     // The same from other buffers, at a multiple of `alignment`.
     bool reserve(UploadBuffers &from, uint32_t bytes, uint32_t alignment, Staging &staging);
+    bool nextBuffer(UploadBuffers &from, uint32_t bytes);
     // The work open now reads from the buffer last reserved.
     void noteUse(UploadBuffers &from);
     void releaseBuffers(UploadBuffers &from);
@@ -319,7 +323,7 @@ private:
     uint64_t m_stagedBytes = 0u;
     uint64_t m_serial = 1u;
     uint64_t m_submissions = 0u;
-    UploadBuffers m_staging{4u * 1024u * 1024u, {}, 0u, 0u};
+    UploadBuffers m_staging{4u * 1024u * 1024u, 32u * 1024u * 1024u, {}, 0u, 0u};
     SDL_GPUTextureFormat m_depthFormat = SDL_GPU_TEXTUREFORMAT_D32_FLOAT;
     bool m_framebufferFetch = false;
     bool createIndex8(std::string &error);

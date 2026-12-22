@@ -282,31 +282,72 @@ bool SdlGpuDevice::submitCommands(GpuSubmissionFence *fence) {
     return m_submitter.submit(m_work, fence);
 }
 
+// Makes one with room for `bytes`, and nothing in it the GPU still reads, the
+// current one. SDL could hand out new storage for a buffer in use instead, but
+// it keeps all it ever made: on a TrimUI Smart Pro that grew by 60 MB a minute.
+// DQ8_GFX_UPLOAD_LIMIT: percent of the usual limit.
+bool SdlGpuDevice::nextBuffer(UploadBuffers &from, uint32_t bytes) {
+    static const uint64_t limit = [] {
+        const char *value = std::getenv("DQ8_GFX_UPLOAD_LIMIT");
+        const int percent = value ? std::atoi(value) : 0;
+        return uint64_t(percent > 0 ? percent : 100);
+    }();
+    const uint64_t most = from.most * limit / 100u;
+    auto &buffers = from.buffers;
+    uint64_t total = 0u;
+    for (const auto &buffer : buffers)
+        total += buffer.size;
+    const auto fits = [&](const UploadBuffers::Buffer &buffer) { return buffer.size >= bytes; };
+    const auto pickOldest = [&] {
+        auto oldest = buffers.end();
+        for (auto buffer = buffers.begin(); buffer != buffers.end(); ++buffer) {
+            if (fits(*buffer) && (oldest == buffers.end() || buffer->serial < oldest->serial))
+                oldest = buffer;
+        }
+        return oldest;
+    };
+    const auto oldest = pickOldest();
+    // The open work's own buffers come free only after it.
+    if (oldest != buffers.end() && oldest->serial < m_serial &&
+        (oldest->serial <= m_submitter.finished() || total + from.size > most)) {
+        m_submitter.waitFinished(oldest->serial);
+        from.current = size_t(oldest - buffers.begin());
+        // What one heavy submission needed on top.
+        for (size_t i = buffers.size(); i-- > 0u && total > most;) {
+            if (i == from.current || buffers[i].serial > m_submitter.finished())
+                continue;
+            total -= buffers[i].size;
+            gpuSubmissionTimes().uploadBytes -= buffers[i].size;
+            release(buffers[i].buffer);
+            buffers.erase(buffers.begin() + ptrdiff_t(i));
+            if (i < from.current)
+                --from.current;
+        }
+        return true;
+    }
+    SDL_GPUTransferBufferCreateInfo info{};
+    info.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
+    info.size = std::max(bytes, from.size);
+    SDL_GPUTransferBuffer *buffer = SDL_CreateGPUTransferBuffer(m_device, &info);
+    if (!buffer)
+        return false;
+    gpuSubmissionTimes().uploadBytes += info.size;
+    from.current = buffers.size();
+    buffers.push_back({buffer, info.size, 0u});
+    return true;
+}
+
 bool SdlGpuDevice::reserve(UploadBuffers &from, uint32_t bytes, uint32_t alignment, Staging &staging) {
     staging = {};
     auto &buffers = from.buffers;
     uint32_t offset = (from.used + alignment - 1u) / alignment * alignment;
-    bool cycle = false;
     if (from.current >= buffers.size() || offset + bytes > buffers[from.current].size) {
-        const uint64_t recorded = m_submitter.recorded();
-        const auto free = std::find_if(buffers.begin(), buffers.end(), [&](const UploadBuffers::Buffer &buffer) {
-            return buffer.size >= bytes && buffer.serial <= recorded;
-        });
-        from.current = size_t(free - buffers.begin());
-        cycle = free != buffers.end();
-        if (!cycle) {
-            SDL_GPUTransferBufferCreateInfo info{};
-            info.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
-            info.size = std::max(bytes, from.size);
-            SDL_GPUTransferBuffer *buffer = SDL_CreateGPUTransferBuffer(m_device, &info);
-            if (!buffer)
-                return false;
-            buffers.push_back({buffer, info.size, 0u});
-        }
+        if (!nextBuffer(from, bytes))
+            return false;
         offset = 0u;
     }
     auto &buffer = buffers[from.current];
-    auto *mapped = static_cast<uint8_t *>(SDL_MapGPUTransferBuffer(m_device, buffer.buffer, cycle));
+    auto *mapped = static_cast<uint8_t *>(SDL_MapGPUTransferBuffer(m_device, buffer.buffer, false));
     if (!mapped)
         return false;
     buffer.serial = m_serial;
@@ -328,6 +369,7 @@ void SdlGpuDevice::releaseStaging(const Staging &staging) {
                                    [&](const UploadBuffers::Buffer &buffer) { return buffer.buffer == staging.buffer; });
     if (used == buffers.end() || used->size <= m_staging.size)
         return;
+    gpuSubmissionTimes().uploadBytes -= used->size;
     release(used->buffer);
     buffers.erase(used);
     m_staging.current = buffers.size();
@@ -339,8 +381,10 @@ void SdlGpuDevice::noteUse(UploadBuffers &from) {
 }
 
 void SdlGpuDevice::releaseBuffers(UploadBuffers &from) {
-    for (const auto &buffer : from.buffers)
+    for (const auto &buffer : from.buffers) {
+        gpuSubmissionTimes().uploadBytes -= buffer.size;
         release(buffer.buffer);
+    }
     from.buffers.clear();
     from.current = from.used = 0u;
 }
