@@ -109,6 +109,12 @@ struct GsSurface {
     GsRegion wholeRegion() const { return {0u, 0u, width, height}; }
 };
 
+// Whole pages of one target that another one takes over. In GS pixels.
+struct GsPageCopy {
+    GsSurface *source;
+    uint32_t fromX, fromY, toX, toY, width, height;
+};
+
 struct GsTargetCacheStats {
     uint64_t surfacesCreated = 0u;
     uint64_t colorResolves = 0u;
@@ -214,7 +220,10 @@ public:
 
     // Copy native CT32 pages across pitches, reinterpret matching CT32/CT16
     // views, or resolve unsupported aliases before this view uses them.
-    bool prepareColorView(GsSurface &surface, std::string &error);
+    // CT32. With `copies`, pages that only have to move from one target to
+    // another are left to the caller, who draws them before anything else into
+    // the surface; they count as the surface's already.
+    bool prepareColorView(GsSurface &surface, std::string &error, std::vector<GsPageCopy> *copies = nullptr);
 
     // Records that a draw wrote this region of a surface.
     void markDrawn(GsSurface &surface, const GsRegion &region);
@@ -253,7 +262,7 @@ private:
     bool resolveSurfaces(const std::vector<GsSurface *> &surfaces, std::string &error);
     bool applyCpuPatches(GsSurface &surface, std::string &error);
     bool importColorPages(GsSurface &surface, const std::vector<GsSurface *> &sources,
-                           std::string &error);
+                           std::string &error, std::vector<GsPageCopy> *copies);
     bool resolveSurface(GsSurface &surface, std::string &error);
     // By value, not by reference: callers pass surface.gpuDirty, which this
     // clears partway through.

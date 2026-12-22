@@ -7,6 +7,9 @@
 // costs one predictable branch. Every DQ8_GFX_TIMING_EVERY seconds (default
 // 10) and at exit, stderr gets one "[gfx-timing]" line per call that ran:
 // calls, total milliseconds, microseconds per call and bytes moved.
+//
+// DQ8_GFX_TIMING=2 also prints the passes, copies and uploads one by one
+// ("[gfx-order]"), to see which of them could go together.
 
 #include <SDL3/SDL_gpu.h>
 
@@ -15,6 +18,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <map>
 #include <mutex>
 
 namespace {
@@ -47,6 +51,22 @@ bool enabled() {
         return value && *value && *value != '0';
     }();
     return on;
+}
+
+bool ordered() {
+    static const bool on = [] {
+        const char *value = std::getenv("DQ8_GFX_TIMING");
+        return value && *value == '2';
+    }();
+    return on;
+}
+
+// A short name for a texture or buffer, the same all through the run.
+unsigned nameOf(const void *object) {
+    static std::mutex mutex;
+    static std::map<const void *, unsigned> names;
+    std::lock_guard lock(mutex);
+    return names.emplace(object, static_cast<unsigned>(names.size())).first->second;
 }
 
 int64_t nowNanos() {
@@ -156,12 +176,19 @@ bool __wrap_SDL_WaitForGPUFences(SDL_GPUDevice *d, bool all, SDL_GPUFence *const
 }
 SDL_GPURenderPass *__wrap_SDL_BeginGPURenderPass(SDL_GPUCommandBuffer *c, const SDL_GPUColorTargetInfo *t, Uint32 n,
                                                  const SDL_GPUDepthStencilTargetInfo *z) {
+    if (ordered()) {
+        std::fprintf(stderr, "[gfx-order] pass c%p", static_cast<void *>(c));
+        for (Uint32 i = 0u; i < n; ++i)
+            std::fprintf(stderr, " t%u/%d", nameOf(t[i].texture), static_cast<int>(t[i].load_op));
+        std::fprintf(stderr, z ? " z%u/%d\n" : "\n", z ? nameOf(z->texture) : 0u, z ? static_cast<int>(z->load_op) : 0);
+    }
     Scope s(kBeginRenderPass); return __real_SDL_BeginGPURenderPass(c, t, n, z);
 }
 void __wrap_SDL_EndGPURenderPass(SDL_GPURenderPass *p) {
     Scope s(kEndRenderPass); __real_SDL_EndGPURenderPass(p);
 }
 SDL_GPUCopyPass *__wrap_SDL_BeginGPUCopyPass(SDL_GPUCommandBuffer *c) {
+    if (ordered()) std::fprintf(stderr, "[gfx-order] copies c%p\n", static_cast<void *>(c));
     Scope s(kBeginCopyPass); return __real_SDL_BeginGPUCopyPass(c);
 }
 void __wrap_SDL_EndGPUCopyPass(SDL_GPUCopyPass *p) {
@@ -189,6 +216,7 @@ SDL_GPUGraphicsPipeline *__wrap_SDL_CreateGPUGraphicsPipeline(SDL_GPUDevice *d, 
     Scope s(kCreatePipeline); return __real_SDL_CreateGPUGraphicsPipeline(d, i);
 }
 void __wrap_SDL_UploadToGPUTexture(SDL_GPUCopyPass *p, const SDL_GPUTextureTransferInfo *f, const SDL_GPUTextureRegion *t, bool cycle) {
+    if (ordered()) std::fprintf(stderr, "[gfx-order]   upload t%u %u,%u %ux%u\n", nameOf(t->texture), t->x, t->y, t->w, t->h);
     Scope s(kUpload, regionBytes(t)); __real_SDL_UploadToGPUTexture(p, f, t, cycle);
 }
 void __wrap_SDL_DownloadFromGPUTexture(SDL_GPUCopyPass *p, const SDL_GPUTextureRegion *f, const SDL_GPUTextureTransferInfo *t) {
@@ -196,21 +224,26 @@ void __wrap_SDL_DownloadFromGPUTexture(SDL_GPUCopyPass *p, const SDL_GPUTextureR
 }
 void __wrap_SDL_CopyGPUTextureToTexture(SDL_GPUCopyPass *p, const SDL_GPUTextureLocation *f, const SDL_GPUTextureLocation *t,
                                         Uint32 w, Uint32 h, Uint32 dd, bool cycle) {
+    if (ordered()) std::fprintf(stderr, "[gfx-order]   copy t%u %u,%u -> t%u %u,%u %ux%u\n", nameOf(f->texture), f->x, f->y,
+                                nameOf(t->texture), t->x, t->y, w, h);
     Scope s(kCopyTexture, uint64_t(w) * h * (dd ? dd : 1u) * 4u); __real_SDL_CopyGPUTextureToTexture(p, f, t, w, h, dd, cycle);
 }
 void __wrap_SDL_DrawGPUPrimitives(SDL_GPURenderPass *p, Uint32 v, Uint32 i, Uint32 fv, Uint32 fi) {
+    if (ordered()) std::fprintf(stderr, "[gfx-order]   draw %u\n", v);
     Scope s(kDraw); __real_SDL_DrawGPUPrimitives(p, v, i, fv, fi);
 }
 void __wrap_SDL_DrawGPUIndexedPrimitives(SDL_GPURenderPass *p, Uint32 n, Uint32 i, Uint32 fi, Sint32 vo, Uint32 fin) {
     Scope s(kDrawIndexed); __real_SDL_DrawGPUIndexedPrimitives(p, n, i, fi, vo, fin);
 }
 void __wrap_SDL_BlitGPUTexture(SDL_GPUCommandBuffer *c, const SDL_GPUBlitInfo *i) {
+    if (ordered()) std::fprintf(stderr, "[gfx-order] blit c%p t%u -> t%u\n", static_cast<void *>(c), nameOf(i->source.texture), nameOf(i->destination.texture));
     Scope s(kBlit); __real_SDL_BlitGPUTexture(c, i);
 }
 bool __wrap_SDL_WaitAndAcquireGPUSwapchainTexture(SDL_GPUCommandBuffer *c, SDL_Window *w, SDL_GPUTexture **t, Uint32 *tw, Uint32 *th) {
     Scope s(kAcquireSwapchain); return __real_SDL_WaitAndAcquireGPUSwapchainTexture(c, w, t, tw, th);
 }
 void __wrap_SDL_UploadToGPUBuffer(SDL_GPUCopyPass *p, const SDL_GPUTransferBufferLocation *f, const SDL_GPUBufferRegion *t, bool cycle) {
+    if (ordered()) std::fprintf(stderr, "[gfx-order]   buffer %u\n", t->size);
     Scope s(kUploadBuffer, t ? t->size : 0u); __real_SDL_UploadToGPUBuffer(p, f, t, cycle);
 }
 SDL_GPUBuffer *__wrap_SDL_CreateGPUBuffer(SDL_GPUDevice *d, const SDL_GPUBufferCreateInfo *i) {

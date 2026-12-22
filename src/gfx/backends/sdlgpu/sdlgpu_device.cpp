@@ -3,6 +3,8 @@
 #include <cstdio>
 
 #include "gs_blur_taps.frag.spv.h"
+#include "gs_page_copy.frag.spv.h"
+#include "gs_page_copy.frag.second.spv.h"
 #include "gs_draw.frag.special.spv.h"
 #include "gs_draw.frag.special.second.spv.h"
 #include "gs_draw.frag.spv.h"
@@ -346,8 +348,12 @@ SDL_GPUShader *SdlGpuDevice::variantShader(uint32_t variant, uint32_t secondTarg
     if (auto found = m_variantShaders.find(name); found != m_variantShaders.end())
         return found->second;
     const bool blur = (variant & GsShaderVariant::kBlurTaps) != 0u;
+    const bool pageCopy = (variant & GsShaderVariant::kPageCopy) != 0u && (variant & GsShaderVariant::kSpecialised) == 0u;
     const std::vector<uint32_t> code =
-        blur ? freezeVariant(kGsBlurTapsSpirv, std::size(kGsBlurTapsSpirv), variant, 0u)
+        pageCopy ? (secondTarget != 0u
+                        ? freezeVariant(kGsPageCopySecondSpirv, std::size(kGsPageCopySecondSpirv), variant, secondTarget)
+                        : freezeVariant(kGsPageCopySpirv, std::size(kGsPageCopySpirv), variant, 0u))
+        : blur ? freezeVariant(kGsBlurTapsSpirv, std::size(kGsBlurTapsSpirv), variant, 0u)
         : secondTarget != 0u
             ? freezeVariant(kGsDrawSecondSpirv, std::size(kGsDrawSecondSpirv), variant, secondTarget)
             : freezeVariant(kGsDrawSpecialSpirv, std::size(kGsDrawSpecialSpirv), variant, 0u);

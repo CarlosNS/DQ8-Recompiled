@@ -1047,7 +1047,7 @@ bool GsTargetCache::refresh(GsSurface &surface, std::string &error) {
     return true;
 }
 
-bool GsTargetCache::prepareColorView(GsSurface &surface, std::string &error) {
+bool GsTargetCache::prepareColorView(GsSurface &surface, std::string &error, std::vector<GsPageCopy> *copies) {
     std::vector<GsSurface *> surfaces;
     for (auto &candidate : m_surfaces) {
         GsSurface &other = *candidate;
@@ -1097,7 +1097,7 @@ bool GsTargetCache::prepareColorView(GsSurface &surface, std::string &error) {
         std::all_of(surfaces.begin(), surfaces.end(), [&](const GsSurface *s) {
             return nativePages(*s) && !s->undefined;
         })) {
-        return importColorPages(surface, surfaces, error);
+        return importColorPages(surface, surfaces, error, copies);
     }
     if (!resolveSurfaces(surfaces, error))
         return false;
@@ -1109,7 +1109,7 @@ bool GsTargetCache::prepareColorView(GsSurface &surface, std::string &error) {
 
 bool GsTargetCache::importColorPages(GsSurface &surface,
                                     const std::vector<GsSurface *> &sources,
-                                    std::string &error) {
+                                    std::string &error, std::vector<GsPageCopy> *copies) {
     if (!applyCpuPatches(surface, error)) return false;
     GsPageSet gpuPages = surface.ownedPages;
     for (auto *source : sources) {
@@ -1135,11 +1135,12 @@ bool GsTargetCache::importColorPages(GsSurface &surface,
         error = std::string(operation) + "(target page import): " + SDL_GetError();
         return false;
     };
-    SDL_GPUCommandBuffer *commands = m_device.commands();
-    if (!commands) return fail("SDL_AcquireGPUCommandBuffer");
-    SDL_GPUCopyPass *copy = SDL_BeginGPUCopyPass(commands);
-    if (!copy) {
-        return fail("SDL_BeginGPUCopyPass");
+    SDL_GPUCopyPass *copy = nullptr;
+    if (!copies) {
+        SDL_GPUCommandBuffer *commands = m_device.commands();
+        if (!commands) return fail("SDL_AcquireGPUCommandBuffer");
+        copy = SDL_BeginGPUCopyPass(commands);
+        if (!copy) return fail("SDL_BeginGPUCopyPass");
     }
     for (auto *source : sources) {
         const GsPageSet shared = source->ownedPages & surface.pages;
@@ -1175,6 +1176,11 @@ bool GsTargetCache::importColorPages(GsSurface &surface,
             for (uint32_t row = 0u; row < rows; ++row)
                 for (uint32_t i = 0u; i < columns; ++i)
                     left.reset((page + row * width + i) % kGsPageCount);
+            if (copies) {
+                copies->push_back({source, sourceColumn * 64u, srcPage / sourceWidth * 32u, column * 64u,
+                                   dstPage / width * 32u, columns * 64u, rows * 32u});
+                continue;
+            }
             SDL_GPUTextureLocation from{};
             from.texture = source->texture;
             from.x = sourceColumn * pageWidth;
@@ -1186,8 +1192,10 @@ bool GsTargetCache::importColorPages(GsSurface &surface,
             SDL_CopyGPUTextureToTexture(copy, &from, &to, columns * pageWidth, rows * pageHeight, 1u, false);
         }
     }
-    SDL_EndGPUCopyPass(copy);
-    if (!m_device.finishCommands()) return fail("SDL_SubmitGPUCommandBuffer");
+    if (copy) {
+        SDL_EndGPUCopyPass(copy);
+        if (!m_device.finishCommands()) return fail("SDL_SubmitGPUCommandBuffer");
+    }
     for (auto *source : sources) {
         const GsPageSet shared = source->ownedPages & surface.pages;
         surface.ownedPages |= shared;

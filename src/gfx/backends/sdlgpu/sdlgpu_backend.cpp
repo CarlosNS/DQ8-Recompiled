@@ -190,6 +190,8 @@ struct DrawBatch {
     FeedbackPadding snapshotPadding;
     // Several layers of a blur drawn as one: 1 + their place in blurLayers.
     uint32_t blur = 0u;
+    // Pages of the source, moved here as they are (see queuePageCopies).
+    bool pageCopy = false;
 
     // Everything except the vertex range; two consecutive primitives with the
     // same answer here can share one draw call. One that needs a snapshot of
@@ -545,7 +547,9 @@ struct SdlGpuBackend::Impl {
 
     std::vector<GsBlurUniforms> blurLayers;
 
+    // One or the other, see verticesFromStaging().
     SDL_GPUBuffer *vertexBuffer = nullptr;
+    SDL_GPUTransferBuffer *vertexStaging = nullptr;
     uint32_t vertexBufferCapacity = 0u;
     // Each flush appends its vertices after the last one's.
     uint32_t vertexBufferUsed = 0u;
@@ -1481,6 +1485,63 @@ struct SdlGpuBackend::Impl {
         return scissorEnd % 32u == 1u && drawnEnd < scissorEnd && scissorEnd > 1u ? scissorEnd - 1u : scissorEnd;
     }
 
+    // DQ8_GFX_COPY_PAGES=1: with copy commands instead, to compare.
+    bool drawsPageCopies() const {
+        static const bool off = std::getenv("DQ8_GFX_COPY_PAGES") != nullptr;
+        return !off && device.specialisedShaders();
+    }
+
+    std::vector<GsPageCopy> pageCopies;
+
+    // Draws the pages the target takes over from others: a batch per source.
+    void queuePageCopies(GsSurface &color) {
+        for (size_t i = 0u; i < pageCopies.size();) {
+            GsSurface *const source = pageCopies[i].source;
+            DrawBatch draw{};
+            draw.color = &color;
+            draw.source = source;
+            draw.pageCopy = true;
+            draw.sampler = device.sampler();
+            draw.pipeline.colorFormat = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
+            draw.pipeline.depthFormat = device.depthFormat();
+            draw.pipeline.shaderVariant = GsShaderVariant::kPageCopy;
+            draw.fragmentUniforms.control[0] = kFragFlagTme;
+            draw.vertexUniforms.targetSize[0] = static_cast<float>(color.width);
+            draw.vertexUniforms.targetSize[1] = static_cast<float>(color.height);
+            draw.vertexUniforms.targetSize[2] = 1.0f / static_cast<float>(color.width);
+            draw.vertexUniforms.targetSize[3] = 1.0f / static_cast<float>(color.height);
+            draw.vertexUniforms.adjust[2] = kClipYDirection;
+            draw.scissor = {0, 0, static_cast<int>(color.scale.size(color.width)),
+                            static_cast<int>(color.scale.size(color.height))};
+            draw.firstVertex = static_cast<uint32_t>(vertices.size());
+            const float factor = static_cast<float>(color.scale.factor());
+            for (; i < pageCopies.size() && pageCopies[i].source == source; ++i) {
+                const GsPageCopy &copy = pageCopies[i];
+                const GsRegion to{copy.toX, copy.toY, copy.toX + copy.width, copy.toY + copy.height};
+                const GsRegion from{copy.fromX, copy.fromY, copy.fromX + copy.width, copy.fromY + copy.height};
+                const auto corner = [&](bool right, bool bottom) {
+                    GsGpuVertex vertex;
+                    vertex.x = static_cast<float>(right ? to.x1 : to.x0);
+                    vertex.y = static_cast<float>(bottom ? to.y1 : to.y0);
+                    vertex.s = static_cast<float>(right ? from.x1 : from.x0) * factor;
+                    vertex.t = static_cast<float>(bottom ? from.y1 : from.y0) * factor;
+                    vertices.push_back(vertex);
+                };
+                corner(false, false), corner(true, false), corner(true, true);
+                corner(false, false), corner(true, true), corner(false, true);
+                draw.written.merge(to);
+                draw.sourceReads.merge(from);
+                gsMarkPages(draw.writtenPages, color.base, color.bufferWidth, color.psm, to.width(), to.height(),
+                            to.x0, to.y0);
+            }
+            draw.vertexCount = static_cast<uint32_t>(vertices.size()) - draw.firstVertex;
+            // Of the source just the pages it reads: they are the same ones.
+            pendingSurfacePages |= color.pages | draw.writtenPages;
+            notePending(&color, draw.writtenPages);
+            batches.push_back(draw);
+        }
+    }
+
     void submitWhole(const GSPrimitiveBatch &batch) {
         repeat.valid = false;
         ++stats.primitivesSubmitted;
@@ -1521,10 +1582,13 @@ struct SdlGpuBackend::Impl {
         const bool pendingAlias = pendingDrawsTouchOthers(color->pages, color);
         if (pendingAlias && !flushDraws())
             return;
-        if (!targets->prepareColorView(*color, error)) {
+        pageCopies.clear();
+        if (!targets->prepareColorView(*color, error, drawsPageCopies() ? &pageCopies : nullptr)) {
             setError(std::move(error));
             return;
         }
+        if (!pageCopies.empty())
+            queuePageCopies(*color);
 
         const GsTestState test = gsDecodeTest(context.test);
         // Inactive depth must not grow/discard a live surface during colour-only passes.
@@ -2137,23 +2201,26 @@ struct SdlGpuBackend::Impl {
     // -----------------------------------------------------------------
 
     // Puts the queued vertices in the vertex buffer and says where they start.
-    // They go up before everything the open command buffer holds, so a flush
-    // needs no copy between its render passes.
     bool uploadVertices(uint32_t &firstByte) {
         const uint32_t bytes = static_cast<uint32_t>(vertices.size() * sizeof(GsGpuVertex));
-        if (vertexBuffer && vertexBufferCapacity < bytes) {
-            SDL_ReleaseGPUBuffer(device.handle(), vertexBuffer);
-            vertexBuffer = nullptr;
-        }
-        if (!vertexBuffer) {
-            SDL_GPUBufferCreateInfo info{};
-            info.usage = SDL_GPU_BUFFERUSAGE_VERTEX;
-            info.size = std::max<uint32_t>(bytes, 2u * 1024u * 1024u);
-            vertexBuffer = SDL_CreateGPUBuffer(device.handle(), &info);
-            if (!vertexBuffer)
+        const bool direct = verticesFromStaging();
+        if (vertexBufferCapacity < bytes) {
+            releaseVertexBuffer();
+            const uint32_t size = std::max<uint32_t>(bytes, direct ? 8u * 1024u * 1024u : 2u * 1024u * 1024u);
+            if (direct) {
+                SDL_GPUTransferBufferCreateInfo info{};
+                info.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
+                info.size = size;
+                vertexStaging = SDL_CreateGPUTransferBuffer(device.handle(), &info);
+            } else {
+                SDL_GPUBufferCreateInfo info{};
+                info.usage = SDL_GPU_BUFFERUSAGE_VERTEX;
+                info.size = size;
+                vertexBuffer = SDL_CreateGPUBuffer(device.handle(), &info);
+            }
+            if (!vertexBuffer && !vertexStaging)
                 return setError(std::string("SDL_CreateGPUBuffer(vertices): ") + SDL_GetError());
-            vertexBufferCapacity = info.size;
-            vertexBufferUsed = 0u;
+            vertexBufferCapacity = size;
         }
         // A full buffer starts over in fresh storage; draws recorded or in
         // flight keep the storage they were bound to.
@@ -2163,6 +2230,16 @@ struct SdlGpuBackend::Impl {
         firstByte = vertexBufferUsed;
         vertexBufferUsed += bytes;
 
+        if (direct) {
+            auto *mapped = static_cast<uint8_t *>(SDL_MapGPUTransferBuffer(device.handle(), vertexStaging, full));
+            if (!mapped)
+                return setError(std::string("SDL_MapGPUTransferBuffer(vertices): ") + SDL_GetError());
+            std::memcpy(mapped + firstByte, vertices.data(), bytes);
+            SDL_UnmapGPUTransferBuffer(device.handle(), vertexStaging);
+            return true;
+        }
+        // They go up before everything the open command buffer holds, so a
+        // flush needs no copy between its render passes.
         SdlGpuDevice::Staging staging;
         if (!device.beginStaging(bytes, staging))
             return setError(std::string("upload staging(vertices): ") + SDL_GetError());
@@ -2178,6 +2255,28 @@ struct SdlGpuBackend::Impl {
         SDL_UploadToGPUBuffer(copy, &source, &destination, full);
         device.releaseStaging(staging);
         return true;
+    }
+
+    // The project's SDL can draw from an upload buffer as it is: the copy into
+    // a vertex buffer is one more job for the GPU, and on a handheld both are
+    // the same memory. DQ8_GFX_COPY_VERTICES=1: with the copy.
+    bool verticesFromStaging() const {
+#if defined(SDL_DQ8_GPU_EXTENSIONS) && SDL_DQ8_GPU_EXTENSIONS >= 3
+        static const bool off = std::getenv("DQ8_GFX_COPY_VERTICES") != nullptr;
+        return !off && device.driverName() == "vulkan";
+#else
+        return false;
+#endif
+    }
+
+    void releaseVertexBuffer() {
+        if (vertexBuffer)
+            SDL_ReleaseGPUBuffer(device.handle(), vertexBuffer);
+        if (vertexStaging)
+            SDL_ReleaseGPUTransferBuffer(device.handle(), vertexStaging);
+        vertexBuffer = nullptr;
+        vertexStaging = nullptr;
+        vertexBufferCapacity = vertexBufferUsed = 0u;
     }
 
     // One render pass of a flush: batches [first, end) into `color`.
@@ -2236,10 +2335,51 @@ struct SdlGpuBackend::Impl {
         return texture;
     }
 
-    // The GS pixels a pass wipes before it draws anything else into them:
-    // plain sprites side by side, at the start of its first batch.
-    GsRegion wipedFirst(const PassPlan &plan) const {
+    // A blur that writes every pixel of its target needs no copy of it: it can
+    // be drawn into another texture, which then is the target's.
+    bool redrawsWhole(const PassPlan &plan) const {
         const DrawBatch &batch = batches[plan.first];
+        static const bool off = std::getenv("DQ8_GFX_COPY_PAGES") != nullptr;
+        return !off && batch.blur != 0u && batch.snapshot && batch.snapshotOf == plan.color && batch.snapshotPadding.empty() &&
+               plan.end == plan.first + 1u && !plan.others[0] && !plan.depth && batch.vertexCount == 6u &&
+               batch.pipeline.blendEnabled == 0u && batch.pipeline.colorWriteMask == 0xfu &&
+               batch.written.contains(plan.color->wholeRegion()) && batch.scissor.x == 0 && batch.scissor.y == 0 &&
+               batch.scissor.w >= int(plan.color->scale.size(plan.color->width)) &&
+               batch.scissor.h >= int(plan.color->scale.size(plan.color->height));
+    }
+
+    // Gives the pass's target a texture of its own to draw into, and returns
+    // the one with what was there.
+    SDL_GPUTexture *drawElsewhere(const PassPlan &plan) {
+        GsSurface &surface = *plan.color;
+        const uint32_t width = surface.scale.size(surface.width), height = surface.scale.size(surface.height);
+        SDL_GPUTexture *const fresh = spareTarget(width, height);
+        if (!fresh)
+            return nullptr;
+        SDL_GPUTexture *const old = std::exchange(surface.texture, fresh);
+        for (SpareTarget &spare : spareTargets) {
+            if (spare.texture == fresh) {
+                spare.texture = old;
+                spare.taken = false;
+            }
+        }
+        for (PassPlan &later : passes)
+            for (SDL_GPUTexture *&other : later.others)
+                if (other == old)
+                    other = fresh;
+        return old;
+    }
+
+    // The GS pixels a pass wipes before it draws anything else into them:
+    // plain sprites side by side, at the start of its first batch, not counting
+    // the pages it brings from elsewhere.
+    GsRegion wipedFirst(const PassPlan &plan) const {
+        size_t first = plan.first;
+        while (first < plan.end && batches[first].pageCopy)
+            ++first;
+        if (first == plan.end)
+            return {};
+        const DrawBatch &batch = batches[first];
         const GsPipelineKey &key = batch.pipeline;
         if (batch.blur != 0u || (batch.fragmentUniforms.control[0] & (kFragFlagTme | kFragFlagFge | kFragFlagAte)) != 0u ||
             key.blendEnabled != 0u || key.colorWriteMask != 0xfu ||
@@ -2450,6 +2590,19 @@ struct SdlGpuBackend::Impl {
                 open->depth = batch.depth;
             open->end = i + 1u;
             open->area.merge(batch.written);
+        }
+        // Pages brought from another target only to be wiped.
+        for (PassPlan &plan : passes) {
+            if (!batches[plan.first].pageCopy)
+                continue;
+            const GsRegion wiped = wipedFirst(plan);
+            plan.area.clear();
+            for (size_t i = plan.first; i < plan.end; ++i) {
+                if (batches[i].pageCopy && wiped.contains(batches[i].written))
+                    batches[i].vertexCount = 0u;
+                else
+                    plan.area.merge(batches[i].written);
+            }
         }
     }
 
@@ -2709,6 +2862,9 @@ struct SdlGpuBackend::Impl {
                 batch.color->needsUpload.clear();
             if (batch.color && !targets->refresh(*batch.color, error))
                 return setError(std::move(error));
+            // The pages it takes are the source's own, whatever else of the source is stale.
+            if (batch.pageCopy)
+                continue;
             // A sampled target that grew since the batch was queued reloads here too.
             for (GsSurface *sampled : {batch.source, batch.snapshotOf})
                 if (sampled && !targets->refresh(*sampled, error))
@@ -2744,12 +2900,17 @@ struct SdlGpuBackend::Impl {
 
         // The snapshot the batches of a pass share.
         SDL_GPUTexture *snapshotTexture = nullptr;
-        for (const PassPlan &plan : passes)
+        for (PassPlan &plan : passes)
         for (size_t index = plan.first; index < plan.end; ++index) {
             const DrawBatch &batch = batches[index];
             if (index == plan.first) {
                 endPass();
-                if (batch.snapshot) {
+                const bool redrawn = redrawsWhole(plan);
+                if (redrawn) {
+                    snapshotTexture = drawElsewhere(plan);
+                    if (!snapshotTexture)
+                        return setError(std::string("SDL_CreateGPUTexture(blur): ") + SDL_GetError());
+                } else if (batch.snapshot) {
                     snapshotTexture = recordSnapshot(*batch.snapshotOf, batch.snapshotRegion,
                                                      batch.snapshotPadding, error);
                     if (!snapshotTexture)
@@ -2757,7 +2918,7 @@ struct SdlGpuBackend::Impl {
                 }
                 SDL_GPUColorTargetInfo colorInfo[GsPipelineKey::kPassAttachments]{};
                 colorInfo[0].texture = plan.color->texture;
-                colorInfo[0].load_op = SDL_GPU_LOADOP_LOAD;
+                colorInfo[0].load_op = redrawn ? SDL_GPU_LOADOP_DONT_CARE : SDL_GPU_LOADOP_LOAD;
                 colorInfo[0].store_op = SDL_GPU_STOREOP_STORE;
                 for (size_t k = 0u; k < plan.others.size(); ++k) {
                     colorInfo[k + 1u].texture = plan.others[k];
@@ -2809,12 +2970,16 @@ struct SdlGpuBackend::Impl {
                 viewport.max_depth = 1.0f;
                 SDL_SetGPUViewport(pass, &viewport);
 
-                const SDL_GPUBufferBinding binding{vertexBuffer, firstVertexByte};
+                // An upload buffer is bound as if it were a vertex buffer.
+                const SDL_GPUBufferBinding binding{
+                    vertexStaging ? reinterpret_cast<SDL_GPUBuffer *>(vertexStaging) : vertexBuffer, firstVertexByte};
                 SDL_BindGPUVertexBuffers(pass, 0u, &binding, 1u);
             }
             SDL_GPUTexture *sampledTexture = batch.snapshotOf ? snapshotTexture
                 : batch.sourceCopy ? batch.sourceCopy
                 : batch.source ? batch.source->texture : batch.texture;
+            if (batch.vertexCount == 0u)
+                continue;
             GsPipelineKey pipelineKey = batch.pipeline;
             if (plan.depth && !batch.depth) {
                 pipelineKey.hasDepth = 1u;
@@ -2868,6 +3033,10 @@ struct SdlGpuBackend::Impl {
                     batch.scissor.x, batch.scissor.y, batch.scissor.w, batch.scissor.h);
             }
 
+            // Known to the target since they were queued, and not news to a
+            // texture made from them.
+            if (batch.pageCopy)
+                continue;
             targets->markDrawn(*batch.color, batch.written);
             (gsByteLanes(batch.color->psm) == kGsColorBytes ? drawnColorPages : drawnPages) |= batch.writtenPages;
         }
@@ -4112,8 +4281,7 @@ SdlGpuBackend::~SdlGpuBackend() {
         }
         m_impl->textures.reset();
         m_impl->targets.reset();
-        if (m_impl->vertexBuffer)
-            SDL_ReleaseGPUBuffer(m_impl->device.handle(), m_impl->vertexBuffer);
+        m_impl->releaseVertexBuffer();
         if (m_impl->dummyTexture)
             SDL_ReleaseGPUTexture(m_impl->device.handle(), m_impl->dummyTexture);
         for (const auto &spare : m_impl->spareTargets)

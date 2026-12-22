@@ -122,6 +122,8 @@ struct GsShaderVariant {
     // Another shader altogether, gs_blur_taps.frag: the number of layers in
     // the lowest bits and the target's scale at kSourceScaleShift.
     static constexpr uint32_t kBlurTaps = 1u << 30u;
+    // And another, gs_page_copy.frag.
+    static constexpr uint32_t kPageCopy = 1u << 29u;
 };
 
 // The variant a draw with these uniforms needs. Draws that differ only in

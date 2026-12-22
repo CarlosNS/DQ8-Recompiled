@@ -280,17 +280,17 @@ struct ThreadStat
     uint64_t ticks = 0u;
 };
 
-std::map<uint32_t, ThreadStat> readThreadStats()
+std::map<uint32_t, ThreadStat> readStats(const std::string &directory)
 {
     std::map<uint32_t, ThreadStat> result;
-    DIR *dir = opendir("/proc/self/task");
+    DIR *dir = opendir(directory.c_str());
     if (!dir)
         return result;
     while (const dirent *entry = readdir(dir))
     {
         if (entry->d_name[0] < '0' || entry->d_name[0] > '9')
             continue;
-        const std::string line = readFirstLine(std::string("/proc/self/task/") + entry->d_name + "/stat");
+        const std::string line = readFirstLine(directory + "/" + entry->d_name + "/stat");
         // The name sits in parentheses and may itself contain spaces.
         const size_t open = line.find('(');
         const size_t close = line.rfind(')');
@@ -317,6 +317,17 @@ struct SystemCpu
     uint64_t busy = 0u;
     uint64_t total = 0u;
 };
+
+std::map<uint32_t, ThreadStat> readThreadStats()
+{
+    return readStats("/proc/self/task");
+}
+
+// Whole processes, kernel threads included.
+std::map<uint32_t, ThreadStat> readProcessStats()
+{
+    return readStats("/proc");
+}
 
 SystemCpu readSystemCpu()
 {
@@ -607,6 +618,34 @@ void reportInterval(double span, uint64_t vsyncs, uint64_t frames, const std::ma
     s_geometry = geometry;
 }
 
+// What else keeps the processor busy, the GPU driver's kernel threads above
+// all: they take their share of the same four cores.
+void reportOthers(double span, const std::map<uint32_t, ThreadStat> &before,
+                  const std::map<uint32_t, ThreadStat> &after)
+{
+    static const double clockTicks = static_cast<double>(sysconf(_SC_CLK_TCK));
+    std::vector<std::pair<double, std::string>> usage;
+    for (const auto &[pid, stat] : after)
+    {
+        const auto previous = before.find(pid);
+        const uint64_t start = previous == before.end() ? stat.ticks : previous->second.ticks;
+        const double percent = 100.0 * static_cast<double>(stat.ticks - start) / (clockTicks * span);
+        if (percent >= 1.0 && pid != static_cast<uint32_t>(getpid()))
+            usage.emplace_back(percent, stat.name);
+    }
+    if (usage.empty())
+        return;
+    std::sort(usage.begin(), usage.end(), [](const auto &l, const auto &r) { return l.first > r.first; });
+    std::string others;
+    for (size_t i = 0; i < usage.size() && i < 8u; ++i)
+    {
+        char item[96];
+        std::snprintf(item, sizeof(item), "%s%s %.0f%%", i ? ", " : "", usage[i].second.c_str(), usage[i].first);
+        others += item;
+    }
+    logLine("[perf]   other processes: %s", others.c_str());
+}
+
 uint64_t framesShown()
 {
     return g_flips.load(std::memory_order_relaxed) + gsDisplayFrameCount();
@@ -720,6 +759,23 @@ void monitorLoop()
     uint64_t lastDispfb2 = readGuestRegister(gs.dispfb2);
     std::map<uint32_t, ThreadStat> lastThreads = readThreadStats();
     SystemCpu lastSystem = readSystemCpu();
+    std::map<uint32_t, ThreadStat> lastProcesses = readProcessStats();
+
+    const auto reportedUntil = [&](Clock::time_point now) {
+        lastReport = now;
+        lastVsync = gs.vsyncTick.load(std::memory_order_relaxed);
+        lastFrames = framesShown();
+        lastThreads = readThreadStats();
+        lastSystem = readSystemCpu();
+        lastProcesses = readProcessStats();
+    };
+    const auto reportUntil = [&](Clock::time_point now) {
+        const double span = secondsBetween(lastReport, now);
+        reportInterval(span, gs.vsyncTick.load(std::memory_order_relaxed) - lastVsync, framesShown() - lastFrames,
+                       lastThreads, readThreadStats(), lastSystem, readSystemCpu());
+        reportOthers(span, lastProcesses, readProcessStats());
+        reportedUntil(now);
+    };
 
     while (!g_finished.load())
     {
@@ -746,26 +802,32 @@ void monitorLoop()
         {
             std::lock_guard<std::mutex> lock(g_stateMutex);
             beginMeasurementLocked(now, currentVsync);
+            // The next report is of the measured stretch only.
+            if (g_config.measureFromVsync != 0u)
+                reportedUntil(now);
         }
         if (!stages.empty())
             updateStages(stages, now, currentVsync, framesShown());
         if (g_config.exitAtVsync != 0u && currentVsync >= g_config.exitAtVsync)
+        {
+            // Without this a short benchmark says nothing about its threads.
+            if (g_measuring && secondsBetween(lastReport, now) >= 0.5)
+            {
+                std::lock_guard<std::mutex> lock(g_stateMutex);
+                if (!g_finished.load())
+                    reportUntil(now);
+            }
             finishAndExit("DQ8_EXIT_AT_VSYNC reached");
+        }
         if (g_config.exitAfter > 0.0 && secondsBetween(g_startTime, now) >= g_config.exitAfter)
             finishAndExit("DQ8_EXIT_AFTER reached");
         if (now - lastReport < interval)
             continue;
 
-        const uint64_t vsync = gs.vsyncTick.load(std::memory_order_relaxed);
-        const uint64_t shown = framesShown();
-        const uint64_t frames = shown - lastFrames;
-        std::map<uint32_t, ThreadStat> threads = readThreadStats();
-        const SystemCpu system = readSystemCpu();
         std::lock_guard<std::mutex> lock(g_stateMutex);
         if (g_finished.load())
             break;
-        reportInterval(secondsBetween(lastReport, now), vsync - lastVsync, frames, lastThreads, threads, lastSystem,
-                       system);
+        reportUntil(now);
         if (!g_config.profilePath.empty())
         {
             collectSamples();
@@ -776,11 +838,6 @@ void monitorLoop()
                 lastProfileWrite = now;
             }
         }
-        lastReport = now;
-        lastVsync = vsync;
-        lastFrames = shown;
-        lastThreads = std::move(threads);
-        lastSystem = system;
     }
 }
 
