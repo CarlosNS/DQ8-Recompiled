@@ -276,7 +276,7 @@ skipped: no $STATES/$STATE.sav$NEEDS"
       SAVEARG="$FROM:$GAMEDIR/bench/states/console.sav"
     fi
     export DQ8_PAD_SCRIPT="$PRESSES"
-    export DQ8_GS_DRAW_FROM_VSYNC=0 DQ8_MEASURE_FROM_VSYNC="$FROM" DQ8_EXIT_AT_VSYNC="$TO"
+    export DQ8_GS_DRAW_FROM_VSYNC=0 DQ8_MEASURE_FROM_VSYNC="$FROM" DQ8_EXIT_AT_VSYNC="${DQ8_BENCH_TO:-$TO}"
     [ -n "$STAGES" ] && export DQ8_PERF_STAGES="$STAGES"
   elif [ "$RUNSCENE" = boot ]; then
     # Nobody touches the console: logos, the whole opening movie and the
@@ -309,8 +309,9 @@ skipped: no $STATES/$STATE.sav$NEEDS"
   # The wall-clock cap only matters on a device too slow to finish in 15 minutes.
   export DQ8_EXIT_AFTER=900
   export DQ8_GFX_SCREENSHOT_DIR="$RUN/shots" DQ8_GFX_SCREENSHOT_EVERY=300
-  # A state's stretch is short: take pictures inside it too.
-  [ -n "$STATE" ] && DQ8_GFX_SCREENSHOT_EVERY=100
+  # A state's stretch is short: take pictures inside it too. Each one holds up
+  # the window for a moment: DQ8_BENCH_SHOT_EVERY to take fewer.
+  [ -n "$STATE" ] && DQ8_GFX_SCREENSHOT_EVERY="${DQ8_BENCH_SHOT_EVERY:-100}"
   # "nodraw": no draw ever reaches the renderer (the screen stays black).
   [ -n "$NODRAW" ] && export DQ8_GS_DRAW_FROM_VSYNC=100000000
   # Every run starts from the same copy of the memory card.

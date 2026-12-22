@@ -260,8 +260,10 @@ void GpuSubmitter::waitMade(uint64_t submission) {
 }
 
 void GpuSubmitter::flush() {
+    // Not for the queue to be empty, which it may never be while the game runs.
     std::unique_lock lock(m_mutex);
-    m_performed.wait(lock, [&] { return m_jobs.empty(); });
+    const uint64_t last = m_submitted;
+    m_performed.wait(lock, [&] { return m_made >= last; });
 }
 
 bool GpuSubmitter::waitForSerial(uint64_t serial) {
