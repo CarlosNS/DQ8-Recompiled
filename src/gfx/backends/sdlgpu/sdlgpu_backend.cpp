@@ -210,8 +210,9 @@ struct DrawBatch {
     }
 };
 
-GsRegion primitiveBounds(const GSPrimitiveBatch &batch) {
-    const GSContext &context = batch.state.context;
+// `Primitive` is a GSPrimitiveBatch or a GSRunPrimitive.
+template <typename Primitive>
+GsRegion primitiveBounds(const Primitive &batch, const GSContext &context) {
     const GsRegion scissor{context.scissor.x0, context.scissor.y0,
                           context.scissor.x1 + 1u, context.scissor.y1 + 1u};
     const float offsetX = static_cast<float>(context.xyoffset.ofx) / 16.0f;
@@ -237,6 +238,20 @@ GsRegion primitiveBounds(const GSPrimitiveBatch &batch) {
             clipped(std::floor(minY) - 1.0f, scissor.y0, scissor.y1),
             clipped(std::ceil(maxX) + 1.0f, scissor.x0, scissor.x1),
             clipped(std::ceil(maxY) + 1.0f, scissor.y0, scissor.y1)};
+}
+
+GsRegion primitiveBounds(const GSPrimitiveBatch &batch) {
+    return primitiveBounds(batch, batch.state.context);
+}
+
+// The alpha of all a primitive's pixels, or -1 if they differ.
+template <typename Primitive>
+int constantAlpha(const Primitive &batch, const GSPrimReg &prim) {
+    const uint8_t a = batch.vertices[batch.vertexCount - 1u].a;
+    const bool constant = !prim.iip || prim.type == GS_PRIM_SPRITE ||
+        std::all_of(batch.vertices.begin(), batch.vertices.begin() + batch.vertexCount,
+                    [a](const GSVertex &v) { return v.a == a; });
+    return constant ? a : -1;
 }
 
 GsRegion opaqueSpriteBounds(const GSPrimitiveBatch &batch, const GsSurface &surface,
@@ -933,11 +948,11 @@ struct SdlGpuBackend::Impl {
             out.s = vertex.s;
             out.t = vertex.t;
         }
-        out.r = static_cast<float>(vertex.r) / 255.0f;
-        out.g = static_cast<float>(vertex.g) / 255.0f;
-        out.b = static_cast<float>(vertex.b) / 255.0f;
-        out.a = static_cast<float>(vertex.a) / 255.0f;
-        out.fog = static_cast<float>(vertex.fog) / 255.0f;
+        out.r = vertex.r;
+        out.g = vertex.g;
+        out.b = vertex.b;
+        out.a = vertex.a;
+        out.fog = vertex.fog;
         return out;
     }
 
@@ -1434,8 +1449,8 @@ struct SdlGpuBackend::Impl {
 
     // Whether filtering this primitive's texture never reads below its first
     // `rows` rows.
-    static bool samplesFirstRows(const GSPrimitiveBatch &batch, uint32_t rows) {
-        const GSDrawState &state = batch.state;
+    template <typename Primitive>
+    static bool samplesFirstRows(const Primitive &batch, const GSDrawState &state, uint32_t rows) {
         const GsClampState wrap = gsDecodeClamp(state.context.clamp);
         if (wrap.wrapV > kWrapClamp)
             return wrap.wrapV == kWrapRegionClamp && wrap.maxV < rows;
@@ -1455,6 +1470,19 @@ struct SdlGpuBackend::Impl {
     }
 
     void submit(const GSPrimitiveBatch &batch) {
+        if (!repeats(batch.state) || !submitRepeat(batch))
+            submitWhole(batch);
+    }
+
+    // DQ8 sets some scissors one pixel past the buffer (0..512) without
+    // drawing there. That pixel lies in other pages, and a target holding
+    // it could not be tracked page by page.
+    static uint32_t neededEnd(uint32_t scissorEnd, uint32_t drawnEnd) {
+        return scissorEnd % 32u == 1u && drawnEnd < scissorEnd && scissorEnd > 1u ? scissorEnd - 1u : scissorEnd;
+    }
+
+    void submitWhole(const GSPrimitiveBatch &batch) {
+        repeat.valid = false;
         ++stats.primitivesSubmitted;
         ++primitivesSubmitted;
         noteTransferInterrupted();
@@ -1476,14 +1504,8 @@ struct SdlGpuBackend::Impl {
         if (written.empty())
             return;
 
-        // DQ8 sets some scissors one pixel past the buffer (0..512) without
-        // drawing there. That pixel lies in other pages, and a target holding
-        // it could not be tracked page by page.
-        const auto needed = [](uint32_t scissorEnd, uint32_t drawnEnd) {
-            return scissorEnd % 32u == 1u && drawnEnd < scissorEnd && scissorEnd > 1u ? scissorEnd - 1u : scissorEnd;
-        };
-        const uint32_t neededWidth = needed(static_cast<uint32_t>(context.scissor.x1) + 1u, written.x1);
-        const uint32_t neededHeight = needed(static_cast<uint32_t>(context.scissor.y1) + 1u, written.y1);
+        const uint32_t neededWidth = neededEnd(static_cast<uint32_t>(context.scissor.x1) + 1u, written.x1);
+        const uint32_t neededHeight = neededEnd(static_cast<uint32_t>(context.scissor.y1) + 1u, written.y1);
 
         std::string error;
         GsSurface *color = targets->acquire(context.frame.fbp << 5u, context.frame.fbw,
@@ -1541,15 +1563,13 @@ struct SdlGpuBackend::Impl {
 
         GsAlphaState alpha = gsDecodeAlpha(context.alpha);
         // A constant factor leaves the shader free to store the original alpha.
+        int fixedAlpha = kAlphaUnused;
         if (!device.framebufferFetch() && state.prim.abe && alpha.c == kBlendAlphaSource &&
             (!state.prim.tme || !context.tex0.tcc)) {
-            const uint8_t a = batch.vertices[batch.vertexCount - 1u].a;
-            const bool constant = !state.prim.iip || state.prim.type == GS_PRIM_SPRITE ||
-                std::all_of(batch.vertices.begin(), batch.vertices.begin() + batch.vertexCount,
-                            [a](const GSVertex &v) { return v.a == a; });
-            if (constant && a <= 0x80u) {
+            fixedAlpha = constantAlpha(batch, state.prim);
+            if (fixedAlpha >= 0 && fixedAlpha <= 0x80) {
                 alpha.c = kBlendAlphaFixed;
-                alpha.fix = a;
+                alpha.fix = static_cast<uint8_t>(fixedAlpha);
             }
         }
         const GsBlendTranslation blend = gsTranslateBlend(alpha, state.prim.abe);
@@ -1639,6 +1659,9 @@ struct SdlGpuBackend::Impl {
         float textureWidth = 1.0f;
         float textureHeight = 1.0f;
         bool feedbackCopied = false;
+        bool fromCache = false;
+        uint32_t rowsSent = 0u;
+        bool rowsSuffice = false;
         GsClampState clampState{};
         draw.texture = dummyTexture;
         draw.sampler = device.sampler();
@@ -1666,8 +1689,10 @@ struct SdlGpuBackend::Impl {
             SDL_GPUTexture *texture = nullptr;
             GsSurface *sampled = nullptr;
             FeedbackPadding feedbackPadding;
-            if (const uint32_t rows = textures->rowsSent(state); rows != 0u && samplesFirstRows(batch, rows))
-                textures->loadOnly(rows);
+            rowsSent = textures->rowsSent(state);
+            rowsSuffice = rowsSent != 0u && samplesFirstRows(batch, state, rowsSent);
+            if (rowsSuffice)
+                textures->loadOnly(rowsSent);
             const GsPageSet sourcePages = textures->sourcePagesFor(state);
             // A live target that owes nothing to local memory needs no flush:
             // draws queued into it stay ahead of this one within the flush. The
@@ -1789,6 +1814,7 @@ struct SdlGpuBackend::Impl {
                 texture = textures->acquire(state, queueSerial, textureError);
                 if (!texture && !textureError.empty())
                     setError(std::move(textureError));
+                fromCache = texture && !candidate && !sampled;
                 // A cached texture is exactly the GS's (a power of two each
                 // way), so a host sampler wraps and filters it like the GS.
                 // Region wrap modes and scaled 2D draws stay in the shader.
@@ -1951,7 +1977,160 @@ struct SdlGpuBackend::Impl {
         // Copy and consume the snapshot before another submission can change its source.
         if (feedbackCopied)
             flushDraws();
+        else
+            rememberForRepeats(batch, draw, alphaPass, state.prim.tme && !fromCache, neededWidth, neededHeight,
+                               fixedAlpha, rowsSent, rowsSuffice);
     }
+
+    // -----------------------------------------------------------------
+    // Triangles with the state of the one before
+    // -----------------------------------------------------------------
+
+    static constexpr int kAlphaUnused = -2;
+
+    // What the last triangle found out about its state. While nothing but
+    // triangles with the same state follow, and none of the few answers that
+    // depend on their vertices changes, they go straight into the same batch.
+    // Whatever else this backend is asked to do ends it.
+    struct Repeat {
+        bool valid = false;
+        bool pair = false; // colour and alpha batches, see alphaPass
+        GSDrawState state{};
+        GsPageSet sourcePages{};
+        uint32_t neededWidth = 0u, neededHeight = 0u;
+        int fixedAlpha = kAlphaUnused;
+        uint32_t rowsSent = 0u;
+        bool rowsSuffice = false;
+        float offsetX = 0.0f, offsetY = 0.0f, depthScale = 0.0f;
+        // The pages of the target, to mark those a triangle touches.
+        GsPageExtent page{};
+        uint32_t firstPage = 0u, pagesPerRow = 1u;
+        size_t pending = 0u; // the target's place in pendingTargets
+    };
+    Repeat repeat;
+
+    void rememberForRepeats(const GSPrimitiveBatch &batch, const DrawBatch &draw, bool pair, bool otherTexture,
+                            uint32_t neededWidth, uint32_t neededHeight, int fixedAlpha, uint32_t rowsSent,
+                            bool rowsSuffice) {
+        static const bool off = std::getenv("DQ8_GFX_NO_REPEATS") != nullptr;
+        const GSDrawState &state = batch.state;
+        if (off || batch.vertexCount != 3u || state.prim.type < GS_PRIM_TRIANGLE || state.prim.type > GS_PRIM_TRIFAN ||
+            otherTexture || draw.source || draw.snapshotOf || batches.empty() || (draw.color->base & 31u) != 0u)
+            return;
+        repeat.sourcePages.reset();
+        if (state.prim.tme) {
+            if (textures->evictionImminent())
+                return;
+            repeat.sourcePages = textures->sourcePagesFor(state);
+            // The next one has to wait for what is queued.
+            if (pendingDrawsTouch(repeat.sourcePages))
+                return;
+        }
+        repeat.page = gsPageExtent(draw.color->psm);
+        if (!repeat.page.valid())
+            return;
+        repeat.pending = 0u;
+        while (repeat.pending < pendingTargets.size() && pendingTargets[repeat.pending].color != draw.color)
+            ++repeat.pending;
+        if (repeat.pending == pendingTargets.size())
+            return;
+        repeat.pair = pair;
+        std::memcpy(&repeat.state, &state, sizeof(state));
+        repeat.neededWidth = neededWidth;
+        repeat.neededHeight = neededHeight;
+        repeat.fixedAlpha = fixedAlpha;
+        repeat.rowsSent = rowsSent;
+        repeat.rowsSuffice = rowsSuffice;
+        repeat.offsetX = static_cast<float>(state.context.xyoffset.ofx) / 16.0f;
+        repeat.offsetY = static_cast<float>(state.context.xyoffset.ofy) / 16.0f;
+        repeat.depthScale = 1.0f / static_cast<float>(depthMaximumForPsm(state.context.zbuf.psm));
+        repeat.firstPage = draw.color->base >> 5u;
+        repeat.pagesPerRow = std::max<uint32_t>(std::max<uint32_t>(draw.color->bufferWidth, 1u) * 64u /
+                                                    repeat.page.width, 1u);
+        repeat.valid = true;
+    }
+
+    bool repeats(const GSDrawState &state) const {
+        return repeat.valid && std::memcmp(&repeat.state, &state, sizeof(state)) == 0;
+    }
+
+    // One more triangle with repeat.state. False, with nothing done, if it
+    // has to go the long way after all.
+    template <typename Primitive>
+    bool submitRepeat(const Primitive &triangle) {
+        if (!repeat.valid || triangle.vertexCount != 3u)
+            return false;
+        const GSContext &context = repeat.state.context;
+        const GsRegion written = primitiveBounds(triangle, context);
+        if (written.empty()) {
+            ++stats.primitivesSubmitted;
+            ++primitivesSubmitted;
+            return true;
+        }
+        if (neededEnd(context.scissor.x1 + 1u, written.x1) != repeat.neededWidth ||
+            neededEnd(context.scissor.y1 + 1u, written.y1) != repeat.neededHeight ||
+            (repeat.fixedAlpha != kAlphaUnused &&
+             constantAlpha(triangle, repeat.state.prim) != repeat.fixedAlpha) ||
+            (repeat.rowsSent != 0u &&
+             samplesFirstRows(triangle, repeat.state, repeat.rowsSent) != repeat.rowsSuffice))
+            return false;
+        ++stats.primitivesSubmitted;
+        ++primitivesSubmitted;
+        ++stats.primitivesDrawn;
+        ++stats.trianglesDrawn;
+        if (repeat.state.prim.tme)
+            ++stats.texturedPrimitives;
+
+        const size_t at = vertices.size();
+        vertices.resize(at + 3u);
+        for (size_t i = 0u; i < 3u; ++i)
+            vertices[at + i] = makeVertex(triangle.vertices[i], repeat.state, repeat.offsetX, repeat.offsetY,
+                                          repeat.depthScale);
+
+        DrawBatch &last = batches.back();
+        DrawBatch *const first = repeat.pair ? &last - 1 : nullptr;
+        last.vertexCount += 3u;
+        last.written.merge(written);
+        if (first) {
+            first->vertexCount += 3u;
+            first->written.merge(written);
+        }
+        // As gsMarkPages does, but nearly always they are marked already.
+        const uint32_t lastRow = (written.y1 - 1u) / repeat.page.height;
+        const uint32_t lastColumn = (written.x1 - 1u) / repeat.page.width;
+        for (uint32_t row = written.y0 / repeat.page.height; row <= lastRow; ++row) {
+            for (uint32_t column = written.x0 / repeat.page.width; column <= lastColumn; ++column) {
+                const uint32_t page = (repeat.firstPage + row * repeat.pagesPerRow + column) % kGsPageCount;
+                if (last.writtenPages.test(page))
+                    continue;
+                last.writtenPages.set(page);
+                if (first)
+                    first->writtenPages.set(page);
+                pendingPages.set(page);
+                pendingTargets[repeat.pending].pages.set(page);
+                // The next one would read what is queued.
+                if (repeat.sourcePages.test(page))
+                    repeat.valid = false;
+            }
+        }
+        return true;
+    }
+
+    void submitRun(const GSDrawState &state, const GSRunPrimitive *primitives, size_t count) {
+        bool known = repeats(state);
+        bool copied = false;
+        for (size_t i = 0u; i < count; ++i) {
+            if (known && submitRepeat(primitives[i]))
+                continue;
+            runBatch.vertices = primitives[i].vertices;
+            runBatch.vertexCount = primitives[i].vertexCount;
+            if (!std::exchange(copied, true))
+                std::memcpy(&runBatch.state, &state, sizeof(state));
+            submitWhole(runBatch);
+            known = repeat.valid;
+        }
+    }
+    GSPrimitiveBatch runBatch{};
 
     // -----------------------------------------------------------------
     // Submission
@@ -2010,7 +2189,7 @@ struct SdlGpuBackend::Impl {
         GsRegion area;
         // More targets of the same size: all or none.
         std::array<SDL_GPUTexture *, GsPipelineKey::kPassAttachments - 1u> others{};
-        // What they hold matters; else they start empty.
+        // What they hold matters; else see spareLoadOp().
         bool keepsOthers = false;
     };
     std::vector<PassPlan> passes;
@@ -2022,6 +2201,18 @@ struct SdlGpuBackend::Impl {
         bool taken;
     };
     std::vector<SpareTarget> spareTargets;
+
+    // Nobody reads a spare target where it was not wiped first, so it needs no
+    // start. Clearing it would be dear: when the pass does not cover all of the
+    // target, the PowerVR driver compiles shaders again to end it, 5 ms a time.
+    // DQ8_GFX_SPARE=clear|load: to compare; "marked" clears to a colour that
+    // shows if somebody does read one.
+    static SDL_GPULoadOp spareLoadOp() {
+        static const char *const mode = std::getenv("DQ8_GFX_SPARE");
+        if (!mode)
+            return SDL_GPU_LOADOP_DONT_CARE;
+        return std::strcmp(mode, "load") == 0 ? SDL_GPU_LOADOP_LOAD : SDL_GPU_LOADOP_CLEAR;
+    }
 
     SDL_GPUTexture *spareTarget(uint32_t width, uint32_t height) {
         for (SpareTarget &spare : spareTargets) {
@@ -2285,7 +2476,7 @@ struct SdlGpuBackend::Impl {
             // The alpha they store must be the same throughout, since the last
             // one drawn is the one that stays.
             size_t end = i;
-            const float alpha = countsInto(batches[i]) ? vertices[batches[i].firstVertex].a : 0.0f;
+            const uint8_t alpha = countsInto(batches[i]) ? vertices[batches[i].firstVertex].a : uint8_t(0u);
             const auto sameAlpha = [&](const DrawBatch &batch) {
                 for (uint32_t v = 0u; v < batch.vertexCount; ++v)
                     if (vertices[batch.firstVertex + v].a != alpha)
@@ -2386,13 +2577,13 @@ struct SdlGpuBackend::Impl {
             (control[0] & 127u) != kFlags || control[2] != kTexModulate || batch.fragmentUniforms.misc[2] != 0.0f ||
             batch.vertexCount == 0u || batch.vertexCount % 6u != 0u)
             return false;
-        const float dim = (batch.usesBlendConstant ? batch.blendConstant : 1.0f) * 255.0f / 128.0f;
+        const float dim = (batch.usesBlendConstant ? batch.blendConstant : 1.0f) / 128.0f;
         const size_t before = layers.size();
         BlurLayer open = layers.empty() ? BlurLayer{} : layers.back();
         for (uint32_t i = 0u; i < batch.vertexCount; i += 6u) {
             const GsGpuVertex &a = vertices[batch.firstVertex + i], &b = vertices[batch.firstVertex + i + 2u];
             const BlurLayer sprite{a.x, a.y, b.x, b.y, a.s, a.t, b.s, b.t,
-                                   {b.r * dim, b.g * dim, b.b * dim, b.a * 255.0f / 128.0f}, batch.scissor};
+                                   {b.r * dim, b.g * dim, b.b * dim, b.a / 128.0f}, batch.scissor};
             // A triangle pair of something else has its corners elsewhere.
             if (vertices[batch.firstVertex + i + 1u].x != b.x || vertices[batch.firstVertex + i + 1u].y != a.y ||
                 !(b.x - a.x >= 1.0f) || !(b.y - a.y >= 1.0f)) {
@@ -2502,6 +2693,7 @@ struct SdlGpuBackend::Impl {
     }
 
     bool flushDraws() {
+        repeat.valid = false;
         if (batches.empty()) {
             vertices.clear();
             return fillPicture();
@@ -2569,8 +2761,11 @@ struct SdlGpuBackend::Impl {
                 colorInfo[0].store_op = SDL_GPU_STOREOP_STORE;
                 for (size_t k = 0u; k < plan.others.size(); ++k) {
                     colorInfo[k + 1u].texture = plan.others[k];
-                    colorInfo[k + 1u].load_op = plan.keepsOthers ? SDL_GPU_LOADOP_LOAD : SDL_GPU_LOADOP_CLEAR;
+                    colorInfo[k + 1u].load_op = plan.keepsOthers ? SDL_GPU_LOADOP_LOAD : spareLoadOp();
                     colorInfo[k + 1u].store_op = SDL_GPU_STOREOP_STORE;
+                    static const char *const mode = std::getenv("DQ8_GFX_SPARE");
+                    if (mode && std::strcmp(mode, "marked") == 0)
+                        colorInfo[k + 1u].clear_color = {1.0f, 0.0f, 1.0f, 1.0f};
                 }
 
                 SDL_GPUDepthStencilTargetInfo depthInfo{};
@@ -3941,6 +4136,7 @@ SdlGpuBackend::~SdlGpuBackend() {
 
 void SdlGpuBackend::Initialize(uint8_t *vram, uint32_t vramSize) {
     std::lock_guard lock(m_impl->mutex);
+    m_impl->repeat.valid = false;
     m_impl->vram.attach(vram, vramSize);
     m_impl->transferCommand = {};
     m_impl->patchingHostWrite = false;
@@ -3971,6 +4167,7 @@ void SdlGpuBackend::Initialize(uint8_t *vram, uint32_t vramSize) {
 
 void SdlGpuBackend::Reset() {
     std::lock_guard lock(m_impl->mutex);
+    m_impl->repeat.valid = false;
     m_impl->clearBatches();
     m_impl->vertices.clear();
     m_impl->transferCommand = {};
@@ -4001,8 +4198,15 @@ void SdlGpuBackend::SubmitMany(const GSPrimitiveBatch *const *batches, size_t co
         m_impl->submit(*batches[i]);
 }
 
+void SdlGpuBackend::SubmitRun(const GSDrawState &state, const GSRunPrimitive *primitives, size_t count) {
+    std::lock_guard lock(m_impl->mutex);
+    Impl::ScopedTimer timer(m_impl->backendNanos);
+    m_impl->submitRun(state, primitives, count);
+}
+
 void SdlGpuBackend::BeginTransfer(const GSTransferCommand &command) {
     std::lock_guard lock(m_impl->mutex);
+    m_impl->repeat.valid = false;
     if (!m_impl->transfer)
         return;
     Impl::ScopedTimer timer(m_impl->backendNanos);
@@ -4058,6 +4262,7 @@ void SdlGpuBackend::BeginTransfer(const GSTransferCommand &command) {
 
 void SdlGpuBackend::UploadImage(const uint8_t *data, uint32_t sizeBytes) {
     std::lock_guard lock(m_impl->mutex);
+    m_impl->repeat.valid = false;
     Impl::ScopedTimer timer(m_impl->backendNanos);
     m_impl->stats.transferBytes += sizeBytes;
     if (!m_impl->transfer) return;
@@ -4120,6 +4325,7 @@ void SdlGpuBackend::UploadImage(const uint8_t *data, uint32_t sizeBytes) {
 
 void SdlGpuBackend::Flush() {
     std::lock_guard lock(m_impl->mutex);
+    m_impl->repeat.valid = false;
     m_impl->flushDraws();
 }
 
@@ -4130,6 +4336,7 @@ void SdlGpuBackend::TextureFlush() {
 
 void SdlGpuBackend::Sync(GSSyncReason reason) {
     std::lock_guard lock(m_impl->mutex);
+    m_impl->repeat.valid = false;
     switch (reason) {
     case GSSyncReason::LocalToHost:
     case GSSyncReason::DebugReadback:
@@ -4155,6 +4362,7 @@ GSPresentationTicket SdlGpuBackend::PreparePresentation(const GSPresentationRequ
     Impl::PresentStage stage;
     {
         std::lock_guard lock(m_impl->mutex);
+    m_impl->repeat.valid = false;
         Impl::ScopedTimer timer(m_impl->backendNanos);
         m_impl->retirePresentationFences(slot);
         m_impl->preparingSlot = &slot;
@@ -4228,6 +4436,7 @@ void SdlGpuBackend::CancelPreparedPresentations() noexcept {
 
 bool SdlGpuBackend::ClearFramebuffer(const GSContext &context, uint32_t rgba) {
     std::lock_guard lock(m_impl->mutex);
+    m_impl->repeat.valid = false;
     if (!m_impl->device.valid() || !gsIsColorFramePsm(context.frame.psm))
         return false;
     if (!m_impl->flushDraws())
@@ -4251,6 +4460,7 @@ bool SdlGpuBackend::ClearFramebuffer(const GSContext &context, uint32_t rgba) {
 
 uint32_t SdlGpuBackend::ConsumeLocalToHostBytes(uint8_t *dst, uint32_t maxBytes) {
     std::lock_guard lock(m_impl->mutex);
+    m_impl->repeat.valid = false;
     if (!m_impl->transfer)
         return 0u;
     return m_impl->transfer->consumeLocalToHost(dst, maxBytes);
@@ -4259,6 +4469,7 @@ uint32_t SdlGpuBackend::ConsumeLocalToHostBytes(uint8_t *dst, uint32_t maxBytes)
 uint32_t SdlGpuBackend::ReadVram(uint32_t psm, uint32_t base, uint32_t bw,
                                  uint32_t x, uint32_t y) const {
     std::lock_guard lock(m_impl->mutex);
+    m_impl->repeat.valid = false;
     GsPageSet pages;
     gsMarkPages(pages, base, bw, psm, x + 1u, y + 1u);
     m_impl->finishBlockWrite();
@@ -4270,6 +4481,7 @@ uint32_t SdlGpuBackend::ReadVram(uint32_t psm, uint32_t base, uint32_t bw,
 void SdlGpuBackend::WriteVram(uint32_t psm, uint32_t base, uint32_t bw,
                               uint32_t x, uint32_t y, uint32_t value) {
     std::lock_guard lock(m_impl->mutex);
+    m_impl->repeat.valid = false;
     GsPageSet pages;
     gsMarkPages(pages, base, bw, psm, x + 1u, y + 1u);
     m_impl->finishBlockWrite();
@@ -4281,6 +4493,7 @@ void SdlGpuBackend::WriteVram(uint32_t psm, uint32_t base, uint32_t bw,
 
 void SdlGpuBackend::SnapshotVram(std::vector<uint8_t> &out) const {
     std::lock_guard lock(m_impl->mutex);
+    m_impl->repeat.valid = false;
     m_impl->settleAll();
     m_impl->vram.settleAll();
     out.assign(m_impl->vram.data(), m_impl->vram.data() + m_impl->vram.size());
@@ -4288,6 +4501,7 @@ void SdlGpuBackend::SnapshotVram(std::vector<uint8_t> &out) const {
 
 GSTransferSnapshot SdlGpuBackend::GetTransferSnapshot() const {
     std::lock_guard lock(m_impl->mutex);
+    m_impl->repeat.valid = false;
     if (!m_impl->transfer)
         return {};
     return m_impl->transfer->snapshot();
@@ -4301,6 +4515,7 @@ void SdlGpuBackend::setCompletedRenderCounter(CompletedRenderCounter counter) {
 
 void SdlGpuBackend::setResolutionPercent(uint32_t percent) {
     std::lock_guard lock(m_impl->mutex);
+    m_impl->repeat.valid = false;
     m_impl->flushDraws();
     std::string error;
     m_impl->scale = GsScale::fromPercent(percent);
@@ -4315,6 +4530,7 @@ void SdlGpuBackend::setResolutionPercent(uint32_t percent) {
 
 uint32_t SdlGpuBackend::resolutionPercent() const {
     std::lock_guard lock(m_impl->mutex);
+    m_impl->repeat.valid = false;
     return m_impl->scale.percent();
 }
 
@@ -4381,6 +4597,7 @@ void SdlGpuBackend::requestCapture(bool withOverlay, SdlGpuCaptureCallback done)
 bool SdlGpuBackend::openWindow(const char *title, uint32_t width, uint32_t height,
                                std::string &error) {
     std::lock_guard lock(m_impl->mutex);
+    m_impl->repeat.valid = false;
     if (!m_impl->device.valid()) {
         error = "SDL GPU device is not available";
         return false;
@@ -4429,6 +4646,7 @@ bool SdlGpuBackend::openWindow(const char *title, uint32_t width, uint32_t heigh
 
 bool SdlGpuBackend::hasWindow() const {
     std::lock_guard lock(m_impl->mutex);
+    m_impl->repeat.valid = false;
     return m_impl->window != nullptr;
 }
 
@@ -4446,11 +4664,13 @@ void SdlGpuBackend::hostPadState(uint32_t &held, uint32_t &pressed, uint32_t &st
 
 bool SdlGpuBackend::deviceReady() const {
     std::lock_guard lock(m_impl->mutex);
+    m_impl->repeat.valid = false;
     return m_impl->device.valid();
 }
 
 std::string SdlGpuBackend::driverName() const {
     std::lock_guard lock(m_impl->mutex);
+    m_impl->repeat.valid = false;
     return m_impl->device.driverName();
 }
 
@@ -4461,6 +4681,7 @@ std::string SdlGpuBackend::videoDriverName() const {
 
 std::string SdlGpuBackend::lastError() const {
     std::lock_guard lock(m_impl->mutex);
+    m_impl->repeat.valid = false;
     return m_impl->lastError;
 }
 
@@ -4501,6 +4722,7 @@ SdlGpuStats SdlGpuBackend::stats() const {
 
 void SdlGpuBackend::resetStats() {
     std::lock_guard lock(m_impl->mutex);
+    m_impl->repeat.valid = false;
     m_impl->stats = {};
     if (m_impl->targets)
         m_impl->targets->resetStats();

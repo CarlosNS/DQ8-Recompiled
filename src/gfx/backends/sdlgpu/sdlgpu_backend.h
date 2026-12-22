@@ -6,6 +6,7 @@
 #pragma once
 
 #include "runtime/gs/gs_backend.h"
+#include "runtime/gs/gs_run_backend.h"
 #include "gfx/backends/sdlgpu/sdlgpu_window.h"
 
 #include <cstdint>
@@ -113,7 +114,7 @@ struct SdlGpuStats {
     }
 };
 
-class SdlGpuBackend final : public GSRasterBackend {
+class SdlGpuBackend final : public GSRasterBackend, public GSRunBackend {
 public:
     SdlGpuBackend();
     ~SdlGpuBackend() override;
@@ -126,6 +127,7 @@ public:
 
     void Submit(const GSPrimitiveBatch &batch) override;
     void SubmitMany(const GSPrimitiveBatch *const *batches, size_t count) override;
+    void SubmitRun(const GSDrawState &state, const GSRunPrimitive *primitives, size_t count) override;
     void BeginTransfer(const GSTransferCommand &command) override;
     void UploadImage(const uint8_t *data, uint32_t sizeBytes) override;
 

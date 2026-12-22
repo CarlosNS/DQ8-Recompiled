@@ -53,15 +53,11 @@ struct GsGpuVertex {
     float q = 1.0f;
     float s = 0.0f;
     float t = 0.0f;
-    float r = 0.0f;
-    float g = 0.0f;
-    float b = 0.0f;
-    float a = 0.0f;
-    float fog = 1.0f;
-    float pad = 0.0f;
+    uint8_t r = 0u, g = 0u, b = 0u, a = 0u;       // of 255
+    uint8_t fog = 255u, unused[3] = {0u, 0u, 0u};   // of 255
 };
+static_assert(sizeof(GsGpuVertex) == 32u, "vertex layout must match gs_draw.vert");
 
-static_assert(sizeof(GsGpuVertex) == 48u, "vertex layout must match gs_draw.vert");
 
 // Uniform blocks, laid out to match the two shaders.
 struct GsVertexUniforms {

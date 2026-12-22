@@ -1173,8 +1173,8 @@ SDL_GPUGraphicsPipeline *SdlGpuDevice::pipeline(const GsPipelineKey &key, std::s
         {0u, 0u, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2, offsetof(GsGpuVertex, x)},
         {1u, 0u, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2, offsetof(GsGpuVertex, z)},
         {2u, 0u, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2, offsetof(GsGpuVertex, s)},
-        {3u, 0u, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, offsetof(GsGpuVertex, r)},
-        {4u, 0u, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT, offsetof(GsGpuVertex, fog)},
+        {3u, 0u, SDL_GPU_VERTEXELEMENTFORMAT_UBYTE4_NORM, offsetof(GsGpuVertex, r)},
+        {4u, 0u, SDL_GPU_VERTEXELEMENTFORMAT_UBYTE4_NORM, offsetof(GsGpuVertex, fog)},
     }};
     const SDL_GPUVertexBufferDescription bufferDescription{
         0u, sizeof(GsGpuVertex), SDL_GPU_VERTEXINPUTRATE_VERTEX, 0u};

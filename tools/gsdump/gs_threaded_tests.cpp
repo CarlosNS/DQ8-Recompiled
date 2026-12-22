@@ -1,5 +1,6 @@
 #include "runtime/gs/gs_threaded_backend.h"
 #include "runtime/gs/gs_frontend.h"
+#include "runtime/gs/gs_run_backend.h"
 #include "runtime/ps2_memory.h"
 
 #include <atomic>
@@ -425,12 +426,71 @@ void frontendEnqueueSnapshot()
 }
 } // namespace
 
+// A backend that takes runs gets the same primitives in the same order, those
+// with the same state and rounding together.
+class RunProbe final : public Probe, public GSRunBackend
+{
+public:
+    using Probe::Probe;
+    void SubmitRun(const GSDrawState &state, const GSRunPrimitive *primitives, size_t count) override
+    {
+        runs.push_back(count);
+        for (size_t i = 0; i < count; ++i) {
+            GSPrimitiveBatch batch;
+            batch.state = state;
+            batch.vertices = primitives[i].vertices;
+            batch.vertexCount = primitives[i].vertexCount;
+            Submit(batch);
+            order.push_back(batch.vertices[1].u * 16u + batch.state.fogR);
+        }
+    }
+    std::vector<size_t> runs;
+    std::vector<uint32_t> order;
+};
+
+void primitiveRuns()
+{
+    Record record;
+    Gate gate;
+    record.drawGate = &gate; // everything waits staged behind the first run
+    auto target = std::make_unique<RunProbe>(record);
+    RunProbe &probe = *target;
+    GSThreadedBackend backend(std::move(target));
+    std::vector<uint32_t> expected;
+    GSPrimitiveBatch draw{};
+    auto put = [&](uint16_t number, uint8_t state) {
+        draw.vertices[1].u = number;
+        draw.state.fogR = state;
+        backend.Submit(draw);
+        expected.push_back(number * 16u + state);
+    };
+    put(0, 0);
+    backend.Flush();
+    gate.wait();
+    for (uint16_t i = 1; i < 11; ++i) put(i, 1);
+    put(11, 2);
+    const int previous = std::fegetround();
+    std::fesetround(FE_TOWARDZERO);
+    put(12, 2);
+    std::fesetround(previous);
+    backend.TextureFlush();
+    for (uint16_t i = 13; i < 2000; ++i) put(i, 3); // many times the publishing limit
+    gate.release();
+    backend.Sync(GSSyncReason::Finish);
+    require(probe.order == expected, "runs changed the primitives or their order");
+    require(record.rounding.size() == 2000 && record.rounding[12] == FE_TOWARDZERO &&
+                record.rounding[11] == previous && record.rounding[13] == previous, "runs changed the rounding");
+    require(probe.runs.size() > 4 && probe.runs.size() < 200 && probe.runs[1] == 10 && probe.runs[2] == 1 &&
+                probe.runs[3] == 1, "runs are not grouped by state and rounding");
+}
+
 int main()
 {
     try
     {
         orderedOwnership();
         boundedQueue();
+        primitiveRuns();
         presentationBarrier();
         shutdownAndFailure();
         orderedPresentationTicket();
