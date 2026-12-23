@@ -243,12 +243,14 @@ private:
         uint32_t base = 0u, bufferWidth = 0u, psm = 0u, width = 0u, height = 0u;
         GsPageSet pages;
         uint64_t texels = 0u; // as readTexels names them
+        bool whole = true;    // false: only the first rows are left, and `texels` is of all it was
     };
     // The name of a texture that is exactly what one write left, also when the
     // game sent it as 32-bit pixels of the same pages: DQ8 does so with most
     // of its T8 and T4 textures.
     std::optional<uint64_t> findName(const GsTextureKey &key) const;
     static uint32_t rowsOf(const UploadName &name, const GsTextureKey &key);
+    static bool keepRowsAbove(UploadName &name, const GsPageSet &written);
 
     bool build(const GsTextureKey &key, Entry &entry, std::string &error);
     bool resolveSource(const GsTextureKey &key, const GsRegion &region, std::string &error);

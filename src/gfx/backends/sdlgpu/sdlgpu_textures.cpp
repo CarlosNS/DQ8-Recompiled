@@ -343,10 +343,45 @@ void GsTextureCache::invalidate(const GsPageSet &pages, InvalidationSource sourc
     const auto overwritten = [&](const UploadName &name) {
         return (gsByteLanes(name.psm) & lanes) != 0u && (name.pages & pages).any();
     };
-    if (std::erase_if(m_names, overwritten) != 0u)
+    bool changed = false;
+    std::erase_if(m_names, [&](UploadName &name) {
+        if (!overwritten(name))
+            return false;
+        changed = true;
+        return !keepRowsAbove(name, pages);
+    });
+    if (changed)
         ++m_namesSerial;
     if (m_arrivingNamed && overwritten(m_arriving))
         ++m_arrivingInvalidations;
+}
+
+// Something was written to these pages. DQ8 lays textures over the end of
+// others: the town's signs come as 320 rows, and the next one lands on the last
+// 64. The rows of whole pages above are still there and still all it sent.
+bool GsTextureCache::keepRowsAbove(UploadName &name, const GsPageSet &written) {
+    const GsPageExtent page = gsPageExtent(name.psm);
+    if ((name.base & 31u) != 0u || !page.valid())
+        return false;
+    const uint32_t rowPages = name.bufferWidth * 64u / page.width;
+    if (rowPages == 0u || name.width > rowPages * page.width)
+        return false;
+    const auto touched = [&](uint32_t row) {
+        for (uint32_t column = 0u; column < rowPages; ++column)
+            if (written.test((name.base / 32u + row * rowPages + column) % kGsPageCount))
+                return true;
+        return false;
+    };
+    uint32_t rows = 0u;
+    while (rows * page.height < name.height && !touched(rows))
+        ++rows;
+    if (rows == 0u)
+        return false;
+    name.height = std::min(name.height, rows * page.height);
+    name.pages.reset();
+    gsMarkPages(name.pages, name.base, name.bufferWidth, name.psm, name.width, name.height);
+    name.whole = false;
+    return true;
 }
 
 void GsTextureCache::nameUpload(const GSTransferCommand &command, const GSTransferSnapshot &before,
@@ -440,7 +475,7 @@ uint32_t GsTextureCache::rowsOf(const UploadName &name, const GsTextureKey &key)
 
 std::optional<uint64_t> GsTextureCache::findName(const GsTextureKey &key) const {
     for (const UploadName &name : m_names) {
-        if (rowsOf(name, key) != key.rows)
+        if (!name.whole || rowsOf(name, key) != key.rows)
             continue;
         // Sent under another format it gets a name of its own: the same
         // texels sent as T8 would be called something else.

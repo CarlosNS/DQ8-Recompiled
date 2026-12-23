@@ -929,6 +929,12 @@ struct SdlGpuBackend::Impl {
         transfer->upload(data, sizeBytes);
         patchingHostWrite = false;
         targets->patchHostBlocks(pages, covered, psm, dbp, dbw, written);
+        if (textures) {
+            GSTransferSnapshot before, after;
+            before.direction = after.direction = 0u;
+            before.totalPixels = after.totalPixels = after.copiedPixels = written.width() * written.height();
+            textures->nameUpload(transferCommand, before, after, data, sizeBytes, nullptr);
+        }
         blockPayload.clear();
     }
 
