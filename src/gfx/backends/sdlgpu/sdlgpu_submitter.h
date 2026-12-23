@@ -29,6 +29,7 @@ struct GpuSubmissionTimes {
     std::atomic<uint64_t> textureBytes{0u}, vertexBytes{0u}; // nor these: sent through them
     std::atomic<uint64_t> submissions{0u}, shown{0u}; // pictures in the window
     std::atomic<uint64_t> pictures{0u}; // the renderer, waiting for a picture to be shown
+    std::atomic<uint64_t> acquiring{0u}, showing{0u}; // the window thread: for a place to show it, and in all
 };
 GpuSubmissionTimes &gpuSubmissionTimes();
 

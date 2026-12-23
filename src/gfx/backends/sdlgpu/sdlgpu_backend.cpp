@@ -68,6 +68,10 @@ extern std::atomic<uint32_t> g_mpegGetPictureThreadId;
 namespace dq8::gfx {
 
 namespace {
+uint64_t nanosSince(std::chrono::steady_clock::time_point start) {
+    const auto spent = std::chrono::steady_clock::now() - start;
+    return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(spent).count());
+}
 
 // DQ8_GFX_SCREENSHOT_DIR makes the runtime latch CPU-composed pixels, so the
 // paths that would skip or discard that compose have to stand down.
@@ -3767,11 +3771,13 @@ struct SdlGpuBackend::Impl {
         SDL_GPUTexture *swapchain = nullptr;
         uint32_t swapchainWidth = 0u;
         uint32_t swapchainHeight = 0u;
+        const auto start = std::chrono::steady_clock::now();
         if (!SDL_WaitAndAcquireGPUSwapchainTexture(commands, window, &swapchain,
                                                    &swapchainWidth, &swapchainHeight)) {
             SDL_CancelGPUCommandBuffer(commands);
             return fail("SDL_WaitAndAcquireGPUSwapchainTexture: ");
         }
+        gpuSubmissionTimes().acquiring.fetch_add(nanosSince(start), std::memory_order_relaxed);
         // Also when minimised, so an idle overlay does not retry every pump.
         lastShown = std::chrono::steady_clock::now();
         if (!swapchain || swapchainWidth == 0u || swapchainHeight == 0u) {
@@ -4685,9 +4691,11 @@ PresentationFrame SdlGpuBackend::DisplayPreparedPresentation(const GSPresentatio
         if (!m_impl->device.submitter().wait(slot.prepared))
             throw std::runtime_error(std::string("SDL_WaitForGPUFences(snapshot): ") + SDL_GetError());
         std::string error;
+        const auto start = std::chrono::steady_clock::now();
         if (!m_impl->showInWindow(&slot, error))
             throw std::runtime_error(error);
         gpuSubmissionTimes().shown.fetch_add(1u, std::memory_order_relaxed);
+        gpuSubmissionTimes().showing.fetch_add(nanosSince(start), std::memory_order_relaxed);
         m_impl->lastDisplayedSlot = prepared->slot;
         m_impl->lastGameFrame = m_impl->lastShown;
         m_impl->updatePerformanceTitle(prepared->gsActive);

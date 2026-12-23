@@ -21,6 +21,7 @@
 #include <unistd.h>
 
 #include "ps2_runtime.h"
+#include "runtime/gs/gs_frame_stats.h"
 #include "ThreadPlacement.h"
 #include "disc_extract.h"
 #include "effects.h"
@@ -756,26 +757,34 @@ int main(int argc, char **argv)
     // DQ8_PERF_LOG / DQ8_PROFILE / DQ8_EXIT_AFTER (benchmark runs).
 #if defined(DQ8_HAS_SDLGPU)
     if (sdlWindowBackend)
-        dq8::perf::setExtraReport([last = std::array<uint64_t, 11>{}](double seconds) mutable {
+        dq8::perf::setExtraReport([last = std::array<uint64_t, 13>{}, lastPictures = GSPictureStats{}](double seconds) mutable {
             const auto &times = dq8::gfx::gpuSubmissionTimes();
-            const std::array<uint64_t, 11> now{times.full.load(), times.fences.load(), times.recording.load(),
+            const std::array<uint64_t, 13> now{times.full.load(), times.fences.load(), times.recording.load(),
                                               times.gpu.load(), times.submitting.load(), times.pictures.load(),
                                               times.room.load(), times.textureBytes.load(),
-                                               times.vertexBytes.load(), times.submissions.load(),
-                                               times.shown.load()};
-            std::array<double, 11> percent{};
+                                              times.vertexBytes.load(), times.submissions.load(),
+                                              times.shown.load(), times.acquiring.load(),
+                                              times.showing.load()};
+            std::array<double, 13> percent{};
             for (size_t i = 0; i < now.size(); ++i)
                 percent[i] = double(now[i] - last[i]) / (1e7 * seconds);
             last = now;
-            char line[400];
+            const GSPictureStats pictures = gsPictureStats();
+            const uint64_t shown = std::max<uint64_t>(pictures.shown - lastPictures.shown, 1u);
+            char line[600];
             std::snprintf(line, sizeof(line),
                           "GPU: renderer waited %.1f%% (jobs full), %.1f%% (results), %.1f%% (an upload buffer) and %.1f%% "
                           "(a free picture); submitting thread %.1f%% recording, %.1f%% waiting for the GPU, %.1f%% "
                           "submitting; %.0f MB of upload buffers, sending %.0f MB/s of textures and %.0f of vertices in "
-                          "%.0f submissions/s; %.1f pictures/s in the window",
+                          "%.0f submissions/s; %.1f pictures/s in the window, %.0f ms after their vblank; %.1f/s drawn over "
+                          "and %.1f/s left out; window thread %.1f%% waiting for a place and %.1f%% showing",
                           percent[0], percent[1], percent[6], percent[5], percent[2], percent[3], percent[4],
                           double(times.uploadBytes.load()) / (1024.0 * 1024.0), percent[7] * 1e7 / (1024.0 * 1024.0),
-                          percent[8] * 1e7 / (1024.0 * 1024.0), percent[9] * 1e7, percent[10] * 1e7);
+                          percent[8] * 1e7 / (1024.0 * 1024.0), percent[9] * 1e7, percent[10] * 1e7,
+                          double(pictures.delayNanos - lastPictures.delayNanos) / (1e6 * double(shown)),
+                          double(pictures.merged - lastPictures.merged) / seconds,
+                          double(pictures.refused - lastPictures.refused) / seconds, percent[11], percent[12]);
+            lastPictures = pictures;
             return std::string(line);
         });
 #endif
