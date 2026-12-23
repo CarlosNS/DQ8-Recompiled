@@ -557,20 +557,27 @@ class RunProbe final : public Probe, public GSRunBackend
 {
 public:
     using Probe::Probe;
-    void SubmitRun(const GSDrawState &state, const GSRunPrimitive *primitives, size_t count) override
+    void SubmitRun(const GSDrawState &state, const GSRunPrimitives &primitives) override
     {
-        runs.push_back(count);
-        for (size_t i = 0; i < count; ++i) {
+        runs.push_back(primitives.count);
+        const uint32_t corners = primitives.corners;
+        for (size_t i = 0; i < primitives.count; ++i) {
+            const uint32_t first = primitives.firsts[i];
+            kept += i != 0 && first == primitives.firsts[i - 1] + 1 ? 1 : corners;
             GSPrimitiveBatch batch;
             batch.state = state;
-            batch.vertices = primitives[i].vertices;
-            batch.vertexCount = primitives[i].vertexCount;
+            std::copy_n(primitives.vertices + first, corners, batch.vertices.begin());
+            batch.vertexCount = static_cast<uint8_t>(corners);
             Submit(batch);
             order.push_back(batch.vertices[1].u * 16u + batch.state.fogR);
+            all.push_back(batch);
+            copies += corners;
         }
     }
     std::vector<size_t> runs;
     std::vector<uint32_t> order;
+    std::vector<GSPrimitiveBatch> all;
+    size_t copies = 0u, kept = 0u; // vertices
 };
 
 void primitiveRuns()
@@ -583,6 +590,7 @@ void primitiveRuns()
     GSThreadedBackend backend(std::move(target));
     std::vector<uint32_t> expected;
     GSPrimitiveBatch draw{};
+    draw.vertexCount = 3;
     auto put = [&](uint16_t number, uint8_t state) {
         draw.vertices[1].u = number;
         draw.state.fogR = state;
@@ -609,6 +617,72 @@ void primitiveRuns()
                 probe.runs[3] == 1, "runs are not grouped by state and rounding");
 }
 
+// What the frontend sends without its state again is what it sends whole.
+void frontendStrips()
+{
+    struct Whole final : Probe
+    {
+        using Probe::Probe;
+        void Submit(const GSPrimitiveBatch &batch) override { all.push_back(batch); }
+        std::vector<GSPrimitiveBatch> all;
+    };
+    Record record, wholeRecord;
+    Gate gate;
+    record.drawGate = &gate;
+    auto target = std::make_unique<RunProbe>(record);
+    RunProbe &probe = *target;
+    auto whole = std::make_unique<Whole>(wholeRecord);
+    Whole &expected = *whole;
+    std::vector<uint8_t> vram(4u * 1024u * 1024u);
+    GSRegisters registers{};
+    GS shared, plain;
+    shared.init(vram.data(), static_cast<uint32_t>(vram.size()), &registers);
+    plain.init(vram.data(), static_cast<uint32_t>(vram.size()), &registers);
+    shared.setRasterBackend(std::make_unique<GSThreadedBackend>(std::move(target)));
+    plain.setRasterBackend(std::move(whole));
+    const auto write = [&](uint8_t reg, uint64_t value) {
+        shared.writeRegister(reg, value);
+        plain.writeRegister(reg, value);
+    };
+    uint64_t number = 0u;
+    const auto vertices = [&](unsigned count, unsigned hidden = ~0u) {
+        for (unsigned i = 0u; i < count; ++i, ++number) {
+            write(GS_REG_RGBAQ, number * 0x01030507u);
+            write(GS_REG_UV, number);
+            write(i == hidden ? GS_REG_XYZ3 : GS_REG_XYZ2, (number * 0x00110013u) | (number << 32u));
+        }
+    };
+    for (unsigned type = GS_PRIM_POINT; type <= GS_PRIM_SPRITE; ++type) {
+        write(GS_REG_PRIM, type);
+        vertices(9u);
+        vertices(9u, 4u);            // one that draws nothing
+        write(GS_REG_TEXFLUSH, 0u);  // something in between
+        vertices(5u);
+        write(GS_REG_ALPHA_1, type); // another state in the middle of it
+        vertices(5u);
+        write(GS_REG_PRIM, type);    // from the start again, with the same state
+        vertices(5u);
+    }
+    write(GS_REG_PRIM, GS_PRIM_TRISTRIP);
+    vertices(5000u); // more than one lot
+    gate.release();
+    write(GS_REG_FINISH, 0u);
+    require(probe.all.size() == expected.all.size(), "the frontend's short way lost primitives");
+    for (size_t i = 0u; i < probe.all.size(); ++i) {
+        const GSPrimitiveBatch &a = probe.all[i], &b = expected.all[i];
+        require(a.vertexCount == b.vertexCount && a.state.prim.type == b.state.prim.type &&
+                    a.state.context.alpha == b.state.context.alpha,
+                "the frontend's short way changed the state");
+        for (uint32_t v = 0u; v < a.vertexCount; ++v) {
+            const GSVertex &p = a.vertices[v], &q = b.vertices[v];
+            require(p.x == q.x && p.y == q.y && p.z == q.z && p.r == q.r && p.g == q.g && p.b == q.b && p.a == q.a &&
+                        p.u == q.u && p.v == q.v,
+                    "the frontend's short way changed the vertices");
+        }
+    }
+    require(probe.kept * 2u < probe.copies, "the triangles of a strip do not share vertices");
+}
+
 int main()
 {
     try
@@ -618,6 +692,7 @@ int main()
         keptUpload();
     boundedQueue();
         primitiveRuns();
+        frontendStrips();
         presentationBarrier();
         shutdownAndFailure();
         orderedPresentationTicket();

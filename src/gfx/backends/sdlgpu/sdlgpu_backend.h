@@ -130,7 +130,7 @@ public:
 
     void Submit(const GSPrimitiveBatch &batch) override;
     void SubmitMany(const GSPrimitiveBatch *const *batches, size_t count) override;
-    void SubmitRun(const GSDrawState &state, const GSRunPrimitive *primitives, size_t count) override;
+    void SubmitRun(const GSDrawState &state, const GSRunPrimitives &primitives) override;
     void BeginTransfer(const GSTransferCommand &command) override;
     void UploadImage(const uint8_t *data, uint32_t sizeBytes) override;
     void UploadImageOwned(std::vector<uint8_t> &bytes) override;

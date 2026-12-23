@@ -27,6 +27,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -244,7 +245,13 @@ struct DrawBatch {
     }
 };
 
-// `Primitive` is a GSPrimitiveBatch or a GSRunPrimitive.
+// One of a run, where it is.
+struct RunPrimitive {
+    std::span<const GSVertex> vertices;
+    uint8_t vertexCount;
+};
+
+// `Primitive` is a GSPrimitiveBatch or a RunPrimitive.
 template <typename Primitive>
 GsRegion primitiveBounds(const Primitive &batch, const GSContext &context) {
     const GsRegion scissor{context.scissor.x0, context.scissor.y0,
@@ -2180,6 +2187,7 @@ struct SdlGpuBackend::Impl {
     struct Repeat {
         bool valid = false;
         bool pair = false; // colour and alpha batches, see alphaPass
+        bool converted = false; // the last triangle went this way and is the end of `vertices`
         GSDrawState state{};
         GsPageSet sourcePages{};
         uint32_t neededWidth = 0u, neededHeight = 0u;
@@ -2226,6 +2234,7 @@ struct SdlGpuBackend::Impl {
         if (repeat.pending == pendingTargets.size())
             return;
         repeat.pair = pair;
+        repeat.converted = false;
         std::memcpy(&repeat.state, &state, sizeof(state));
         repeat.neededWidth = neededWidth;
         repeat.neededHeight = neededHeight;
@@ -2249,9 +2258,10 @@ struct SdlGpuBackend::Impl {
     }
 
     // One more triangle with repeat.state. False, with nothing done, if it
-    // has to go the long way after all.
+    // has to go the long way after all. `goesOn`: its first two vertices are
+    // the last two of the primitive before.
     template <typename Primitive>
-    bool submitRepeat(const Primitive &triangle) {
+    bool submitRepeat(const Primitive &triangle, bool goesOn = false) {
         if (!repeat.valid || triangle.vertexCount != repeat.corners)
             return false;
         const GSContext &context = repeat.state.context;
@@ -2259,6 +2269,7 @@ struct SdlGpuBackend::Impl {
         if (written.empty()) {
             ++stats.primitivesSubmitted;
             ++primitivesSubmitted;
+            repeat.converted = false;
             return true;
         }
         if (neededEnd(context.scissor.x1 + 1u, written.x1) != repeat.neededWidth ||
@@ -2289,8 +2300,16 @@ struct SdlGpuBackend::Impl {
         } else {
             const size_t at = vertices.size();
             vertices.resize(at + 3u);
-            for (size_t i = 0u; i < 3u; ++i)
-                vertices[at + i] = convert(triangle.vertices[i]);
+            GsGpuVertex *const out = vertices.data() + at;
+            if (goesOn && repeat.converted) {
+                out[0] = out[-2];
+                out[1] = out[-1];
+            } else {
+                out[0] = convert(triangle.vertices[0]);
+                out[1] = convert(triangle.vertices[1]);
+            }
+            out[2] = convert(triangle.vertices[2]);
+            repeat.converted = true;
         }
 
         DrawBatch &last = batches.back();
@@ -2324,14 +2343,18 @@ struct SdlGpuBackend::Impl {
         return true;
     }
 
-    void submitRun(const GSDrawState &state, const GSRunPrimitive *primitives, size_t count) {
+    void submitRun(const GSDrawState &state, const GSRunPrimitives &primitives) {
         bool known = repeats(state);
         bool copied = false;
-        for (size_t i = 0u; i < count; ++i) {
-            if (known && submitRepeat(primitives[i]))
+        const GSVertex *const all = primitives.vertices;
+        const uint32_t corners = primitives.corners;
+        for (size_t i = 0u; i < primitives.count; ++i) {
+            const uint32_t first = primitives.firsts[i];
+            const bool goesOn = i != 0u && corners == 3u && first == primitives.firsts[i - 1u] + 1u;
+            if (known && submitRepeat(RunPrimitive{{all + first, corners}, static_cast<uint8_t>(corners)}, goesOn))
                 continue;
-            runBatch.vertices = primitives[i].vertices;
-            runBatch.vertexCount = primitives[i].vertexCount;
+            std::copy_n(all + first, corners, runBatch.vertices.begin());
+            runBatch.vertexCount = static_cast<uint8_t>(corners);
             if (!std::exchange(copied, true))
                 std::memcpy(&runBatch.state, &state, sizeof(state));
             submitWhole(runBatch);
@@ -4774,10 +4797,10 @@ void SdlGpuBackend::SubmitMany(const GSPrimitiveBatch *const *batches, size_t co
         m_impl->submit(*batches[i]);
 }
 
-void SdlGpuBackend::SubmitRun(const GSDrawState &state, const GSRunPrimitive *primitives, size_t count) {
+void SdlGpuBackend::SubmitRun(const GSDrawState &state, const GSRunPrimitives &primitives) {
     std::lock_guard lock(m_impl->mutex);
     Impl::ScopedTimer timer(m_impl->backendNanos);
-    m_impl->submitRun(state, primitives, count);
+    m_impl->submitRun(state, primitives);
 }
 
 void SdlGpuBackend::BeginTransfer(const GSTransferCommand &command) {
