@@ -145,6 +145,9 @@ if(DQ8_GFX_SDL_TARGET)
     dq8_add_shader(dq8_gfx_sdlgpu
         SOURCE "${CMAKE_CURRENT_LIST_DIR}/backends/sdlgpu/shaders/gs_present_sharp.frag"
         STAGE frag SYMBOL kGsPresentSharpSpirv)
+    dq8_add_shader(dq8_gfx_sdlgpu
+        SOURCE "${CMAKE_CURRENT_LIST_DIR}/backends/sdlgpu/shaders/gs_present_plain.frag"
+        STAGE frag SYMBOL kGsPresentPlainSpirv)
     dq8_add_shader(dq8_gfx_sdlgpu MSL_DECORATION_BINDING
         SOURCE "${CMAKE_CURRENT_LIST_DIR}/backends/sdlgpu/shaders/gs_index8.frag"
         STAGE frag SYMBOL kGsIndex8FragSpirv)

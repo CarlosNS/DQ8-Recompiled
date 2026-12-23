@@ -118,6 +118,15 @@ public:
         info.texture = target;
         info.load_op = SDL_GPU_LOADOP_LOAD;
         info.store_op = SDL_GPU_STOREOP_STORE;
+#ifdef SDL_DQ8_GPU_EXTENSIONS
+        // The frame rate alone: a small GPU need not read and write the rest of
+        // the screen again for it.
+        if (!m_menu->visible()) {
+            const SDL_Rect corner{0, 0, static_cast<int>(std::min(m_fpsBox.x, m_size.x)),
+                                  static_cast<int>(std::min(m_fpsBox.y, m_size.y))};
+            SDL_DQ8_SetNextRenderArea(commands, &corner);
+        }
+#endif
         if (SDL_GPURenderPass *pass = SDL_BeginGPURenderPass(commands, &info, 1u, nullptr)) {
             ImGui_ImplSDLGPU3_RenderDrawData(data, commands, pass);
             SDL_EndGPURenderPass(pass);
@@ -215,6 +224,7 @@ private:
         }
         const float size = std::max(20.0f, m_size.y / 24.0f);
         fill({4.0f, 4.0f, textWidth(m_fpsText, size) + 12.0f, size + 8.0f}, 0.0f, MenuColor{0, 0, 0, 160});
+        m_fpsBox = ImVec2(textWidth(m_fpsText, size) + 20.0f, size + 16.0f);
         text(m_fpsText, 10.0f, 8.0f, size, MenuColor{253, 249, 0, 255});
     }
 
@@ -232,6 +242,7 @@ private:
     std::chrono::steady_clock::time_point m_fpsSince = std::chrono::steady_clock::now();
     uint64_t m_fpsFrames = 0u, m_fpsVsyncs = 0u;
     char m_fpsText[48] = "-- fps";
+    ImVec2 m_fpsBox{0.0f, 0.0f}; // what it takes of the corner
 };
 
 } // namespace

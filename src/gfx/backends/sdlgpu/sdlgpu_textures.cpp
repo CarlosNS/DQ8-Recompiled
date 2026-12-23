@@ -594,11 +594,13 @@ SDL_GPUTexture *GsTextureCache::acquire(const GSDrawState &state, uint64_t queue
     Entry &entry = found->second;
     if (entry.content) {
         entry.content->usedFrame = m_frame;
+        m_acquiredAlpha = entry.content->alpha;
         return entry.content->texture;
     }
     entry.ownFrame = m_frame;
     entry.ownSerial = m_device.serial();
     entry.ownQueue = queue;
+    m_acquiredAlpha = entry.ownAlpha;
     return entry.own;
 }
 
@@ -740,6 +742,39 @@ std::optional<uint64_t> GsTextureCache::nameBlocks(const GsTextureKey &key) {
     return partOf(key, hashEnd(hash, m_vram.data(), size_t(key.width) * key.rows / 16u * 16u));
 }
 
+GsAlphaRange GsTextureCache::expandedAlpha(const GsTextureKey &key) const {
+    const auto rangeOf = [](const uint32_t *colors, size_t count) {
+        uint32_t least = 0xffffffffu, most = 0u;
+        for (size_t i = 0u; i < count; ++i) {
+            least = std::min(least, colors[i]);
+            most = std::max(most, colors[i]);
+        }
+        return GsAlphaRange{static_cast<uint8_t>(least >> 24u), static_cast<uint8_t>(most >> 24u)};
+    };
+    const uint32_t psm = key.psm & 0x3fu;
+    if (m_raw.empty())
+        return {};
+    if (gsIsIndexedPsm(key.psm)) {
+        const GsAlphaRange all = rangeOf(m_clutRgba.data(), m_clutRgba.size());
+        if (all.least == all.most)
+            return all;
+        // Palettes often hold colours that no texel has.
+        std::array<uint8_t, 256> used{};
+        for (const uint8_t index : m_raw)
+            used[index] = 1u;
+        GsAlphaRange range{255u, 0u};
+        for (size_t i = 0u; i < m_clutRgba.size(); ++i) {
+            const uint8_t alpha = static_cast<uint8_t>(m_clutRgba[i] >> 24u);
+            if (used[i] != 0u)
+                range.merge({alpha, alpha});
+        }
+        return range;
+    }
+    if (psm == GS_PSM_CT32 || psm == GS_PSM_Z32)
+        return rangeOf(reinterpret_cast<const uint32_t *>(m_raw.data()), m_raw.size() / 4u);
+    return {};
+}
+
 // Expands the texels readTexels left in m_raw to RGBA8 at `out`.
 void GsTextureCache::expand(const GsTextureKey &key, uint8_t *out) {
     if (gsIsIndexedPsm(key.psm)) {
@@ -812,6 +847,7 @@ bool GsTextureCache::uploadRegion(const GsTextureKey &key, SDL_GPUTexture *textu
     }
     expand(key, staging.data);
     m_device.endStaging(staging);
+    m_expandedAlpha = expandedAlpha(key);
 
     GpuCommands *copy = early ? m_device.earlyUploads() : gpu::BeginCopyPass(m_device.commands());
     SDL_GPUTextureTransferInfo source{};
@@ -981,6 +1017,7 @@ bool GsTextureCache::expandFromTarget(const GsTextureKey &key, Entry &entry, GsR
                                  key.height, rect, pages, error))
         return false;
     setContent(entry, nullptr);
+    entry.ownAlpha = {};
     ++m_stats.expandedFromTargets;
     handled = true;
     checkAgainstCpu(key, entry, region);
@@ -1099,6 +1136,7 @@ bool GsTextureCache::share(const GsTextureKey &key, Entry &entry, bool &settled,
                 return false;
             }
             content.bytes = static_cast<uint64_t>(key.width) * key.height * 4u;
+            content.alpha = m_expandedAlpha;
             found = m_contents.emplace(shown, content).first;
         }
         setContent(entry, &found->second);
@@ -1145,6 +1183,10 @@ bool GsTextureCache::update(const GsTextureKey &key, Entry &entry, std::string &
     }
     if (!uploadRegion(key, entry.own, region, entry.ownSerial != m_device.serial(), error))
         return false;
+    if (region == whole)
+        entry.ownAlpha = m_expandedAlpha;
+    else
+        entry.ownAlpha.merge(m_expandedAlpha);
     setContent(entry, nullptr);
     entry.clutUploadPending = false;
     entry.dirty.clear();

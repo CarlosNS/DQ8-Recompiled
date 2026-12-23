@@ -17,6 +17,7 @@
 
 #include <SDL3/SDL_gpu.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <array>
 #include <optional>
@@ -78,6 +79,16 @@ struct GsTextureContentKeyHash {
     size_t operator()(const GsTextureContentKey &key) const;
 };
 
+// The least and most alpha among some texels, 0 to 255.
+struct GsAlphaRange {
+    uint8_t least = 0u, most = 255u;
+
+    void merge(const GsAlphaRange &other) {
+        least = std::min(least, other.least);
+        most = std::max(most, other.most);
+    }
+};
+
 struct GsTextureCacheStats {
     uint64_t lookups = 0u;
     uint64_t hits = 0u;
@@ -125,6 +136,8 @@ public:
     // it from local memory on a miss. Null on failure, with `error` filled.
     // `queue`: the caller's queue of draws the texture is for.
     SDL_GPUTexture *acquire(const GSDrawState &state, uint64_t queue, std::string &error);
+    // Of the texture acquire gave last.
+    GsAlphaRange acquiredAlpha() const { return m_acquiredAlpha; }
 
     // True when acquiring this texture would change one that draws in the
     // given queue already hold. Reads local memory: no queued draw may still
@@ -180,6 +193,7 @@ private:
     struct Content {
         SDL_GPUTexture *texture = nullptr;
         uint64_t bytes = 0u;
+        GsAlphaRange alpha;
         uint32_t users = 0u; // entries showing it
         uint64_t usedFrame = 0u;
     };
@@ -188,6 +202,7 @@ private:
         // The texture shown: `content` when set, else `own`, which only this
         // entry uses and which is changed in place.
         SDL_GPUTexture *own = nullptr;
+        GsAlphaRange ownAlpha;
         Content *content = nullptr;
         // Texture pages and palette pages apart, because what a write to each
         // one means is different: a texel write changes what the texture
@@ -264,6 +279,8 @@ private:
     // lie in memory: far cheaper than reading its texels in their order.
     std::optional<uint64_t> nameBlocks(const GsTextureKey &key);
     void expand(const GsTextureKey &key, uint8_t *out);
+    // Of the texels expand() makes of m_raw; the palette is built.
+    GsAlphaRange expandedAlpha(const GsTextureKey &key) const;
     bool uploadRegion(const GsTextureKey &key, SDL_GPUTexture *texture, const GsRegion &region, bool early,
                       std::string &error);
     void markSourcePages(const GsTextureKey &key, GsPageSet &pages) const;
@@ -314,6 +331,7 @@ private:
     bool m_rawWhole = false;
     std::vector<uint32_t> m_words;
     std::vector<uint32_t> m_clutRgba;
+    GsAlphaRange m_expandedAlpha, m_acquiredAlpha;
 
     GsTextureCacheStats m_stats{};
 };

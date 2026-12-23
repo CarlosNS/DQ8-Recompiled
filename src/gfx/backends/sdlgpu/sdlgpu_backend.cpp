@@ -214,6 +214,10 @@ struct DrawBatch {
     uint32_t blur = 0u;
     // Pages of the source, moved here as they are (see queuePageCopies).
     bool pageCopy = false;
+    // Of the texture. Nobody knows what is in a live target.
+    GsAlphaRange textureAlpha;
+    // Stores the alpha of the batch before it, see alphaPass.
+    bool alphaHalf = false;
 
     // Everything except the vertex range; two consecutive primitives with the
     // same answer here can share one draw call. One that needs a snapshot of
@@ -1965,6 +1969,8 @@ struct SdlGpuBackend::Impl {
                 texture = textures->acquire(state, queueSerial, textureError);
                 if (!texture && !textureError.empty())
                     setError(std::move(textureError));
+                if (texture)
+                    draw.textureAlpha = textures->acquiredAlpha();
                 fromCache = texture && !candidate && !sampled;
                 // A cached texture is exactly the GS's (a power of two each
                 // way), so a host sampler wraps and filters it like the GS.
@@ -2063,6 +2069,7 @@ struct SdlGpuBackend::Impl {
         DrawBatch alphaDraw;
         if (alphaPass) {
             alphaDraw = draw;
+            alphaDraw.alphaHalf = true;
             alphaDraw.pipeline.blendEnabled = 0u;
             alphaDraw.pipeline.colorWriteMask = SDL_GPU_COLORCOMPONENT_A;
             alphaDraw.pipeline.depthWrite = 0u;
@@ -2480,6 +2487,47 @@ struct SdlGpuBackend::Impl {
         if (!(x1 > x0) || !(y1 > y0))
             return {};
         return {uint32_t(std::ceil(x0)), uint32_t(std::ceil(y0)), uint32_t(std::ceil(x1)), uint32_t(std::ceil(y1))};
+    }
+
+    // Whether a pass starts by drawing over all of its target, so that what was
+    // there need not be read back; `depthToo`: over all of the depths as well.
+    bool drawsOverAll(const PassPlan &plan, bool &depthToo) const {
+        depthToo = plan.depth != nullptr;
+        const GsRegion whole = plan.color->wholeRegion();
+        GsRegion covered;
+        for (size_t index = plan.first; index < plan.end && !plan.others[0]; ++index) {
+            const DrawBatch &batch = batches[index];
+            const GsPipelineKey &key = batch.pipeline;
+            if (batch.vertexCount == 0u)
+                continue;
+            if (batch.blur != 0u || (batch.fragmentUniforms.control[0] & kFragFlagAte) != 0u || key.blendEnabled != 0u ||
+                key.colorWriteMask != 0xfu || (batch.depth && key.depthCompare != SDL_GPU_COMPAREOP_ALWAYS))
+                return false;
+            depthToo = depthToo && batch.depth && key.depthWrite != 0u;
+            const double factor = plan.color->scale.factor();
+            const SDL_Rect &clip = batch.scissor;
+            for (uint32_t i = 0u; i + 6u <= batch.vertexCount; i += 6u) {
+                const GsGpuVertex *v = &vertices[batch.firstVertex + i];
+                // As quad() lays out a sprite.
+                if (v[1].x != v[2].x || v[1].y != v[0].y || v[5].x != v[0].x || v[5].y != v[2].y)
+                    return false;
+                const double x0 = std::max<double>(v[0].x, clip.x / factor), x1 = std::min<double>(v[2].x, (clip.x + clip.w) / factor);
+                const double y0 = std::max<double>(v[0].y, clip.y / factor), y1 = std::min<double>(v[2].y, (clip.y + clip.h) / factor);
+                if (!(x1 > x0) || !(y1 > y0))
+                    return false;
+                const GsRegion drawn{uint32_t(std::ceil(x0)), uint32_t(std::ceil(y0)), uint32_t(std::ceil(x1)), uint32_t(std::ceil(y1))};
+                const bool beside = drawn.x0 == covered.x1 && drawn.y0 == covered.y0 && drawn.y1 == covered.y1;
+                const bool below = drawn.y0 == covered.y1 && drawn.x0 == covered.x0 && drawn.x1 == covered.x1;
+                if (!covered.empty() && !beside && !below)
+                    return false;
+                covered.merge(drawn);
+                if (covered.contains(whole)) {
+                    depthToo = depthToo && plan.depth->width == plan.color->width && plan.depth->height == plan.color->height;
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     // Fewer passes through several targets at once. DQ8 draws each character
@@ -2920,6 +2968,88 @@ struct SdlGpuBackend::Impl {
         return !surface || targets->fillFromOther(*surface, error) || setError(std::move(error));
     }
 
+    // The alpha the pixels of a batch come out with, 0..255. False: anything.
+    bool drawnAlpha(const DrawBatch &batch, float &least, float &most) const {
+        const uint32_t control = batch.fragmentUniforms.control[0], function = batch.fragmentUniforms.control[2];
+        uint8_t low = 255u, high = 0u;
+        const bool textured = (control & kFragFlagTme) != 0u;
+        const bool textureOnly = textured && (control & kFragFlagTcc) != 0u &&
+                                 (function == kTexDecal || function == kTexHighlight2);
+        if (!textureOnly) {
+            for (uint32_t i = 0u; i < batch.vertexCount; ++i) {
+                const uint8_t alpha = vertices[batch.firstVertex + i].a;
+                low = std::min(low, alpha);
+                high = std::max(high, alpha);
+            }
+        }
+        least = low;
+        most = high;
+        if (!textured || (control & kFragFlagTcc) == 0u)
+            return true;
+        const float textureLeast = batch.textureAlpha.least, textureMost = batch.textureAlpha.most;
+        if (textureOnly) {
+            least = textureLeast;
+            most = textureMost;
+        } else if (function == kTexModulate) {
+            least = std::min(least * textureLeast / 128.0f, 255.0f);
+            most = std::min(most * textureMost / 128.0f, 255.0f);
+        } else {
+            return false;
+        }
+        return true;
+    }
+
+    // Spares the GPU what the alpha of a batch makes needless: a test that
+    // always passes, a blend that leaves nothing of what was there, and the
+    // second pass over the pixels when the first can store the alpha too.
+    void simplifyBlends() {
+        static const bool off = std::getenv("DQ8_GFX_ALPHA_PASSES") != nullptr;
+        if (off || device.framebufferFetch() || !device.specialisedShaders())
+            return;
+        size_t out = 0u;
+        for (size_t i = 0u; i < batches.size(); ++i) {
+            DrawBatch &batch = batches[i];
+            const bool pair = i + 1u < batches.size() && batches[i + 1u].alphaHalf;
+            GsPipelineKey &key = batch.pipeline;
+            uint32_t *const control = batch.fragmentUniforms.control;
+            const bool tested = (control[0] & kFragFlagAte) != 0u && control[1] != kAlphaAlways;
+            // The specialised shader has none of it.
+            if (control[1] == kAlphaAlways)
+                control[0] &= ~kFragFlagAte;
+            const bool sourceAlpha = key.blendEnabled != 0u && key.sourceFactor == SDL_GPU_BLENDFACTOR_SRC_ALPHA &&
+                                     key.blendOperation == SDL_GPU_BLENDOP_ADD;
+            float least = 0.0f, most = 255.0f;
+            if (batch.blur == 0u && !batch.pageCopy && (tested || sourceAlpha) && drawnAlpha(batch, least, most)) {
+                const float reference = std::round(batch.fragmentUniforms.fog[3] * 255.0f);
+                if (tested && ((control[1] == kAlphaGEqual && least >= reference) ||
+                               (control[1] == kAlphaGreater && least >= reference + 1.0f)))
+                    control[0] &= ~kFragFlagAte;
+                if (sourceAlpha && least >= 128.0f && key.destinationFactor == SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA) {
+                    key.blendEnabled = 0u;
+                    key.sourceFactor = SDL_GPU_BLENDFACTOR_ONE;
+                    key.destinationFactor = SDL_GPU_BLENDFACTOR_ZERO;
+                    batch.fragmentUniforms.misc[0] = 1.0f;
+                    if (pair)
+                        key.colorWriteMask |= SDL_GPU_COLORCOMPONENT_A;
+                } else if (pair && sourceAlpha && most <= 128.0f) {
+                    key.blendEnabled = GsPipelineKey::kBlendStoringAlpha;
+                    key.colorWriteMask |= SDL_GPU_COLORCOMPONENT_A;
+                    batch.usesBlendConstant = true;
+                    batch.blendConstant = 128.0f / 255.0f;
+                }
+                key.shaderVariant = gsShaderVariant(batch.fragmentUniforms,
+                                                    (key.shaderVariant & GsShaderVariant::kHardwareSampling) != 0u);
+            }
+            const bool one = pair && (key.colorWriteMask & SDL_GPU_COLORCOMPONENT_A) != 0u;
+            if (out != i)
+                batches[out] = batch;
+            ++out;
+            if (one)
+                ++i;
+        }
+        batches.resize(out);
+    }
+
     bool flushDraws() {
         repeat.valid = false;
         if (batches.empty()) {
@@ -2929,6 +3059,7 @@ struct SdlGpuBackend::Impl {
         if (!device.valid())
             return setError("SDL GPU device is not available");
 
+        simplifyBlends();
         // Every target must agree with local memory before it is drawn into.
         std::string error;
         for (DrawBatch &batch : batches) {
@@ -3007,7 +3138,9 @@ struct SdlGpuBackend::Impl {
                 }
                 SDL_GPUColorTargetInfo colorInfo[GsPipelineKey::kPassAttachments]{};
                 colorInfo[0].texture = plan.color->texture;
-                colorInfo[0].load_op = redrawn ? SDL_GPU_LOADOP_DONT_CARE : SDL_GPU_LOADOP_LOAD;
+                bool depthToo = false;
+                const bool drawnOver = !redrawn && drawsOverAll(plan, depthToo);
+                colorInfo[0].load_op = redrawn ? SDL_GPU_LOADOP_DONT_CARE : drawnOver ? spareLoadOp() : SDL_GPU_LOADOP_LOAD;
                 colorInfo[0].store_op = SDL_GPU_STOREOP_STORE;
                 for (size_t k = 0u; k < plan.others.size(); ++k) {
                     colorInfo[k + 1u].texture = plan.others[k];
@@ -3017,6 +3150,7 @@ struct SdlGpuBackend::Impl {
                     if (mode && std::strcmp(mode, "marked") == 0)
                         colorInfo[k + 1u].clear_color = {1.0f, 0.0f, 1.0f, 1.0f};
                 }
+                colorInfo[0].clear_color = {1.0f, 0.0f, 1.0f, 1.0f}; // see spareLoadOp
 
                 SDL_GPUDepthStencilTargetInfo depthInfo{};
                 const bool clearsDepth = plan.depth && plan.depth->undefined;
@@ -3025,7 +3159,8 @@ struct SdlGpuBackend::Impl {
                     // A depth surface is never read back from local memory, so
                     // the first pass that touches one starts it at the far
                     // plane: GS Z counts up towards the viewer.
-                    depthInfo.load_op = clearsDepth ? SDL_GPU_LOADOP_CLEAR : SDL_GPU_LOADOP_LOAD;
+                    depthInfo.load_op = clearsDepth ? SDL_GPU_LOADOP_CLEAR
+                                        : drawnOver && depthToo ? spareLoadOp() : SDL_GPU_LOADOP_LOAD;
                     depthInfo.clear_depth = 0.0f;
                     depthInfo.store_op = SDL_GPU_STOREOP_STORE;
                     depthInfo.stencil_load_op = SDL_GPU_LOADOP_DONT_CARE;

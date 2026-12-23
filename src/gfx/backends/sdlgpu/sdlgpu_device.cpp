@@ -700,6 +700,9 @@ void SdlGpuDevice::destroy() {
     if (m_displayPipeline)
         SDL_ReleaseGPUGraphicsPipeline(m_device, m_displayPipeline);
     m_displayPipeline = nullptr;
+    if (m_copyPipeline)
+        SDL_ReleaseGPUGraphicsPipeline(m_device, m_copyPipeline);
+    m_copyPipeline = nullptr;
     if (m_sharpPipeline)
         SDL_ReleaseGPUGraphicsPipeline(m_device, m_sharpPipeline);
     m_sharpPipeline = nullptr;
@@ -1196,8 +1199,10 @@ SDL_GPUGraphicsPipeline *SdlGpuDevice::pipeline(const GsPipelineKey &key, std::s
     blend.src_color_blendfactor = static_cast<SDL_GPUBlendFactor>(key.sourceFactor);
     blend.dst_color_blendfactor = static_cast<SDL_GPUBlendFactor>(key.destinationFactor);
     blend.color_blend_op = static_cast<SDL_GPUBlendOp>(key.blendOperation);
-    // GS ALPHA blends RGB only; the source alpha is stored unchanged.
-    blend.src_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE;
+    // GS ALPHA blends RGB only; the source alpha is stored unchanged, or
+    // brought back from the factor it was made for the colours.
+    blend.src_alpha_blendfactor = key.blendEnabled == GsPipelineKey::kBlendStoringAlpha
+                                      ? SDL_GPU_BLENDFACTOR_CONSTANT_COLOR : SDL_GPU_BLENDFACTOR_ONE;
     blend.dst_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ZERO;
     blend.alpha_blend_op = SDL_GPU_BLENDOP_ADD;
     blend.color_write_mask = key.colorWriteMask;

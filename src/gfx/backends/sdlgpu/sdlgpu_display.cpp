@@ -6,6 +6,7 @@
 #include "gs_display_safe.frag.spv.h"
 #include "gs_display_solid.frag.spv.h"
 #include "gs_present.vert.spv.h"
+#include "gs_present_plain.frag.spv.h"
 #include "gs_present_sharp.frag.spv.h"
 #include "gs_reinterpret.vert.spv.h"
 #ifdef DQ8_GFX_HAS_MSL
@@ -194,24 +195,120 @@ bool SdlGpuDevice::drawDisplay(SDL_GPUTexture *circuit1, SDL_GPUTexture *circuit
                                SDL_GPUTexture *destination, uint32_t width, uint32_t height,
                                const GsDisplayUniforms &uniforms, GpuSubmissionFence &completed,
                                std::string &error) {
+    // DQ8_GFX_DISPLAY_COPY=0: the blend all the same, to compare.
+    static const bool mayCopy = [] {
+        const char *value = std::getenv("DQ8_GFX_DISPLAY_COPY");
+        return !value || std::strcmp(value, "0") != 0;
+    }();
+    SDL_Rect part{};
+    bool copies = mayCopy && circuit1 == circuit2 && (SDL_GetGPUShaderFormats(m_device) & SDL_GPU_SHADERFORMAT_SPIRV) != 0 &&
+                  copiesDisplay(uniforms, width, height, part);
+    if (copies && !m_copyPipeline)
+        m_copyPipeline = createPicturePipeline(kGsPresentPlainSpirv, sizeof(kGsPresentPlainSpirv),
+                                               SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM);
+    copies = copies && m_copyPipeline;
     GpuCommands *commands = this->commands();
     SDL_GPUColorTargetInfo target{};
     target.texture = destination;
     target.load_op = SDL_GPU_LOADOP_DONT_CARE;
     target.store_op = SDL_GPU_STOREOP_STORE;
     GpuCommands *pass = gpu::BeginRenderPass(commands, &target, 1u, nullptr);
-    gpu::BindGraphicsPipeline(pass, m_displayPipeline);
+    gpu::BindGraphicsPipeline(pass, copies ? m_copyPipeline : m_displayPipeline);
     const SDL_GPUViewport viewport{0.0f, 0.0f, float(width), float(height), 0.0f, 1.0f};
     gpu::SetViewport(pass, &viewport);
     const SDL_GPUTextureSamplerBinding bindings[] = {{circuit1, m_sampler}, {circuit2, m_sampler}};
-    gpu::BindFragmentSamplers(pass, 0u, bindings, 2u);
-    gpu::PushFragmentUniformData(commands, 0u, &uniforms, sizeof(uniforms));
+    if (copies) {
+        gpu::BindFragmentSamplers(pass, 0u, bindings, 1u);
+        const float across = float(uniforms.sizes[0]), down = float(uniforms.sizes[1]);
+        const float shown[4] = {float(part.x) / across, float(part.y) / down, float(part.w) / across, float(part.h) / down};
+        gpu::PushFragmentUniformData(commands, 0u, shown, sizeof(shown));
+    } else {
+        gpu::BindFragmentSamplers(pass, 0u, bindings, 2u);
+        gpu::PushFragmentUniformData(commands, 0u, &uniforms, sizeof(uniforms));
+    }
     gpu::DrawPrimitives(pass, 3u, 1u, 0u, 0u);
     gpu::EndRenderPass(pass);
     if (!submitCommands(&completed)) {
         error = std::string("SDL_SubmitGPUCommandBufferAndAcquireFence(display): ") + SDL_GetError();
         return false;
     }
+    return true;
+}
+
+// One picture over a whole viewport of a target of `format`.
+SDL_GPUGraphicsPipeline *SdlGpuDevice::createPicturePipeline(const uint32_t *code, size_t bytes,
+                                                             SDL_GPUTextureFormat format) {
+    SDL_GPUShaderCreateInfo vertexInfo{};
+    vertexInfo.code = reinterpret_cast<const uint8_t *>(kGsPresentVertSpirv);
+    vertexInfo.code_size = sizeof(kGsPresentVertSpirv);
+    vertexInfo.entrypoint = "main";
+    vertexInfo.format = SDL_GPU_SHADERFORMAT_SPIRV;
+    vertexInfo.stage = SDL_GPU_SHADERSTAGE_VERTEX;
+    SDL_GPUShaderCreateInfo fragmentInfo = vertexInfo;
+    fragmentInfo.code = reinterpret_cast<const uint8_t *>(code);
+    fragmentInfo.code_size = bytes;
+    fragmentInfo.stage = SDL_GPU_SHADERSTAGE_FRAGMENT;
+    fragmentInfo.num_samplers = 1u;
+    fragmentInfo.num_uniform_buffers = 1u;
+    SDL_GPUShader *vertex = SDL_CreateGPUShader(m_device, &vertexInfo);
+    SDL_GPUShader *fragment = SDL_CreateGPUShader(m_device, &fragmentInfo);
+    SDL_GPUGraphicsPipeline *pipeline = nullptr;
+    if (vertex && fragment) {
+        SDL_GPUColorTargetDescription colorTarget{};
+        colorTarget.format = format;
+        SDL_GPUGraphicsPipelineCreateInfo info{};
+        info.vertex_shader = vertex;
+        info.fragment_shader = fragment;
+        info.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
+        info.rasterizer_state.fill_mode = SDL_GPU_FILLMODE_FILL;
+        info.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_NONE;
+        info.multisample_state.sample_count = SDL_GPU_SAMPLECOUNT_1;
+        info.target_info.color_target_descriptions = &colorTarget;
+        info.target_info.num_color_targets = 1u;
+        pipeline = SDL_CreateGPUGraphicsPipeline(m_device, &info);
+    }
+    if (vertex)
+        SDL_ReleaseGPUShader(m_device, vertex);
+    if (fragment)
+        SDL_ReleaseGPUShader(m_device, fragment);
+    return pipeline;
+}
+
+namespace {
+
+// The row of its target a circuit reads for a row of the picture, as
+// sourceTexel() in gs_display_safe.frag has it.
+uint32_t displayRow(const GsDisplayUniforms &uniforms, uint32_t originY, uint32_t y) {
+    const uint32_t code = uniforms.control[0];
+    const uint32_t times = code == 14u ? 3u : code == 15u ? 1u : code, over = code == 14u ? 4u : code == 15u ? 2u : 1u;
+    const uint32_t nativeY = ((2u * y + 1u) * over) / (2u * times);
+    const uint32_t sourceY = originY + (uniforms.control[1] != 0u ? nativeY / 2u : nativeY);
+    return code >= 14u ? ((2u * sourceY + 1u) * times) / (2u * over) : sourceY * times + y % times;
+}
+
+uint32_t displayColumn(const GsDisplayUniforms &uniforms, uint32_t originX) {
+    const uint32_t code = uniforms.control[0];
+    const uint32_t times = code == 14u ? 3u : code == 15u ? 1u : code, over = code == 14u ? 4u : code == 15u ? 2u : 1u;
+    return (2u * originX * times + over - 1u) / (2u * over);
+}
+
+} // namespace
+
+// Two circuits that read the same pixels give them back, whatever the blend.
+// DQ8 sets them so, and working the blend out all the same takes a TrimUI
+// Smart Pro 13 ms a picture.
+bool SdlGpuDevice::copiesDisplay(const GsDisplayUniforms &uniforms, uint32_t width, uint32_t height, SDL_Rect &part) const {
+    const uint32_t *one = uniforms.circuit1, *two = uniforms.circuit2;
+    if (uniforms.control[3] != 0u || one[0] != two[0] || one[1] != two[1] || two[2] < width || two[3] < height ||
+        uniforms.sizes[0] != uniforms.sizes[2] || uniforms.sizes[1] != uniforms.sizes[3])
+        return false;
+    const uint32_t x = displayColumn(uniforms, two[0]), y = displayRow(uniforms, two[1], 0u);
+    if (x + width > uniforms.sizes[2] || y + height > uniforms.sizes[3])
+        return false;
+    for (uint32_t row = 0u; row < height; ++row)
+        if (displayRow(uniforms, two[1], row) != y + row)
+            return false;
+    part = {static_cast<int>(x), static_cast<int>(y), static_cast<int>(width), static_cast<int>(height)};
     return true;
 }
 
@@ -231,39 +328,9 @@ bool SdlGpuDevice::createSharpPipeline(SDL_GPUTextureFormat format) {
             SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
         m_linearSampler = SDL_CreateGPUSampler(m_device, &sampler);
     }
-    SDL_GPUShaderCreateInfo vertexInfo{};
-    vertexInfo.code = reinterpret_cast<const uint8_t *>(kGsPresentVertSpirv);
-    vertexInfo.code_size = sizeof(kGsPresentVertSpirv);
-    vertexInfo.entrypoint = "main";
-    vertexInfo.format = SDL_GPU_SHADERFORMAT_SPIRV;
-    vertexInfo.stage = SDL_GPU_SHADERSTAGE_VERTEX;
-    SDL_GPUShaderCreateInfo fragmentInfo = vertexInfo;
-    fragmentInfo.code = reinterpret_cast<const uint8_t *>(kGsPresentSharpSpirv);
-    fragmentInfo.code_size = sizeof(kGsPresentSharpSpirv);
-    fragmentInfo.stage = SDL_GPU_SHADERSTAGE_FRAGMENT;
-    fragmentInfo.num_samplers = 1u;
-    fragmentInfo.num_uniform_buffers = 1u;
-    SDL_GPUShader *vertex = SDL_CreateGPUShader(m_device, &vertexInfo);
-    SDL_GPUShader *fragment = SDL_CreateGPUShader(m_device, &fragmentInfo);
-    if (vertex && fragment && m_linearSampler) {
-        SDL_GPUColorTargetDescription colorTarget{};
-        colorTarget.format = format;
-        SDL_GPUGraphicsPipelineCreateInfo info{};
-        info.vertex_shader = vertex;
-        info.fragment_shader = fragment;
-        info.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
-        info.rasterizer_state.fill_mode = SDL_GPU_FILLMODE_FILL;
-        info.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_NONE;
-        info.multisample_state.sample_count = SDL_GPU_SAMPLECOUNT_1;
-        info.target_info.color_target_descriptions = &colorTarget;
-        info.target_info.num_color_targets = 1u;
-        m_sharpPipeline = SDL_CreateGPUGraphicsPipeline(m_device, &info);
-        m_sharpFormat = format;
-    }
-    if (vertex)
-        SDL_ReleaseGPUShader(m_device, vertex);
-    if (fragment)
-        SDL_ReleaseGPUShader(m_device, fragment);
+    if (m_linearSampler)
+        m_sharpPipeline = createPicturePipeline(kGsPresentSharpSpirv, sizeof(kGsPresentSharpSpirv), format);
+    m_sharpFormat = format;
     m_sharpFailed = m_sharpPipeline == nullptr;
     if (m_sharpFailed)
         std::fprintf(stderr, "[gfx] sharp picture in two passes: %s\n", SDL_GetError());

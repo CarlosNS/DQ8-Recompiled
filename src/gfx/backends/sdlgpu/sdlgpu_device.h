@@ -138,7 +138,7 @@ struct GsPipelineKey {
     uint8_t depthCompare = 0u;
     uint8_t depthWrite = 0u;
     uint8_t colorWriteMask = 0xfu;
-    uint8_t blendEnabled = 0u;
+    uint8_t blendEnabled = 0u; // or kBlendStoringAlpha
     uint8_t sourceFactor = 0u;
     uint8_t destinationFactor = 0u;
     uint8_t blendOperation = 0u;
@@ -149,6 +149,9 @@ struct GsPipelineKey {
     uint8_t secondTarget = 0u;
     uint8_t firstTarget = 1u;
     static constexpr uint32_t kPassAttachments = 4u;
+    // Blends with an alpha the shader scaled by 255/128, and stores it scaled
+    // back by the blend constant.
+    static constexpr uint8_t kBlendStoringAlpha = 2u;
 
     bool operator==(const GsPipelineKey &other) const = default;
 };
@@ -339,6 +342,7 @@ private:
     SDL_GPUGraphicsPipeline *m_reinterpretPipeline = nullptr;
     SDL_GPUGraphicsPipeline *m_localCopyPipeline = nullptr;
     SDL_GPUGraphicsPipeline *m_displayPipeline = nullptr;
+    SDL_GPUGraphicsPipeline *m_copyPipeline = nullptr;
     // The window thread's.
     SDL_GPUGraphicsPipeline *m_sharpPipeline = nullptr;
     SDL_GPUTextureFormat m_sharpFormat = SDL_GPU_TEXTUREFORMAT_INVALID;
@@ -347,6 +351,8 @@ private:
     bool m_displayCompositionChecked = false;
     bool createDisplayPipeline(int shader, std::string &error);
     bool createSharpPipeline(SDL_GPUTextureFormat format);
+    SDL_GPUGraphicsPipeline *createPicturePipeline(const uint32_t *code, size_t bytes, SDL_GPUTextureFormat format);
+    bool copiesDisplay(const GsDisplayUniforms &uniforms, uint32_t width, uint32_t height, SDL_Rect &part) const;
     bool drawDisplay(SDL_GPUTexture *circuit1, SDL_GPUTexture *circuit2, SDL_GPUTexture *destination,
                      uint32_t width, uint32_t height, const GsDisplayUniforms &uniforms,
                      GpuSubmissionFence &completed, std::string &error);
