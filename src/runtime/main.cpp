@@ -42,6 +42,7 @@
 #include "runtime/gs/gs_cpu_backend.h"
 #include "gfx/gsdump/gs_backend_trace.h"
 #include "screen_size.h"
+#include "help_pictures.h"
 #include "shadows.h"
 #include "vu_bounds.h"
 #include "../../tools/runtime/render_cadence.h"
@@ -684,6 +685,8 @@ int main(int argc, char **argv)
 
     if (!std::getenv("DQ8_DISABLE_VU_BOUNDS_FIX") && !dq8::installVuBoundsComparisons(runtime))
         std::fprintf(stderr, "[dq8] VU bounds comparison repair could not be installed\n");
+
+    dq8::installHelpPictures();
 
     // The menus have set the mode by now; DQ8_SHADOWS is for one run.
     if (dq8::installShadowOption(runtime))

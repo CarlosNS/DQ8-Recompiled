@@ -809,10 +809,12 @@ struct SdlGpuBackend::Impl {
     // picture. Where that is, the frame before tells: after its last draw with
     // a depth test. A frame that turns out different only shows its text as
     // blurred as its 3D once. DQ8_GFX_SHARP_2D=0 leaves everything reduced.
+    static constexpr float kLargePiece = 128.0f * 128.0f; // in pixels of the GS
     struct PictureFrame {
         bool had3d = false;
         uint32_t starts = 0u; // runs of 2D pieces that came after 3D
         uint32_t pieces = 0u; // in the last one
+        bool large = false;   // one of them fills much of the picture
     };
     bool sharp2d = [] {
         const char *value = std::getenv("DQ8_GFX_SHARP_2D");
@@ -1596,6 +1598,7 @@ struct SdlGpuBackend::Impl {
         if (gsIsDepthPsm(context.zbuf.psm) && test.depthTestEnabled && test.depthTest > kDepthAlways) {
             frameNow.had3d = after3d = true;
             frameNow.pieces = 0u;
+            frameNow.large = false;
             if (picture->scale != scale)
                 rescale(*picture, scale);
             return;
@@ -1610,9 +1613,15 @@ struct SdlGpuBackend::Impl {
             after3d = false;
         }
         ++frameNow.pieces;
+        // A help page is a single picture, its text included.
+        const GSVertex &a = batch.vertices[0], &b = batch.vertices[1];
+        if (std::fabs((b.x - a.x) * (b.y - a.y)) >= kLargePiece)
+            frameNow.large = true;
         // The forest ends in a lone 6x6 sprite without any text.
-        if (picture->scale == scale && frameNow.starts >= frameBefore.starts && frameBefore.pieces > 2u)
+        if (picture->scale == scale && frameNow.starts >= frameBefore.starts &&
+            (frameBefore.pieces > 2u || frameBefore.large)) {
             rescale(*picture, GsScale{});
+        }
     }
 
     // Whether filtering this primitive's texture never reads below its first
