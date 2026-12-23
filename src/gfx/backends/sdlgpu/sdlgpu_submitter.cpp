@@ -109,6 +109,21 @@ GpuSubmissionTimes &gpuSubmissionTimes() {
     return times;
 }
 
+void GpuWork::copyVertices(std::vector<GsGpuVertex> &vertices, void *to) {
+    if (m_waiting == m_copies.size())
+        m_copies.emplace_back();
+    VertexCopy &copy = m_copies[m_waiting++];
+    copy.from.swap(vertices);
+    copy.to = to;
+    vertices.clear();
+}
+
+void GpuWork::makeCopies() {
+    for (size_t i = 0u; i < m_waiting; ++i)
+        std::memcpy(m_copies[i].to, m_copies[i].from.data(), m_copies[i].from.size() * sizeof(GsGpuVertex));
+    m_waiting = 0u;
+}
+
 void GpuWork::releaseAll(SDL_GPUDevice *device) {
     for (SDL_GPUTexture *texture : releasedTextures)
         SDL_ReleaseGPUTexture(device, texture);
@@ -182,6 +197,7 @@ bool GpuSubmitter::perform(Job &job) {
     if (SDL_GPUCommandBuffer *commands = SDL_AcquireGPUCommandBuffer(m_device)) {
         {
             Timed timed(gpuSubmissionTimes().recording);
+            work.makeCopies();
             submitted = work.early.replay(commands);
             const bool arranged = arrangesPasses() && work.main.arrangeInto(m_arranged);
             submitted = (arranged ? m_arranged : work.main).replay(commands) && submitted;
@@ -193,6 +209,7 @@ bool GpuSubmitter::perform(Job &job) {
         Timed timed(gpuSubmissionTimes().submitting);
         fence = SDL_SubmitGPUCommandBufferAndAcquireFence(commands);
     }
+    work.makeCopies(); // none left, unless there was no command buffer
     work.releaseAll(m_device);
     const uint64_t serial = work.serial;
     work.early.clear();

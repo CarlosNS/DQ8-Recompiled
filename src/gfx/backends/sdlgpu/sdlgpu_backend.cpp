@@ -605,6 +605,8 @@ struct SdlGpuBackend::Impl {
     std::unique_ptr<GsTextureCache> textures;
 
     std::vector<GsGpuVertex> vertices;
+    // Those of the flush under way, once uploadVertices() has let go of them.
+    const GsGpuVertex *sentVertices = nullptr;
     std::vector<DrawBatch> batches;
     // The pages the queued batches write, in total and per target: every
     // primitive asks whether queued draws touch what it reads or writes, and
@@ -2370,11 +2372,14 @@ struct SdlGpuBackend::Impl {
     // Puts the queued vertices in the vertex buffer and says where they start.
     bool uploadVertices(uint32_t &firstByte) {
         const uint32_t bytes = static_cast<uint32_t>(vertices.size() * sizeof(GsGpuVertex));
+        sentVertices = vertices.data();
         if (verticesFromStaging()) {
             SdlGpuDevice::Staging staging;
             if (!device.reserve(vertexUploads, bytes, sizeof(GsGpuVertex), staging))
                 return setError(std::string("SDL_MapGPUTransferBuffer(vertices): ") + SDL_GetError());
-            std::memcpy(staging.data, vertices.data(), bytes);
+            // Vulkan keeps the buffer mapped, and it is not used again before
+            // the GPU has finished with this work.
+            device.copyVertices(vertices, staging.data);
             device.endStaging(staging);
             vertexStaging = staging.buffer;
             firstByte = staging.offset;
@@ -2576,7 +2581,7 @@ struct SdlGpuBackend::Impl {
             const double factor = plan.color->scale.factor();
             const SDL_Rect &clip = batch.scissor;
             for (uint32_t i = 0u; i + 6u <= batch.vertexCount; i += 6u) {
-                const GsGpuVertex *v = &vertices[batch.firstVertex + i];
+                const GsGpuVertex *v = sentVertices + batch.firstVertex + i;
                 // As quad() lays out a sprite.
                 if (v[1].x != v[2].x || v[1].y != v[0].y || v[5].x != v[0].x || v[5].y != v[2].y)
                     return false;

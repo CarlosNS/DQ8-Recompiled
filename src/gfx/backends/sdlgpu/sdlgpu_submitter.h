@@ -3,6 +3,7 @@
 #pragma once
 
 #include "gfx/backends/sdlgpu/sdlgpu_commands.h"
+#include "gfx/backends/sdlgpu/sdlgpu_vertex.h"
 
 #include <SDL3/SDL_gpu.h>
 
@@ -69,8 +70,23 @@ struct GpuWork {
     std::vector<SDL_GPUTransferBuffer *> releasedTransferBuffers;
     uint64_t serial = 0u;
 
+    // Vertices still to be put in the upload buffer the draws read them from:
+    // copying them there is left to the thread that submits.
+    struct VertexCopy {
+        std::vector<GsGpuVertex> from;
+        void *to = nullptr;
+    };
+    // Takes `vertices` and leaves an empty one there, with memory of its own
+    // from an earlier turn.
+    void copyVertices(std::vector<GsGpuVertex> &vertices, void *to);
+    void makeCopies();
+
     bool empty() const { return early.empty() && main.empty(); }
     void releaseAll(SDL_GPUDevice *device);
+
+private:
+    std::vector<VertexCopy> m_copies; // the first m_waiting are to be made
+    size_t m_waiting = 0u;
 };
 
 // Submitting a frame costs the TrimUI Smart Pro's driver some 30 ms of CPU

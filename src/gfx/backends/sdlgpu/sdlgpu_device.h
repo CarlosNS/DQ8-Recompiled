@@ -44,21 +44,6 @@ GsBlendTranslation gsTranslateBlend(const GsAlphaState &alpha, bool blendEnabled
 // is nearer.
 SDL_GPUCompareOp gsTranslateDepthCompare(GsDepthTest test, bool enabled);
 
-// One vertex as the pipeline consumes it. Positions stay in GS window pixels
-// so resolution scaling is entirely a viewport concern.
-struct GsGpuVertex {
-    float x = 0.0f;
-    float y = 0.0f;
-    float z = 0.0f;  // normalised depth, 0..1
-    float q = 1.0f;
-    float s = 0.0f;
-    float t = 0.0f;
-    uint8_t r = 0u, g = 0u, b = 0u, a = 0u;       // of 255
-    uint8_t fog = 255u, unused[3] = {0u, 0u, 0u};   // of 255
-};
-static_assert(sizeof(GsGpuVertex) == 32u, "vertex layout must match gs_draw.vert");
-
-
 // Uniform blocks, laid out to match the two shaders.
 struct GsVertexUniforms {
     float targetSize[4] = {1.0f, 1.0f, 1.0f, 1.0f};
@@ -186,6 +171,8 @@ public:
     // thread holding the backend's lock; the window thread records and
     // submits SDL command buffers of its own.
     GpuCommands *commands() { return &m_work.main; }
+    // Into an upload buffer from reserve(), by the time this work is submitted.
+    void copyVertices(std::vector<GsGpuVertex> &vertices, void *to) { m_work.copyVertices(vertices, to); }
     // A copy pass whose uploads all happen before anything in commands(), for
     // data the work recorded so far does not use. It needs no gap between
     // render passes.
