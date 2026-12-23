@@ -26,7 +26,7 @@ index b3e9a89..3238dee 100644
  }
  #endif /* __cplusplus */
 diff --git a/src/gpu/vulkan/SDL_gpu_vulkan.c b/src/gpu/vulkan/SDL_gpu_vulkan.c
-index f4da635..bb47191 100644
+index f4da635..68fae0b 100644
 --- a/src/gpu/vulkan/SDL_gpu_vulkan.c
 +++ b/src/gpu/vulkan/SDL_gpu_vulkan.c
 @@ -942,6 +942,14 @@ typedef struct VulkanCommandBuffer
@@ -52,7 +52,27 @@ index f4da635..bb47191 100644
      Uint8 integratedMemoryNotification;
      Uint8 outOfDeviceLocalMemoryWarning;
      Uint8 outofBARMemoryWarning;
-@@ -1366,6 +1375,21 @@ static void VULKAN_INTERNAL_MakeMemoryUnavailable(
+@@ -1150,6 +1159,9 @@ struct VulkanRenderer
+ 
+     Uint32 queueFamilyIndex;
+     VkQueue unifiedQueue;
++    // DQ8 port patch: a second queue for the command buffers that present, see
++    // DQ8_PRESENT_QUEUE_HINT. The same as unifiedQueue when there is one.
++    VkQueue dq8PresentQueue;
+ 
+     VulkanCommandBuffer **submittedCommandBuffers;
+     Uint32 submittedCommandBufferCount;
+@@ -1209,6 +1221,9 @@ struct VulkanRenderer
+     SDL_Mutex *allocatorLock;
+     SDL_Mutex *disposeLock;
+     SDL_Mutex *submitLock;
++    // DQ8 port patch: taken while a queue is used, after submitLock, which is
++    // let go of meanwhile. [1] is the presenting queue's, when it has its own.
++    SDL_Mutex *dq8QueueLocks[2];
+     SDL_Mutex *acquireCommandBufferLock;
+     SDL_Mutex *acquireUniformBufferLock;
+     SDL_Mutex *renderPassFetchLock;
+@@ -1366,6 +1381,21 @@ static void VULKAN_INTERNAL_MakeMemoryUnavailable(
      }
  }
  
@@ -74,7 +94,7 @@ index f4da635..bb47191 100644
  static void VULKAN_INTERNAL_MarkAllocationsForDefrag(
      VulkanRenderer *renderer)
  {
-@@ -1377,7 +1401,8 @@ static void VULKAN_INTERNAL_MarkAllocationsForDefrag(
+@@ -1377,7 +1407,8 @@ static void VULKAN_INTERNAL_MarkAllocationsForDefrag(
  
          for (allocationIndex = 0; allocationIndex < currentAllocator->allocationCount; allocationIndex += 1) {
              if (currentAllocator->allocations[allocationIndex]->availableForAllocation == 1) {
@@ -84,7 +104,7 @@ index f4da635..bb47191 100644
                      EXPAND_ARRAY_IF_NEEDED(
                          renderer->allocationsToDefrag,
                          VulkanMemoryAllocation *,
-@@ -3210,6 +3235,11 @@ static void VULKAN_INTERNAL_DestroyCommandPool(
+@@ -3210,6 +3241,11 @@ static void VULKAN_INTERNAL_DestroyCommandPool(
          SDL_free(commandBuffer->usedFramebuffers);
          SDL_free(commandBuffer->usedUniformBuffers);
  
@@ -96,7 +116,7 @@ index f4da635..bb47191 100644
          SDL_free(commandBuffer);
      }
  
-@@ -4250,6 +4280,11 @@ static VulkanBuffer *VULKAN_INTERNAL_CreateBuffer(
+@@ -4250,6 +4286,11 @@ static VulkanBuffer *VULKAN_INTERNAL_CreateBuffer(
          vulkanUsageFlags |= VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
      }
  
@@ -108,7 +128,7 @@ index f4da635..bb47191 100644
      buffer = SDL_calloc(1, sizeof(VulkanBuffer));
  
      buffer->size = size;
-@@ -4975,6 +5010,78 @@ static bool VULKAN_INTERNAL_EndCommandBuffer(
+@@ -4975,6 +5016,78 @@ static bool VULKAN_INTERNAL_EndCommandBuffer(
      return true;
  }
  
@@ -187,7 +207,7 @@ index f4da635..bb47191 100644
  static void VULKAN_DestroyDevice(
      SDL_GPUDevice *device)
  {
-@@ -4993,6 +5100,10 @@ static void VULKAN_DestroyDevice(
+@@ -4993,6 +5106,10 @@ static void VULKAN_DestroyDevice(
  
      SDL_free(renderer->submittedCommandBuffers);
  
@@ -198,7 +218,16 @@ index f4da635..bb47191 100644
      for (Uint32 i = 0; i < renderer->uniformBufferPoolCount; i += 1) {
          VULKAN_INTERNAL_DestroyBuffer(
              renderer,
-@@ -6614,10 +6725,9 @@ static SDL_GPUGraphicsPipeline *VULKAN_CreateGraphicsPipeline(
+@@ -5062,6 +5179,8 @@ static void VULKAN_DestroyDevice(
+     SDL_DestroyMutex(renderer->allocatorLock);
+     SDL_DestroyMutex(renderer->disposeLock);
+     SDL_DestroyMutex(renderer->submitLock);
++    SDL_DestroyMutex(renderer->dq8QueueLocks[0]);
++    SDL_DestroyMutex(renderer->dq8QueueLocks[1]);
+     SDL_DestroyMutex(renderer->acquireCommandBufferLock);
+     SDL_DestroyMutex(renderer->acquireUniformBufferLock);
+     SDL_DestroyMutex(renderer->renderPassFetchLock);
+@@ -6614,10 +6733,9 @@ static SDL_GPUGraphicsPipeline *VULKAN_CreateGraphicsPipeline(
      vkPipelineCreateInfo.basePipelineHandle = VK_NULL_HANDLE;
      vkPipelineCreateInfo.basePipelineIndex = 0;
  
@@ -210,7 +239,7 @@ index f4da635..bb47191 100644
          1,
          &vkPipelineCreateInfo,
          NULL,
-@@ -8047,6 +8157,17 @@ static void VULKAN_BeginRenderPass(
+@@ -8047,6 +8165,17 @@ static void VULKAN_BeginRenderPass(
      renderPassBeginInfo.renderArea.extent.height = framebufferHeight;
      renderPassBeginInfo.renderArea.offset.x = 0;
      renderPassBeginInfo.renderArea.offset.y = 0;
@@ -228,7 +257,7 @@ index f4da635..bb47191 100644
  
      renderer->vkCmdBeginRenderPass(
          vulkanCommandBuffer->commandBuffer,
-@@ -8104,6 +8225,11 @@ static void VULKAN_BindGraphicsPipeline(
+@@ -8104,6 +8233,11 @@ static void VULKAN_BindGraphicsPipeline(
          VK_PIPELINE_BIND_POINT_GRAPHICS,
          pipeline->pipeline);
  
@@ -240,7 +269,7 @@ index f4da635..bb47191 100644
      vulkanCommandBuffer->currentGraphicsPipeline = pipeline;
  
      VULKAN_INTERNAL_TrackGraphicsPipeline(vulkanCommandBuffer, pipeline);
-@@ -8123,6 +8249,10 @@ static void VULKAN_BindGraphicsPipeline(
+@@ -8123,6 +8257,10 @@ static void VULKAN_BindGraphicsPipeline(
          }
      }
  
@@ -251,7 +280,7 @@ index f4da635..bb47191 100644
      // Mark bindings as needed
      vulkanCommandBuffer->needNewVertexResourceDescriptorSet = true;
      vulkanCommandBuffer->needNewFragmentResourceDescriptorSet = true;
-@@ -9428,9 +9558,24 @@ static bool VULKAN_INTERNAL_AllocateCommandBuffer(
+@@ -9428,9 +9566,24 @@ static bool VULKAN_INTERNAL_AllocateCommandBuffer(
          sizeof(VulkanCommandBuffer *) *
              vulkanCommandPool->inactiveCommandBufferCapacity);
  
@@ -277,7 +306,7 @@ index f4da635..bb47191 100644
      allocateInfo.commandBufferCount = 1;
      allocateInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
  
-@@ -9444,6 +9589,7 @@ static bool VULKAN_INTERNAL_AllocateCommandBuffer(
+@@ -9444,6 +9597,7 @@ static bool VULKAN_INTERNAL_AllocateCommandBuffer(
      commandBuffer = SDL_malloc(sizeof(VulkanCommandBuffer));
      commandBuffer->renderer = renderer;
      commandBuffer->commandPool = vulkanCommandPool;
@@ -285,7 +314,7 @@ index f4da635..bb47191 100644
      commandBuffer->commandBuffer = commandBufferHandle;
  
      commandBuffer->inFlightFence = VK_NULL_HANDLE;
-@@ -9663,6 +9809,7 @@ static SDL_GPUCommandBuffer *VULKAN_AcquireCommandBuffer(
+@@ -9663,6 +9817,7 @@ static SDL_GPUCommandBuffer *VULKAN_AcquireCommandBuffer(
      // Reset state
  
      commandBuffer->currentComputePipeline = NULL;
@@ -293,7 +322,7 @@ index f4da635..bb47191 100644
      commandBuffer->currentGraphicsPipeline = NULL;
  
      SDL_zeroa(commandBuffer->colorAttachmentSubresources);
-@@ -10696,7 +10843,11 @@ static bool VULKAN_WaitForFences(
+@@ -10696,7 +10851,11 @@ static bool VULKAN_WaitForFences(
  
      SDL_stack_free(vkFences);
  
@@ -306,7 +335,65 @@ index f4da635..bb47191 100644
  
      for (Sint32 i = renderer->submittedCommandBufferCount - 1; i >= 0; i -= 1) {
          result = renderer->vkGetFenceStatus(
-@@ -10861,6 +11012,24 @@ static bool VULKAN_Submit(
+@@ -10728,7 +10887,11 @@ static bool VULKAN_Wait(
+ 
+     SDL_LockMutex(renderer->submitLock);
+ 
++    SDL_LockMutex(renderer->dq8QueueLocks[0]);
++    SDL_LockMutex(renderer->dq8QueueLocks[1]);
+     result = renderer->vkDeviceWaitIdle(renderer->logicalDevice);
++    SDL_UnlockMutex(renderer->dq8QueueLocks[1]);
++    SDL_UnlockMutex(renderer->dq8QueueLocks[0]);
+ 
+     if (result != VK_SUCCESS) {
+         if (renderer->debugMode) {
+@@ -10795,6 +10958,14 @@ static bool VULKAN_Submit(
+         (renderer->claimedWindowCount > 0 && vulkanCommandBuffer->swapchainRequested) ||
+         renderer->claimedWindowCount == 0;
+ 
++    // DQ8 port patch: which queue, see SDL_VULKAN_PRESENT_QUEUE.
++    const bool twoQueues = renderer->dq8PresentQueue != renderer->unifiedQueue;
++    const bool presents = vulkanCommandBuffer->presentDataCount > 0;
++    const VkQueue queue = presents ? renderer->dq8PresentQueue : renderer->unifiedQueue;
++    SDL_Mutex *queueLock = renderer->dq8QueueLocks[presents && twoQueues ? 1 : 0];
++    // Moving a resource must stay in order with what draws into it.
++    const bool mayDefragment = twoQueues ? !presents : performCleanups;
++
+     SDL_LockMutex(renderer->submitLock);
+ 
+     // FIXME: Can this just be permanent?
+@@ -10816,7 +10987,7 @@ static bool VULKAN_Submit(
+             swapchainTextureSubresource);
+     }
+ 
+-    if (performCleanups &&
++    if (mayDefragment &&
+         renderer->allocationsToDefragCount > 0 &&
+         !renderer->defragInProgress) {
+         if (!VULKAN_INTERNAL_DefragmentMemory(renderer, vulkanCommandBuffer))
+@@ -10850,17 +11021,45 @@ static bool VULKAN_Submit(
+     submitInfo.pSignalSemaphores = vulkanCommandBuffer->signalSemaphores;
+     submitInfo.signalSemaphoreCount = vulkanCommandBuffer->signalSemaphoreCount;
+ 
++    // DQ8 port patch: this command buffer is not in the submitted list yet, so
++    // nobody else touches it, and other threads may go on: the driver of the
++    // TrimUI Smart Pro takes 20 ms and more for one submission. In this order,
++    // so that submissions keep theirs.
++    SDL_LockMutex(queueLock);
++    SDL_UnlockMutex(renderer->submitLock);
++
+     vulkanResult = renderer->vkQueueSubmit(
+-        renderer->unifiedQueue,
++        queue,
+         1,
+         &submitInfo,
+         vulkanCommandBuffer->inFlightFence->fence);
+ 
++    SDL_UnlockMutex(queueLock);
++    SDL_LockMutex(renderer->submitLock);
++
+     if (vulkanResult != VK_SUCCESS) {
+         SDL_UnlockMutex(renderer->submitLock);
          CHECK_VULKAN_ERROR_AND_RETURN(vulkanResult, vkQueueSubmit, false);
      }
  
@@ -331,7 +418,79 @@ index f4da635..bb47191 100644
      // Present, if applicable
      for (Uint32 j = 0; j < vulkanCommandBuffer->presentDataCount; j += 1) {
          presentData = &vulkanCommandBuffer->presentDatas[j];
-@@ -12903,6 +13072,8 @@ static SDL_GPUDevice *VULKAN_CreateDevice(bool debugMode, bool preferLowPower, S
+@@ -10875,9 +11074,13 @@ static bool VULKAN_Submit(
+         presentInfo.pImageIndices = &presentData->swapchainImageIndex;
+         presentInfo.pResults = NULL;
+ 
++        SDL_LockMutex(queueLock);
++        SDL_UnlockMutex(renderer->submitLock);
+         presentResult = renderer->vkQueuePresentKHR(
+-            renderer->unifiedQueue,
++            queue,
+             &presentInfo);
++        SDL_UnlockMutex(queueLock);
++        SDL_LockMutex(renderer->submitLock);
+ 
+         if (presentResult == VK_SUCCESS || presentResult == VK_SUBOPTIMAL_KHR || presentResult == VK_ERROR_OUT_OF_DATE_KHR) {
+             // If presenting, the swapchain is using the in-flight fence
+@@ -12473,7 +12676,8 @@ static Uint8 VULKAN_INTERNAL_CreateLogicalDevice(
+     Uint32 extensionCount, i;
+ 
+     VkDeviceQueueCreateInfo queueCreateInfo;
+-    float queuePriority = 1.0f;
++    float queuePriorities[2] = { 1.0f, 1.0f };
++    bool dq8TwoQueues = false;
+ 
+     queueCreateInfo.sType =
+         VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+@@ -12481,7 +12685,29 @@ static Uint8 VULKAN_INTERNAL_CreateLogicalDevice(
+     queueCreateInfo.flags = 0;
+     queueCreateInfo.queueFamilyIndex = renderer->queueFamilyIndex;
+     queueCreateInfo.queueCount = 1;
+-    queueCreateInfo.pQueuePriorities = &queuePriority;
++    queueCreateInfo.pQueuePriorities = queuePriorities;
++
++    /* DQ8 port patch: SDL_VULKAN_PRESENT_QUEUE=1 gives the command buffers
++       that present a queue of their own, if the device has two. On one queue a
++       picture goes to the screen only after everything submitted before it, and
++       the thread that shows it waits for each long submission of the thread
++       that draws. The caller must know that what it shows has been drawn (its
++       fence has signalled), and needs SDL_VULKAN_WAIT_BEFORE_PRESENT for what
++       it reads back from a presenting command buffer. */
++    if (SDL_GetHintBoolean("SDL_VULKAN_PRESENT_QUEUE", false)) {
++        Uint32 familyCount = 0;
++        renderer->vkGetPhysicalDeviceQueueFamilyProperties(renderer->physicalDevice, &familyCount, NULL);
++        VkQueueFamilyProperties *families = SDL_calloc(familyCount, sizeof(VkQueueFamilyProperties));
++        if (families) {
++            renderer->vkGetPhysicalDeviceQueueFamilyProperties(renderer->physicalDevice, &familyCount, families);
++            dq8TwoQueues = renderer->queueFamilyIndex < familyCount &&
++                           families[renderer->queueFamilyIndex].queueCount > 1;
++            SDL_free(families);
++        }
++        if (dq8TwoQueues) {
++            queueCreateInfo.queueCount = 2;
++        }
++    }
+ 
+     // check feature support
+ 
+@@ -12632,6 +12858,15 @@ static Uint8 VULKAN_INTERNAL_CreateLogicalDevice(
+         0,
+         &renderer->unifiedQueue);
+ 
++    renderer->dq8PresentQueue = renderer->unifiedQueue;
++    if (dq8TwoQueues) {
++        renderer->vkGetDeviceQueue(
++            renderer->logicalDevice,
++            renderer->queueFamilyIndex,
++            1,
++            &renderer->dq8PresentQueue);
++    }
++
+     return 1;
+ }
+ 
+@@ -12903,6 +13138,8 @@ static SDL_GPUDevice *VULKAN_CreateDevice(bool debugMode, bool preferLowPower, S
       * Create initial swapchain array
       */
  
@@ -340,6 +499,15 @@ index f4da635..bb47191 100644
      renderer->claimedWindowCapacity = 1;
      renderer->claimedWindowCount = 0;
      renderer->claimedWindows = SDL_malloc(
+@@ -12913,6 +13150,8 @@ static SDL_GPUDevice *VULKAN_CreateDevice(bool debugMode, bool preferLowPower, S
+     renderer->allocatorLock = SDL_CreateMutex();
+     renderer->disposeLock = SDL_CreateMutex();
+     renderer->submitLock = SDL_CreateMutex();
++    renderer->dq8QueueLocks[0] = SDL_CreateMutex();
++    renderer->dq8QueueLocks[1] = SDL_CreateMutex();
+     renderer->acquireCommandBufferLock = SDL_CreateMutex();
+     renderer->acquireUniformBufferLock = SDL_CreateMutex();
+     renderer->renderPassFetchLock = SDL_CreateMutex();
 diff --git a/src/video/offscreen/SDL_offscreenvideo.c b/src/video/offscreen/SDL_offscreenvideo.c
 index 0ff648f..0428304 100644
 --- a/src/video/offscreen/SDL_offscreenvideo.c

@@ -677,7 +677,7 @@ struct SdlGpuBackend::Impl {
         bool Ready() const override {
             // Closing: the submitter may be gone, and showing it says so.
             std::lock_guard lock(pool->mutex);
-            return pool->closing || submitter->showable(pool->slots[slot].prepared);
+            return pool->closing || submitter->done(pool->slots[slot].prepared);
         }
         ~PreparedFrame() override {
             std::lock_guard lock(pool->mutex);
@@ -4688,7 +4688,7 @@ PresentationFrame SdlGpuBackend::DisplayPreparedPresentation(const GSPresentatio
     }
     auto &slot = prepared->pool->slots[prepared->slot];
     if (prepared->haveFrame && m_impl->window != nullptr) {
-        if (!m_impl->device.submitter().waitShowable(slot.prepared))
+        if (!m_impl->device.submitter().wait(slot.prepared))
             throw std::runtime_error(std::string("SDL_WaitForGPUFences(snapshot): ") + SDL_GetError());
         std::string error;
         const auto start = std::chrono::steady_clock::now();

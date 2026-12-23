@@ -107,9 +107,6 @@ public:
     bool done(const GpuSubmissionFence &fence);
     // Until the GPU is done with it.
     bool wait(const GpuSubmissionFence &fence);
-    // The same for a picture going to the window, which need only be submitted.
-    bool showable(const GpuSubmissionFence &fence);
-    bool waitShowable(const GpuSubmissionFence &fence);
     // The same, and lets go of the fence.
     bool settle(GpuSubmissionFence &fence);
 

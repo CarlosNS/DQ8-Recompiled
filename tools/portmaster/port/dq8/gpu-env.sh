@@ -17,4 +17,6 @@ if ! ls /usr/lib/libgbm.so* /usr/lib/*/libgbm.so* >/dev/null 2>&1; then
   # screen (the PowerVR showed frames half drawn).
   export SDL_OFFSCREEN_DISPLAY_MODE="${DISPLAY_WIDTH:-1280}x${DISPLAY_HEIGHT:-720}"
   export SDL_VULKAN_WAIT_BEFORE_PRESENT="${SDL_VULKAN_WAIT_BEFORE_PRESENT:-1}"
+  # Pictures go to the screen without queueing behind the next one's drawing.
+  export SDL_VULKAN_PRESENT_QUEUE="${SDL_VULKAN_PRESENT_QUEUE:-1}"
 fi

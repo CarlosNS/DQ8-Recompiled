@@ -334,33 +334,6 @@ bool GpuSubmitter::wait(const GpuSubmissionFence &fence) {
     return waitForSerial(fence.serial) || SDL_SetError("the GPU does not finish");
 }
 
-namespace {
-// The GPU runs what the window thread submits after what the submitting thread
-// did, on the same queue: a picture can go to the window before it is drawn.
-// DQ8_GFX_SHOW_EARLY=0 waits for it, to compare.
-bool showsEarly() {
-    static const bool early = [] {
-        const char *value = std::getenv("DQ8_GFX_SHOW_EARLY");
-        return !value || std::strcmp(value, "0") != 0;
-    }();
-    return early;
-}
-} // namespace
-
-bool GpuSubmitter::showable(const GpuSubmissionFence &fence) {
-    if (!showsEarly() || fence.fence || fence.submission == 0u)
-        return done(fence);
-    std::lock_guard lock(m_mutex);
-    return m_made >= fence.submission;
-}
-
-bool GpuSubmitter::waitShowable(const GpuSubmissionFence &fence) {
-    if (!showsEarly() || fence.fence || fence.submission == 0u)
-        return wait(fence);
-    waitMade(fence.submission);
-    return !fence.failed || SDL_SetError("the submission failed");
-}
-
 bool GpuSubmitter::settle(GpuSubmissionFence &fence) {
     const bool waited = [&] {
         Timed timed(gpuSubmissionTimes().fences);
