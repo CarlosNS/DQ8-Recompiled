@@ -20,6 +20,8 @@ namespace {
 // A GS scene addresses far fewer distinct textures than this; the cap exists
 // so a pathological stream cannot exhaust GPU memory.
 constexpr size_t kMaxEntries = 2048u;
+// From this on, those not used for kIdleFrames go.
+constexpr size_t kManyEntries = 512u;
 
 // Shared contents no address shows are kept this many frames, and this many
 // bytes of them, for the address that shows them next.
@@ -294,6 +296,20 @@ void GsTextureCache::endFrame() {
             entry.renderable = false;
         }
     }
+    // DQ8 leaves its addresses behind from one scene to the next. After a while
+    // the cache was full of them, and cleared itself in the middle of a frame.
+    if (m_entries.size() > kManyEntries) {
+        std::erase_if(m_entries, [&](auto &item) {
+            Entry &entry = item.second;
+            if (!stale(entry.usedFrame))
+                return false;
+            if (entry.own)
+                m_device.release(entry.own);
+            if (entry.content)
+                --entry.content->users;
+            return true;
+        });
+    }
     uint64_t idleBytes = 0u;
     std::vector<std::pair<uint64_t, GsTextureContentKey>> idle;
     for (const auto &[key, content] : m_contents) {
@@ -473,8 +489,8 @@ void GsTextureCache::markSourcePages(const GsTextureKey &key, GsPageSet &pages) 
     markClutPages(key, pages);
 }
 
-bool GsTextureCache::evictionImminent() const {
-    return m_entries.size() >= kMaxEntries;
+bool GsTextureCache::evictionImminent(const GSDrawState &state) const {
+    return m_entries.size() >= kMaxEntries && !m_entries.contains(keyFor(state));
 }
 
 GsPageSet GsTextureCache::sourcePagesFor(const GSDrawState &state) const {
@@ -580,6 +596,7 @@ SDL_GPUTexture *GsTextureCache::acquire(const GSDrawState &state, uint64_t queue
     }
 
     Entry &entry = found->second;
+    entry.usedFrame = m_frame;
     if (entry.content) {
         entry.content->usedFrame = m_frame;
         m_acquiredAlpha = entry.content->alpha;

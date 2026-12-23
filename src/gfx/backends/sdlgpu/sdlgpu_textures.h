@@ -172,9 +172,9 @@ public:
     void resetStats() { m_stats = {}; }
     size_t size() const { return m_entries.size(); }
 
-    // True when the next miss would clear the cache. Callers holding texture
-    // pointers -- a queued draw does -- must retire them before that happens.
-    bool evictionImminent() const;
+    // True when acquire() would clear the cache for this state. Callers holding
+    // texture pointers -- a queued draw does -- must retire them before.
+    bool evictionImminent(const GSDrawState &state) const;
 
     // Pages a draw state's texture would be built from, so a caller can tell
     // whether queued work still owes it content.
@@ -231,6 +231,7 @@ private:
         // draw went to, and the frame.
         uint64_t ownSerial = 0u;
         uint64_t ownQueue = 0u;
+        uint64_t usedFrame = 0u; // when a draw last asked for either
         uint64_t ownFrame = 0u;
         // `own` is a colour target too, so it can be built on the GPU.
         bool renderable = false;

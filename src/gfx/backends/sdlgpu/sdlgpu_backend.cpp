@@ -283,6 +283,50 @@ GsRegion primitiveBounds(const Primitive &batch, const GSContext &context) {
             clipped(std::ceil(maxY) + 1.0f, scissor.y0, scissor.y1)};
 }
 
+// True for a triangle that lies between the pixels of its target. At half the
+// size that is up to half of what DQ8 draws: a hero some way off has thousands
+// of triangles, and each took a place in the vertex buffer and a turn of the
+// GPU for nothing. `offset` and `scale` turn a GS position into one where the
+// centres of the target's pixels are whole numbers.
+template <typename Primitive>
+bool missesPixels(const Primitive &triangle, float offsetX, float offsetY, float scale) {
+    // The GPU rounds positions to 1/16 of a pixel or finer. Whatever comes this
+    // near to a centre is left to it.
+    constexpr float kNear = 0.035f;
+    // More pixels to look at than this, and it hardly ever misses them all.
+    constexpr float kMostSpan = 3.0f;
+    float x[3], y[3];
+    for (uint32_t i = 0u; i < 3u; ++i) {
+        x[i] = (triangle.vertices[i].x - offsetX + 0.5f) * scale - 0.5f;
+        y[i] = (triangle.vertices[i].y - offsetY + 0.5f) * scale - 0.5f;
+    }
+    const float left = std::min(std::min(x[0], x[1]), x[2]) - kNear, right = std::max(std::max(x[0], x[1]), x[2]) + kNear;
+    const float top = std::min(std::min(y[0], y[1]), y[2]) - kNear, bottom = std::max(std::max(y[0], y[1]), y[2]) + kNear;
+    // Also where one of them is not a number.
+    if (!(right - left < kMostSpan) || !(bottom - top < kMostSpan) || !(std::fabs(left) < 8192.0f) || !(std::fabs(top) < 8192.0f))
+        return false;
+    const float firstX = std::ceil(left), firstY = std::ceil(top);
+    if (firstX > right || firstY > bottom)
+        return true;
+    float dx[3], dy[3], slack[3];
+    const float area = (x[1] - x[0]) * (y[2] - y[0]) - (x[2] - x[0]) * (y[1] - y[0]);
+    const float sign = area < 0.0f ? -1.0f : 1.0f;
+    for (uint32_t i = 0u; i < 3u; ++i) {
+        const uint32_t next = i == 2u ? 0u : i + 1u;
+        dx[i] = (x[next] - x[i]) * sign;
+        dy[i] = (y[next] - y[i]) * sign;
+        slack[i] = -kNear * (std::fabs(dx[i]) + std::fabs(dy[i]));
+    }
+    for (float py = firstY; py <= bottom; py += 1.0f) {
+        for (float px = firstX; px <= right; px += 1.0f) {
+            const auto inside = [&](uint32_t i) { return dx[i] * (py - y[i]) - dy[i] * (px - x[i]) >= slack[i]; };
+            if (inside(0u) && inside(1u) && inside(2u))
+                return false;
+        }
+    }
+    return true;
+}
+
 GsRegion primitiveBounds(const GSPrimitiveBatch &batch) {
     return primitiveBounds(batch, batch.state.context);
 }
@@ -1093,6 +1137,44 @@ struct SdlGpuBackend::Impl {
             vertices[at + i] = *corners[i];
     }
 
+    void appendQuad(const GsGpuVertex &a, const GsGpuVertex &b, const GsGpuVertex &c, const GsGpuVertex &d) {
+        for (const GsGpuVertex *vertex : {&a, &b, &c, &a, &c, &d})
+            vertices.push_back(*vertex);
+    }
+
+    void appendLine(const GsGpuVertex &v0, const GsGpuVertex &v1, float thickness) {
+        float dx = v1.x - v0.x;
+        float dy = v1.y - v0.y;
+        const float length = std::sqrt(dx * dx + dy * dy);
+        if (length < 1.0e-6f) {
+            GsGpuVertex a = v0, b = v0, c = v0, d = v0;
+            b.x += thickness;
+            c.x += thickness;
+            c.y += thickness;
+            d.y += thickness;
+            appendQuad(a, b, c, d);
+            return;
+        }
+        // Half a pixel either side of the centre line.
+        const float nx = -dy / length * 0.5f * thickness;
+        const float ny = dx / length * 0.5f * thickness;
+        GsGpuVertex a = v0, b = v0, c = v1, d = v1;
+        a.x = v0.x + nx;
+        a.y = v0.y + ny;
+        b.x = v0.x - nx;
+        b.y = v0.y - ny;
+        c.x = v1.x - nx;
+        c.y = v1.y - ny;
+        d.x = v1.x + nx;
+        d.y = v1.y + ny;
+        appendQuad(a, b, c, d);
+    }
+
+    // How thick points and lines are in a target of this scale, see appendPrimitive().
+    static float thicknessAt(GsScale scale) {
+        return static_cast<float>(1.0 / std::min(scale.factor(), 1.0));
+    }
+
     // Expands one GS primitive into triangles. Points and lines become thin
     // quads rather than host points and lines, whose rasterisation rules and
     // width limits vary by driver. `thickness` is theirs in GS pixels: one, or
@@ -1105,14 +1187,6 @@ struct SdlGpuBackend::Impl {
         const GSDrawState &state = batch.state;
         auto convert = [&](const GSVertex &vertex) {
             return makeVertex(vertex, state, offsetX, offsetY, depthScale);
-        };
-        auto quad = [&](GsGpuVertex a, GsGpuVertex b, GsGpuVertex c, GsGpuVertex d) {
-            vertices.push_back(a);
-            vertices.push_back(b);
-            vertices.push_back(c);
-            vertices.push_back(a);
-            vertices.push_back(c);
-            vertices.push_back(d);
         };
 
         switch (state.prim.type) {
@@ -1127,40 +1201,13 @@ struct SdlGpuBackend::Impl {
             c.y = a.y + thickness;
             d.x = a.x;
             d.y = a.y + thickness;
-            quad(a, b, c, d);
+            appendQuad(a, b, c, d);
             break;
         }
         case GS_PRIM_LINE:
-        case GS_PRIM_LINESTRIP: {
-            const GsGpuVertex v0 = convert(batch.vertices[0]);
-            const GsGpuVertex v1 = convert(batch.vertices[1]);
-            float dx = v1.x - v0.x;
-            float dy = v1.y - v0.y;
-            const float length = std::sqrt(dx * dx + dy * dy);
-            if (length < 1.0e-6f) {
-                GsGpuVertex a = v0, b = v0, c = v0, d = v0;
-                b.x += thickness;
-                c.x += thickness;
-                c.y += thickness;
-                d.y += thickness;
-                quad(a, b, c, d);
-                break;
-            }
-            // Half a pixel either side of the centre line.
-            const float nx = -dy / length * 0.5f * thickness;
-            const float ny = dx / length * 0.5f * thickness;
-            GsGpuVertex a = v0, b = v0, c = v1, d = v1;
-            a.x = v0.x + nx;
-            a.y = v0.y + ny;
-            b.x = v0.x - nx;
-            b.y = v0.y - ny;
-            c.x = v1.x - nx;
-            c.y = v1.y - ny;
-            d.x = v1.x + nx;
-            d.y = v1.y + ny;
-            quad(a, b, c, d);
+        case GS_PRIM_LINESTRIP:
+            appendLine(convert(batch.vertices[0]), convert(batch.vertices[1]), thickness);
             break;
-        }
         case GS_PRIM_TRIANGLE:
         case GS_PRIM_TRISTRIP:
         case GS_PRIM_TRIFAN:
@@ -1989,7 +2036,7 @@ struct SdlGpuBackend::Impl {
                 // Nor may a texture the queue holds take new contents.
                 std::string textureError;
                 if (!batches.empty() &&
-                    (textures->evictionImminent() || pendingDrawsTouch(textures->sourcePagesFor(state)) ||
+                    (textures->evictionImminent(state) || pendingDrawsTouch(textures->sourcePagesFor(state)) ||
                      textures->changeAffectsQueue(state, queueSerial, textureError))) {
                     if (!flushDraws())
                         return;
@@ -2081,7 +2128,7 @@ struct SdlGpuBackend::Impl {
 
         const uint32_t firstVertex = static_cast<uint32_t>(vertices.size());
         appendPrimitive(batch, offsetX, offsetY, depthScale,
-                        static_cast<float>(1.0 / std::min(color->scale.factor(), 1.0)));
+                        thicknessAt(color->scale));
         const uint32_t addedVertices = static_cast<uint32_t>(vertices.size()) - firstVertex;
         if (addedVertices == 0u)
             return;
@@ -2182,7 +2229,7 @@ struct SdlGpuBackend::Impl {
     }
 
     // -----------------------------------------------------------------
-    // Triangles and sprites with the state of the one before
+    // Triangles, lines and sprites with the state of the one before
     // -----------------------------------------------------------------
 
     static constexpr int kAlphaUnused = -2;
@@ -2201,10 +2248,13 @@ struct SdlGpuBackend::Impl {
         int fixedAlpha = kAlphaUnused;
         uint32_t rowsSent = 0u;
         bool rowsSuffice = false;
-        uint32_t corners = 3u; // two: sprites
+        uint32_t corners = 3u; // two: sprites and lines
+        bool line = false;
+        float thickness = 1.0f;     // of the lines
         bool pieceOf2d = false; // see followPicture
         GsScale scale;
         float offsetX = 0.0f, offsetY = 0.0f, depthScale = 0.0f;
+        float sampleScale = 0.0f; // for missesPixels(), 0: not known
         // The pages of the target, to mark those a triangle touches.
         GsPageExtent page{};
         uint32_t firstPage = 0u, pagesPerRow = 1u;
@@ -2220,13 +2270,13 @@ struct SdlGpuBackend::Impl {
         const bool triangle = batch.vertexCount == 3u && state.prim.type >= GS_PRIM_TRIANGLE && state.prim.type <= GS_PRIM_TRIFAN;
         // The text: blended sprites of a texture, so none replaces what was there.
         const bool sprite = batch.vertexCount == 2u && state.prim.type == GS_PRIM_SPRITE && state.prim.tme && state.prim.abe;
-        if (off || (!triangle && !sprite) ||
+        // The black outlines of the characters.
+        const bool line = batch.vertexCount == 2u && (state.prim.type == GS_PRIM_LINE || state.prim.type == GS_PRIM_LINESTRIP);
+        if (off || (!triangle && !sprite && !line) ||
             otherTexture || draw.source || draw.snapshotOf || batches.empty() || (draw.color->base & 31u) != 0u)
             return;
         repeat.sourcePages.reset();
         if (state.prim.tme) {
-            if (textures->evictionImminent())
-                return;
             repeat.sourcePages = textures->sourcePagesFor(state);
             // The next one has to wait for what is queued.
             if (pendingDrawsTouch(repeat.sourcePages))
@@ -2249,10 +2299,13 @@ struct SdlGpuBackend::Impl {
         repeat.rowsSent = rowsSent;
         repeat.rowsSuffice = rowsSuffice;
         repeat.corners = batch.vertexCount;
+        repeat.line = line;
+        repeat.thickness = thicknessAt(draw.color->scale);
         repeat.pieceOf2d = pieceOf2d;
         repeat.scale = draw.color->scale;
         repeat.offsetX = static_cast<float>(state.context.xyoffset.ofx) / 16.0f;
         repeat.offsetY = static_cast<float>(state.context.xyoffset.ofy) / 16.0f;
+        repeat.sampleScale = repeat.scale.whole() > 1u ? 0.0f : static_cast<float>(repeat.scale.factor());
         repeat.depthScale = 1.0f / static_cast<float>(depthMaximumForPsm(state.context.zbuf.psm));
         repeat.firstPage = draw.color->base >> 5u;
         repeat.pagesPerRow = std::max<uint32_t>(std::max<uint32_t>(draw.color->bufferWidth, 1u) * 64u /
@@ -2272,7 +2325,10 @@ struct SdlGpuBackend::Impl {
         if (!repeat.valid || triangle.vertexCount != repeat.corners)
             return false;
         const GSContext &context = repeat.state.context;
-        const GsRegion written = drawnPixels(triangle, repeat.state, repeat.scale);
+        static const bool all = std::getenv("DQ8_GFX_ALL_TRIANGLES") != nullptr;
+        const bool missed = repeat.corners == 3u && repeat.sampleScale != 0.0f && !all &&
+                            missesPixels(triangle, repeat.offsetX, repeat.offsetY, repeat.sampleScale);
+        const GsRegion written = missed ? GsRegion{} : drawnPixels(triangle, repeat.state, repeat.scale);
         if (written.empty()) {
             ++stats.primitivesSubmitted;
             ++primitivesSubmitted;
@@ -2297,12 +2353,14 @@ struct SdlGpuBackend::Impl {
             ++frameNow.pieces;
 
         GsAlphaRange alpha{255u, 0u};
-        for (uint32_t i = repeat.corners == 2u ? 1u : 0u; i < repeat.corners; ++i)
+        for (uint32_t i = repeat.corners == 2u && !repeat.line ? 1u : 0u; i < repeat.corners; ++i)
             alpha.merge({triangle.vertices[i].a, triangle.vertices[i].a});
         const auto convert = [&](const GSVertex &vertex) {
             return makeVertex(vertex, repeat.state, repeat.offsetX, repeat.offsetY, repeat.depthScale);
         };
-        if (repeat.corners == 2u) {
+        if (repeat.line) {
+            appendLine(convert(triangle.vertices[0]), convert(triangle.vertices[1]), repeat.thickness);
+        } else if (repeat.corners == 2u) {
             appendSprite(convert(triangle.vertices[0]), convert(triangle.vertices[1]));
         } else {
             const size_t at = vertices.size();
