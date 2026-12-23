@@ -5,8 +5,9 @@
 [ -f "$GAMEDIR/vk/img_icd.json" ] && export VK_ICD_FILENAMES="$GAMEDIR/vk/img_icd.json"
 # The pipelines the game needs, made before it starts, and the driver's
 # compiled code for them, kept from one run to the next.
-mkdir -p "$GAMEDIR/gpu-pipelines"
-export DQ8_GFX_PIPELINE_DIR="$GAMEDIR/gpu-pipelines"
+export DQ8_GFX_PIPELINE_DIR="${DQ8_GFX_PIPELINE_DIR:-$GAMEDIR/gpu-pipelines}"
+mkdir -p "$DQ8_GFX_PIPELINE_DIR"
+export DQ8_GFX_KNOWN_PIPELINES="$GAMEDIR/known-pipelines.txt"
 # Knulli has no libgbm, so SDL's KMSDRM driver cannot start: use the
 # offscreen driver, whose Vulkan surface our SDL3 patch puts on the
 # screen through VK_KHR_display.

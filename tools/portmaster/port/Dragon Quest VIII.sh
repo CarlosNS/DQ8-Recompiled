@@ -51,6 +51,10 @@ fi
 export SDL_GAMECONTROLLERCONFIG="$sdl_controllerconfig"
 export LD_LIBRARY_PATH="$GAMEDIR/libs.${DEVICE_ARCH}:$LD_LIBRARY_PATH"
 export PS2X_FULLSCREEN=1
+# With less than this left (MB), the game saves by itself, starts again and
+# goes on: the system would end it otherwise. The log says every 5 minutes how
+# much there is.
+export PS2X_RENEW_BELOW_MB="${PS2X_RENEW_BELOW_MB:-110}" PS2X_MEMORY_LOG="${PS2X_MEMORY_LOG:-300}"
 
 ARGS=("$GAMEDIR/disc/SLES_539.74" --iso="$ISO" --cd-root="$GAMEDIR/disc" --config="$GAMEDIR/dq8.conf")
 

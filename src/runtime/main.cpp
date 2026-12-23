@@ -15,6 +15,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -31,6 +32,7 @@
 #include "game_config.h"
 #include "game_menu.h"
 #include "perf_monitor.h"
+#include "memory_guard.h"
 #include "save_slots.h"
 #include "game_addresses.h"
 #include "ps2_recompiled_functions.h"
@@ -51,6 +53,7 @@
 #include "gfx/backends/sdlgpu/sdlgpu_backend.h"
 #include "gfx/backends/sdlgpu/sdlgpu_scale.h"
 #include "gfx/backends/sdlgpu/sdlgpu_submitter.h"
+#include "gfx/backends/sdlgpu/sdlgpu_timing.h"
 #include "game_menu_gpu.h"
 #include "ui/ui_overlay.h"
 #include "../../tools/runtime/gs_fan_probe.h"
@@ -807,11 +810,20 @@ int main(int argc, char **argv)
                           double(pictures.merged - lastPictures.merged) / seconds,
                           double(pictures.refused - lastPictures.refused) / seconds, percent[11], percent[12]);
             lastPictures = pictures;
-            return std::string(line);
+            const dq8::gfx::GpuHeldMemory held = dq8::gfx::gpuHeldMemory();
+            const auto megabytes = [&](int kind) { return double(held.bytes[kind]) / (1024.0 * 1024.0); };
+            char memory[200];
+            std::snprintf(memory, sizeof(memory),
+                          "\n[perf]   GPU memory asked for: %u textures %.1f MB, %u targets %.1f MB, %u buffers %.1f MB",
+                          held.count[held.kTextures], megabytes(held.kTextures), held.count[held.kTargets],
+                          megabytes(held.kTargets), held.count[held.kBuffers], megabytes(held.kBuffers));
+            return std::string(line) + memory;
         });
 #endif
     dq8::perf::start(runtime);
+    std::optional<dq8::MemoryGuard> memoryGuard(std::in_place, [&slots] { slots.renew(); });
     runtime.run();
+    memoryGuard.reset();
     dq8::perf::finish();
 
 #if defined(DQ8_HAS_SDLGPU)

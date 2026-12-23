@@ -11,6 +11,8 @@
 // DQ8_GFX_TIMING=2 also prints the passes, copies and uploads one by one
 // ("[gfx-order]"), to see which of them could go together.
 
+#include "sdlgpu_timing.h"
+
 #include <SDL3/SDL_gpu.h>
 
 #include <atomic>
@@ -20,6 +22,7 @@
 #include <cstdlib>
 #include <map>
 #include <mutex>
+#include <unordered_map>
 
 namespace {
 
@@ -131,7 +134,50 @@ uint64_t regionBytes(const SDL_GPUTextureRegion *region) {
     return region ? uint64_t(region->w) * region->h * (region->d ? region->d : 1u) * 4u : 0u;
 }
 
+// What the renderer holds on the GPU, by the size it asked for.
+struct Held {
+    std::mutex mutex;
+    struct Item {
+        uint64_t bytes;
+        int kind;
+    };
+    std::unordered_map<const void *, Item> items;
+    dq8::gfx::GpuHeldMemory total;
+
+    void add(const void *object, uint64_t bytes, int kind) {
+        if (!object)
+            return;
+        std::lock_guard lock(mutex);
+        items[object] = {bytes, kind};
+        ++total.count[kind];
+        total.bytes[kind] += bytes;
+    }
+    void remove(const void *object) {
+        std::lock_guard lock(mutex);
+        const auto found = items.find(object);
+        if (found == items.end())
+            return;
+        --total.count[found->second.kind];
+        total.bytes[found->second.kind] -= found->second.bytes;
+        items.erase(found);
+    }
+};
+
+Held &held() {
+    static Held *const instance = new Held; // textures go away after main() too
+    return *instance;
+}
+
 } // namespace
+
+namespace dq8::gfx {
+
+GpuHeldMemory gpuHeldMemory() {
+    std::lock_guard lock(held().mutex);
+    return held().total;
+}
+
+} // namespace dq8::gfx
 
 extern "C" {
 
@@ -161,6 +207,7 @@ void __real_SDL_BlitGPUTexture(SDL_GPUCommandBuffer *, const SDL_GPUBlitInfo *);
 bool __real_SDL_WaitAndAcquireGPUSwapchainTexture(SDL_GPUCommandBuffer *, SDL_Window *, SDL_GPUTexture **, Uint32 *, Uint32 *);
 void __real_SDL_UploadToGPUBuffer(SDL_GPUCopyPass *, const SDL_GPUTransferBufferLocation *, const SDL_GPUBufferRegion *, bool);
 SDL_GPUBuffer *__real_SDL_CreateGPUBuffer(SDL_GPUDevice *, const SDL_GPUBufferCreateInfo *);
+void __real_SDL_ReleaseGPUBuffer(SDL_GPUDevice *, SDL_GPUBuffer *);
 
 SDL_GPUCommandBuffer *__wrap_SDL_AcquireGPUCommandBuffer(SDL_GPUDevice *d) {
     Scope s(kAcquireCommandBuffer); return __real_SDL_AcquireGPUCommandBuffer(d);
@@ -201,16 +248,24 @@ void __wrap_SDL_UnmapGPUTransferBuffer(SDL_GPUDevice *d, SDL_GPUTransferBuffer *
     Scope s(kUnmap); __real_SDL_UnmapGPUTransferBuffer(d, b);
 }
 SDL_GPUTransferBuffer *__wrap_SDL_CreateGPUTransferBuffer(SDL_GPUDevice *d, const SDL_GPUTransferBufferCreateInfo *i) {
-    Scope s(kCreateTransferBuffer, i ? i->size : 0u); return __real_SDL_CreateGPUTransferBuffer(d, i);
+    Scope s(kCreateTransferBuffer, i ? i->size : 0u);
+    SDL_GPUTransferBuffer *const made = __real_SDL_CreateGPUTransferBuffer(d, i);
+    held().add(made, i->size, dq8::gfx::GpuHeldMemory::kBuffers);
+    return made;
 }
 void __wrap_SDL_ReleaseGPUTransferBuffer(SDL_GPUDevice *d, SDL_GPUTransferBuffer *b) {
-    Scope s(kReleaseTransferBuffer); __real_SDL_ReleaseGPUTransferBuffer(d, b);
+    Scope s(kReleaseTransferBuffer); held().remove(b); __real_SDL_ReleaseGPUTransferBuffer(d, b);
 }
 SDL_GPUTexture *__wrap_SDL_CreateGPUTexture(SDL_GPUDevice *d, const SDL_GPUTextureCreateInfo *i) {
-    Scope s(kCreateTexture, i ? uint64_t(i->width) * i->height * 4u : 0u); return __real_SDL_CreateGPUTexture(d, i);
+    const uint64_t bytes = i ? uint64_t(i->width) * i->height * 4u : 0u;
+    Scope s(kCreateTexture, bytes);
+    SDL_GPUTexture *const made = __real_SDL_CreateGPUTexture(d, i);
+    const bool target = i && (i->usage & (SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET)) != 0u;
+    held().add(made, bytes, target ? dq8::gfx::GpuHeldMemory::kTargets : dq8::gfx::GpuHeldMemory::kTextures);
+    return made;
 }
 void __wrap_SDL_ReleaseGPUTexture(SDL_GPUDevice *d, SDL_GPUTexture *t) {
-    Scope s(kReleaseTexture); __real_SDL_ReleaseGPUTexture(d, t);
+    Scope s(kReleaseTexture); held().remove(t); __real_SDL_ReleaseGPUTexture(d, t);
 }
 SDL_GPUGraphicsPipeline *__wrap_SDL_CreateGPUGraphicsPipeline(SDL_GPUDevice *d, const SDL_GPUGraphicsPipelineCreateInfo *i) {
     Scope s(kCreatePipeline); return __real_SDL_CreateGPUGraphicsPipeline(d, i);
@@ -247,7 +302,14 @@ void __wrap_SDL_UploadToGPUBuffer(SDL_GPUCopyPass *p, const SDL_GPUTransferBuffe
     Scope s(kUploadBuffer, t ? t->size : 0u); __real_SDL_UploadToGPUBuffer(p, f, t, cycle);
 }
 SDL_GPUBuffer *__wrap_SDL_CreateGPUBuffer(SDL_GPUDevice *d, const SDL_GPUBufferCreateInfo *i) {
-    Scope s(kCreateBuffer); return __real_SDL_CreateGPUBuffer(d, i);
+    Scope s(kCreateBuffer);
+    SDL_GPUBuffer *const made = __real_SDL_CreateGPUBuffer(d, i);
+    held().add(made, i ? i->size : 0u, dq8::gfx::GpuHeldMemory::kBuffers);
+    return made;
+}
+
+void __wrap_SDL_ReleaseGPUBuffer(SDL_GPUDevice *d, SDL_GPUBuffer *b) {
+    held().remove(b); __real_SDL_ReleaseGPUBuffer(d, b);
 }
 
 } // extern "C"

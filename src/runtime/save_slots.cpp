@@ -99,8 +99,13 @@ SaveSlots::SaveSlots(PS2Runtime &runtime, std::string folder, std::function<void
     : m_runtime(runtime), m_folder(std::move(folder)), m_restart(std::move(restart)) {}
 
 void SaveSlots::restartIfAsked() const {
-    if (!m_restartFile.empty())
-        m_restart(m_restartFile);
+    std::string file;
+    {
+        std::lock_guard lock(m_mutex);
+        file = m_restartFile;
+    }
+    if (!file.empty())
+        m_restart(file);
 }
 
 std::string SaveSlots::path(int slot, const char *extension) const {
@@ -164,9 +169,35 @@ bool SaveSlots::load(int slot) {
         std::fprintf(stderr, "[save] could not load %s: %s\n", path(slot, ".sav").c_str(), error.c_str());
         return false;
     }
-    m_restartFile = path(slot, ".sav");
+    {
+        std::lock_guard lock(m_mutex);
+        m_restartFile = path(slot, ".sav");
+    }
     m_runtime.requestStop();
     return true;
+}
+
+void SaveSlots::renew() {
+    {
+        std::lock_guard lock(m_mutex);
+        if (m_saving || !m_restartFile.empty())
+            return;
+        m_saving = true;
+        m_outcome.reset();
+    }
+    std::error_code ignored;
+    std::filesystem::create_directories(m_folder, ignored);
+    const std::string file = (std::filesystem::path(m_folder) / "renew.sav").string();
+    ps2x::save::request(file, [this, file](const ps2x::save::Result &result) {
+        if (!result.ok)
+            std::fprintf(stderr, "[save] the game could not be saved to start again: %s\n", result.error.c_str());
+        std::lock_guard lock(m_mutex);
+        m_saving = false;
+        if (!result.ok)
+            return;
+        m_restartFile = file;
+        m_runtime.requestStop();
+    });
 }
 
 int startAgain(const std::vector<std::string> &arguments, const std::vector<std::string> &environment) {

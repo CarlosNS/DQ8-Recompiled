@@ -12,6 +12,7 @@
 
 #include <array>
 #include <cstdint>
+#include <iosfwd>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -297,6 +298,7 @@ public:
     // Makes the pipelines earlier runs needed at this resolution
     // (DQ8_GFX_PIPELINE_DIR), so that none has to be made during the game.
     void prepareKnownPipelines(GsScale scale);
+    void preparePipelines(std::istream &list, GsScale scale);
 
     size_t pipelineCount() const { return m_pipelines.size() + (m_reinterpretPipeline ? 1u : 0u) + (m_displayPipeline ? 1u : 0u); }
     bool framebufferFetch() const { return m_framebufferFetch; }

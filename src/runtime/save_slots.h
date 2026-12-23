@@ -48,7 +48,12 @@ public:
     // the slot cannot be loaded; the game then goes on.
     bool load(int slot);
 
-    // Once the game has ended: starts again if load() asked for it. Called with
+    // Saves to a file of its own and starts the game again from it, which gives
+    // back the memory it had gathered. Does nothing while something is being
+    // saved, or when this is no moment to save. Any thread.
+    void renew();
+
+    // Once the game has ended: starts again if load() or renew() asked for it. Called with
     // the window still open, because a graphics driver that fails to close it
     // must not cost the player the load. The system closes it.
     void restartIfAsked() const;
@@ -60,7 +65,7 @@ private:
     std::string m_folder;
     std::function<void(const std::string &)> m_restart;
     std::string m_restartFile;
-    mutable std::mutex m_mutex; // the two below, set by the thread that writes
+    mutable std::mutex m_mutex; // the two below and m_restartFile, set by the thread that writes
     bool m_saving = false;
     std::optional<Outcome> m_outcome;
 };
