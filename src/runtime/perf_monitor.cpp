@@ -10,6 +10,7 @@
 #include "runtime/ps2_save_state.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -35,6 +36,7 @@
 #include <sys/syscall.h>
 #include <sys/time.h>
 #include <sys/uio.h>
+#include <time.h>
 #include <ucontext.h>
 #include <unistd.h>
 
@@ -533,6 +535,8 @@ void logSummaryLocked(double elapsed)
         logLine("[perf] frames shown: whole run %.1f/s, second half %.1f/s", whole.second, second.second);
 }
 
+void writeVBlanks();
+
 void finishLocked()
 {
     if (g_finished.exchange(true))
@@ -552,7 +556,83 @@ void finishLocked()
                 static_cast<unsigned long long>(g_dropped.load()), g_config.profilePath.c_str());
     }
     logSummaryLocked(elapsed);
+    writeVBlanks();
     std::fflush(nullptr);
+}
+
+// ---------------------------------------------------------------------------
+// DQ8_PERF_VBLANKS=1: a line per guest vblank, PERF_LOG.vblanks. Averages over
+// a scene hide which thread holds up which frame.
+
+struct VBlankLine
+{
+    uint32_t micros, vsync, frames;
+    std::array<uint32_t, 5> cpuMicros;
+};
+constexpr std::array<const char *, 5> kFollowedThreads{"GameThread", "GeometryThread", "GSWorker", "GpuSubmit", "all"};
+std::mutex g_vblankMutex;
+std::vector<VBlankLine> g_vblankLines;
+
+uint64_t cpuMicros(clockid_t clock)
+{
+    timespec time{};
+    return clock_gettime(clock, &time) == 0 ? uint64_t(time.tv_sec) * 1000000u + uint64_t(time.tv_nsec) / 1000u : 0u;
+}
+
+// The clock of another thread's CPU time, as the kernel numbers them.
+clockid_t threadCpuClock(uint32_t tid)
+{
+    return static_cast<clockid_t>((~static_cast<uint32_t>(tid) << 3) | 6u);
+}
+
+void followVBlanks()
+{
+    std::array<uint32_t, kFollowedThreads.size() - 1u> tids{};
+    uint64_t last = 0u;
+    for (;;)
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        const uint64_t vsync = g_runtime->memory().gs().vsyncTick.load(std::memory_order_relaxed);
+        if (vsync == last || vsync < g_config.measureFromVsync)
+            continue;
+        if (std::find(tids.begin(), tids.end(), 0u) != tids.end())
+            for (const auto &[tid, stat] : readThreadStats())
+                for (size_t i = 0; i < tids.size(); ++i)
+                    if (stat.name == kFollowedThreads[i])
+                        tids[i] = tid;
+        last = vsync;
+        VBlankLine line{};
+        line.micros = static_cast<uint32_t>(secondsBetween(g_startTime, Clock::now()) * 1e6);
+        line.vsync = static_cast<uint32_t>(vsync);
+        line.frames = static_cast<uint32_t>(framesShown());
+        for (size_t i = 0; i < tids.size(); ++i)
+            line.cpuMicros[i] = tids[i] ? static_cast<uint32_t>(cpuMicros(threadCpuClock(tids[i]))) : 0u;
+        line.cpuMicros.back() = static_cast<uint32_t>(cpuMicros(CLOCK_PROCESS_CPUTIME_ID));
+        std::lock_guard<std::mutex> lock(g_vblankMutex);
+        g_vblankLines.push_back(line);
+    }
+}
+
+void writeVBlanks()
+{
+    std::lock_guard<std::mutex> lock(g_vblankMutex);
+    if (g_vblankLines.empty())
+        return;
+    FILE *out = std::fopen((g_config.perfLogPath + ".vblanks").c_str(), "w");
+    if (!out)
+        return;
+    std::fprintf(out, "# host us, vblank, frames, CPU us of:");
+    for (const char *name : kFollowedThreads)
+        std::fprintf(out, " %s", name);
+    std::fputc('\n', out);
+    for (const VBlankLine &line : g_vblankLines)
+    {
+        std::fprintf(out, "%u %u %u", line.micros, line.vsync, line.frames);
+        for (const uint32_t micros : line.cpuMicros)
+            std::fprintf(out, " %u", micros);
+        std::fputc('\n', out);
+    }
+    std::fclose(out);
 }
 
 // ---------------------------------------------------------------------------
@@ -955,6 +1035,8 @@ void start(PS2Runtime &runtime)
             static_cast<unsigned long long>(config.measureFromVsync),
             static_cast<unsigned long long>(config.exitAtVsync), config.exitAfter);
     std::thread(monitorLoop).detach();
+    if (!config.perfLogPath.empty() && envNumber("DQ8_PERF_VBLANKS", 0.0) > 0.0)
+        std::thread(followVBlanks).detach();
 }
 
 void finish()
