@@ -13,6 +13,7 @@ constexpr uint32_t kMinHeldBytes = 2048u; // palettes are read at once
 constexpr uint32_t kMaxHeldBytes = 512u * 1024u;
 constexpr size_t kMaxWaitingBytes = 8u * 1024u * 1024u;
 constexpr size_t kMaxWaiting = 256u;
+constexpr size_t kMaxGone = 64u;
 constexpr size_t kMaxBuffers = 16u;
 constexpr size_t kMaxFootprints = 1024u;
 
@@ -50,7 +51,7 @@ bool GsHeldWrites::canHold(const GSTransferCommand &command) {
 
 void GsHeldWrites::begin(uint8_t *memory, uint32_t size, const GSTransferCommand &command) {
     endCollecting(memory, size);
-    if (m_writes.size() >= kMaxWaiting || m_bytes >= kMaxWaitingBytes)
+    if (waiting() >= kMaxWaiting || m_bytes >= kMaxWaitingBytes)
         landAll(memory, size);
     m_collecting = true;
     m_arriving = command;
@@ -122,7 +123,7 @@ void GsHeldWrites::recycle(Payload &&payload) {
 GsHeldWrites::Write *GsHeldWrites::find(uint32_t id) {
     const auto found = std::lower_bound(m_writes.begin(), m_writes.end(), id,
                                         [](const Write &write, uint32_t wanted) { return write.id < wanted; });
-    return found != m_writes.end() && found->id == id ? &*found : nullptr;
+    return found != m_writes.end() && found->id == id && !found->gone() ? &*found : nullptr;
 }
 
 const GsHeldWrites::Footprint &GsHeldWrites::footprint(const GSTransferCommand &command) {
@@ -147,8 +148,6 @@ void GsHeldWrites::add(const GSTransferCommand &command, Payload &&payload) {
     write.command = command;
     write.payload = std::move(payload);
     const bool allLanes = command.bitbltbuf.dpsm != GS_PSM_T8H;
-    m_marked.assign(m_writes.size(), 0u);
-    bool dropped = false;
     const Footprint &covered = footprint(command);
     write.blocks = static_cast<uint32_t>(covered.blocks.size());
     write.pages = covered.pages;
@@ -170,23 +169,18 @@ void GsHeldWrites::add(const GSTransferCommand &command, Payload &&payload) {
         }
         if (--older->owned != 0u)
             continue;
-        m_marked[static_cast<size_t>(older - m_writes.data())] = 1u;
-        dropped = true;
+        ++m_stats.dropped;
+        m_stats.droppedBytes += older->payload.size();
+        remove(*older);
+        older = nullptr;
     }
     write.owned = write.blocks;
-    if (dropped) {
-        for (size_t i = 0u; i < m_writes.size(); ++i) {
-            if (m_marked[i] == 0u)
-                continue;
-            ++m_stats.dropped;
-            m_stats.droppedBytes += m_writes[i].payload.size();
-        }
-        removeMarked();
-    }
+    compact();
     ++m_stats.held;
     m_stats.heldBytes += write.payload.size();
     m_bytes += write.payload.size();
     m_pages |= write.pages;
+    gsEachPage(write.pages, [&](uint32_t page) { ++m_pageWrites[page]; });
     m_writes.push_back(std::move(write));
 }
 
@@ -253,11 +247,13 @@ void GsHeldWrites::landMarked(uint8_t *memory, uint32_t size) {
             below |= m_writes[i].pages;
     }
     for (size_t i = 0u; i < m_writes.size(); ++i) {
-        if (m_marked[i] == 0u)
+        Write &write = m_writes[i];
+        if (m_marked[i] == 0u || write.gone())
             continue;
-        landWrite(memory, size, m_writes[i].command, m_writes[i].payload);
+        landWrite(memory, size, write.command, write.payload);
+        remove(write);
     }
-    removeMarked();
+    compact();
 }
 
 void GsHeldWrites::landWrite(uint8_t *memory, uint32_t size, const GSTransferCommand &command,
@@ -271,32 +267,32 @@ void GsHeldWrites::landWrite(uint8_t *memory, uint32_t size, const GSTransferCom
 }
 
 // Blocks keep the ids of removed writes; find() no longer knows them.
-void GsHeldWrites::removeMarked() {
-    size_t kept = 0u;
-    for (size_t i = 0u; i < m_writes.size(); ++i) {
-        if (m_marked[i] != 0u) {
-            m_bytes -= m_writes[i].payload.size();
-            recycle(std::move(m_writes[i].payload));
-            continue;
-        }
-        if (kept != i)
-            m_writes[kept] = std::move(m_writes[i]);
-        ++kept;
-    }
-    m_writes.resize(kept);
-    updatePages();
+void GsHeldWrites::remove(Write &write) {
+    m_bytes -= write.payload.size();
+    recycle(std::exchange(write.payload, {}));
+    gsEachPage(write.pages, [&](uint32_t page) {
+        if (--m_pageWrites[page] == 0u)
+            m_pages.reset(page);
+    });
+    write.pages.reset();
+    write.blocks = write.owned = 0u;
+    ++m_gone;
 }
 
-void GsHeldWrites::updatePages() {
-    m_pages.reset();
-    for (const Write &write : m_writes)
-        m_pages |= write.pages;
+void GsHeldWrites::compact() {
+    if (m_gone < kMaxGone && m_gone != m_writes.size())
+        return;
+    std::erase_if(m_writes, [](const Write &write) { return write.gone(); });
+    m_gone = 0u;
 }
 
 void GsHeldWrites::clear() {
     m_collecting = false;
-    m_marked.assign(m_writes.size(), 1u);
-    removeMarked();
+    for (Write &write : m_writes) {
+        if (!write.gone())
+            remove(write);
+    }
+    compact();
 }
 
 const uint8_t *GsHeldWrites::texture(uint32_t psm, uint32_t base, uint32_t bw, uint32_t width, uint32_t height) {

@@ -176,6 +176,8 @@ struct DrawBatch {
     // Of those, the ones that need not hold anything before these draws.
     GsPageSet replacedPages{};
     GsRegion replacedLast{}; // by the last ones: strips add up to whole pages
+    // Sprites that leave nothing of what is under them, see coversAll.
+    bool overwrites = false;
 
     void replaces(const GsRegion &region) {
         if (region.empty())
@@ -322,16 +324,18 @@ GsRegion opaqueSpriteBounds(const GSPrimitiveBatch &batch, const GsSurface &surf
             clipped(std::max(y0, y1), context.scissor.y0, context.scissor.y1 + 1u)};
 }
 
-// The pixels of which the draw leaves nothing: a sprite that writes every bit
-// and passes every test.
-GsRegion replacedRegion(const GSPrimitiveBatch &batch, const GsSurface &surface, const GsTestState &test) {
+// A sprite that writes every bit of its pixels and passes every test.
+bool overwritesPixels(const GSPrimitiveBatch &batch, const GsSurface &surface, const GsTestState &test) {
     const auto &state = batch.state;
-    const auto &context = state.context;
-    if (state.prim.type != GS_PRIM_SPRITE || batch.vertexCount != 2u || state.prim.abe ||
-        context.frame.fbmsk != 0u || surface.psm != GS_PSM_CT32 || test.destinationAlphaTestEnabled ||
-        (test.alphaTestEnabled && test.alphaTest != kAlphaAlways) ||
-        (test.depthTestEnabled && test.depthTest != kDepthAlways))
-        return {};
+    return state.prim.type == GS_PRIM_SPRITE && batch.vertexCount == 2u && !state.prim.abe &&
+           state.context.frame.fbmsk == 0u && surface.psm == GS_PSM_CT32 && !test.destinationAlphaTestEnabled &&
+           (!test.alphaTestEnabled || test.alphaTest == kAlphaAlways) &&
+           (!test.depthTestEnabled || test.depthTest == kDepthAlways);
+}
+
+// The whole pixels under a sprite that overwritesPixels().
+GsRegion replacedRegion(const GSPrimitiveBatch &batch) {
+    const auto &context = batch.state.context;
     const auto span = [](double a, double b, uint32_t low, uint32_t high, uint32_t &first, uint32_t &end) {
         if (!std::isfinite(a) || !std::isfinite(b))
             return false;
@@ -355,10 +359,7 @@ GsRegion replacedRegion(const GSPrimitiveBatch &batch, const GsSurface &surface,
 bool replacesSurface(const GSPrimitiveBatch &batch, const GsSurface &surface, const GsTestState &test) {
     const auto &state = batch.state;
     const auto &context = state.context;
-    if (state.prim.type != GS_PRIM_SPRITE || batch.vertexCount != 2u || state.prim.abe ||
-        context.frame.fbmsk != 0u || surface.psm != GS_PSM_CT32 || test.destinationAlphaTestEnabled ||
-        (test.alphaTestEnabled && test.alphaTest != kAlphaAlways) ||
-        (test.depthTestEnabled && test.depthTest != kDepthAlways))
+    if (!overwritesPixels(batch, surface, test))
         return false;
     if (context.scissor.x0 != 0u || context.scissor.y0 != 0u || context.scissor.x1 + 1u < surface.width ||
         context.scissor.y1 + 1u < surface.height)
@@ -2125,8 +2126,11 @@ struct SdlGpuBackend::Impl {
         if (draw.snapshotOf)
             pendingSurfacePages |= draw.snapshotOf->pages | tailPages;
 
-        if (!alphaPass && !color->needsUpload.empty() && draw.source != color && draw.snapshotOf != color)
-            draw.replaces(replacedRegion(batch, *color, test));
+        if (!alphaPass && !color->needsUpload.empty() && draw.source != color && draw.snapshotOf != color &&
+            overwritesPixels(batch, *color, test)) {
+            draw.overwrites = true;
+            draw.replaces(replacedRegion(batch));
+        }
 
         // Merge into the open batch when nothing about the state changed. The
         // frontend hands over one primitive at a time, so without this every
@@ -2150,6 +2154,7 @@ struct SdlGpuBackend::Impl {
             batches.back().sourceReads.merge(draw.sourceReads);
             batches.back().writtenPages |= draw.writtenPages;
             batches.back().replaces(draw.replacedLast);
+            batches.back().overwrites = batches.back().overwrites && draw.overwrites;
             notePending(draw.color, draw.writtenPages);
         } else {
             notePending(draw.color, draw.writtenPages);
@@ -2563,6 +2568,58 @@ struct SdlGpuBackend::Impl {
         return {uint32_t(std::ceil(x0)), uint32_t(std::ceil(y0)), uint32_t(std::ceil(x1)), uint32_t(std::ceil(y1))};
     }
 
+    // Whether the sprites of a batch leave none of the region out, be it with
+    // one or with several that meet where they like: DQ8 scrolls a texture
+    // through a small target as two or four of them. For a few only.
+    static bool coversAll(const DrawBatch &batch, const GsGpuVertex *all, const GsRegion &region) {
+        constexpr uint32_t kMost = 6u;
+        const uint32_t count = batch.vertexCount / 6u;
+        if (count == 0u || count > kMost || batch.vertexCount % 6u != 0u || region.empty())
+            return false;
+        struct Box {
+            double x0, y0, x1, y1;
+        };
+        const double factor = batch.color->scale.factor();
+        const SDL_Rect &clip = batch.scissor;
+        const Box whole{std::max<double>(region.x0, 0.0), std::max<double>(region.y0, 0.0), double(region.x1), double(region.y1)};
+        std::array<Box, kMost> boxes;
+        std::array<double, 2u * kMost + 2u> xs, ys;
+        size_t edges = 0u;
+        const auto edge = [&](double x, double y) {
+            xs[edges] = std::clamp(x, whole.x0, whole.x1);
+            ys[edges++] = std::clamp(y, whole.y0, whole.y1);
+        };
+        edge(whole.x0, whole.y0);
+        edge(whole.x1, whole.y1);
+        for (uint32_t i = 0u; i < count; ++i) {
+            const GsGpuVertex *v = all + batch.firstVertex + i * 6u;
+            // As quad() lays out a sprite.
+            if (v[1].x != v[2].x || v[1].y != v[0].y || v[5].x != v[0].x || v[5].y != v[2].y)
+                return false;
+            Box &box = boxes[i];
+            box = {std::max<double>(std::min(v[0].x, v[2].x), clip.x / factor), std::max<double>(std::min(v[0].y, v[2].y), clip.y / factor),
+                   std::min<double>(std::max(v[0].x, v[2].x), (clip.x + clip.w) / factor),
+                   std::min<double>(std::max(v[0].y, v[2].y), (clip.y + clip.h) / factor)};
+            edge(box.x0, box.y0);
+            edge(box.x1, box.y1);
+        }
+        std::sort(xs.begin(), xs.begin() + edges);
+        std::sort(ys.begin(), ys.begin() + edges);
+        // Every cell between the edges has to lie in one of them.
+        for (size_t row = 0u; row + 1u < edges; ++row) {
+            for (size_t column = 0u; column + 1u < edges; ++column) {
+                const Box cell{xs[column], ys[row], xs[column + 1u], ys[row + 1u]};
+                if (!(cell.x0 < cell.x1) || !(cell.y0 < cell.y1))
+                    continue;
+                if (std::none_of(boxes.begin(), boxes.begin() + count, [&](const Box &box) {
+                        return box.x0 <= cell.x0 && box.y0 <= cell.y0 && box.x1 >= cell.x1 && box.y1 >= cell.y1;
+                    }))
+                    return false;
+            }
+        }
+        return true;
+    }
+
     // Whether a pass starts by drawing over all of its target, so that what was
     // there need not be read back; `depthToo`: over all of the depths as well.
     bool drawsOverAll(const PassPlan &plan, bool &depthToo) const {
@@ -2578,6 +2635,10 @@ struct SdlGpuBackend::Impl {
                 key.colorWriteMask != 0xfu || (batch.depth && key.depthCompare != SDL_GPU_COMPAREOP_ALWAYS))
                 return false;
             depthToo = depthToo && batch.depth && key.depthWrite != 0u;
+            if (index == plan.first && coversAll(batch, sentVertices, whole)) {
+                depthToo = depthToo && plan.depth->width == plan.color->width && plan.depth->height == plan.color->height;
+                return true;
+            }
             const double factor = plan.color->scale.factor();
             const SDL_Rect &clip = batch.scissor;
             for (uint32_t i = 0u; i + 6u <= batch.vertexCount; i += 6u) {
@@ -3246,7 +3307,9 @@ struct SdlGpuBackend::Impl {
         std::string error;
         for (DrawBatch &batch : batches) {
             // The first queued primitive can replace every pixel an upload would supply.
-            if (batch.color && batch.overwritten.contains(batch.color->needsUpload))
+            if (batch.color && (batch.overwritten.contains(batch.color->needsUpload) ||
+                                (batch.overwrites && !batch.color->needsUpload.empty() &&
+                                 coversAll(batch, vertices.data(), batch.color->needsUpload))))
                 batch.color->nothingStale();
             else if (batch.color && batch.color->pageWise())
                 batch.color->stalePages &= ~batch.replacedPages;

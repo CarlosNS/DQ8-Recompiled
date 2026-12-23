@@ -44,7 +44,7 @@ public:
     // Whether a transfer is worth holding, and covers whole blocks only.
     static bool canHold(const GSTransferCommand &command);
 
-    bool empty() const { return m_writes.empty() && !m_collecting; }
+    bool empty() const { return waiting() == 0u && !m_collecting; }
 
     // Starts holding a transfer, and takes its data as it comes, in quadwords.
     // It joins the others once complete. Something that looks at its blocks
@@ -100,6 +100,11 @@ private:
         GsPageSet pages;
         uint32_t blocks = 0u, owned = 0u; // of its own blocks, those with nothing newer over all of them
         bool highByteCovered = false;     // a newer T8H write lies over part of it
+
+        // Dropped or landed. Its place in the list goes later, with others: a
+        // frame drops hundreds, and moving the rest up for each took longer
+        // than the writes themselves.
+        bool gone() const { return blocks == 0u; }
     };
 
     // The blocks a transfer covers, in the order of its pixels. Games send the
@@ -117,13 +122,16 @@ private:
     Write *find(uint32_t id);
     // The write that holds all of a rectangle, with nothing newer over it.
     Write *holding(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x1, uint32_t y1);
-    void removeMarked();
+    void remove(Write &write);
+    void compact(); // when enough are gone
     void recycle(Payload &&payload);
-    void updatePages();
+    size_t waiting() const { return m_writes.size() - m_gone; }
 
     std::vector<Write> m_writes; // oldest first
+    size_t m_gone = 0u;
     std::vector<uint8_t> m_marked; // one per write
-    GsPageSet m_pages;
+    GsPageSet m_pages;             // of all of them
+    std::array<uint16_t, kGsPageCount> m_pageWrites{}; // how many lie on each
     bool m_collecting = false;
     GSTransferCommand m_arriving{};
     GsPageSet m_arrivingPages;

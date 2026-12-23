@@ -22,6 +22,18 @@ inline constexpr uint32_t kGsPageCount = kGsVramBytes / kGsPageBytes;
 
 using GsPageSet = std::bitset<kGsPageCount>;
 
+template <typename Call>
+void gsEachPage(const GsPageSet &pages, Call call) {
+#ifdef __GLIBCXX__
+    for (size_t page = pages._Find_first(); page < pages.size(); page = pages._Find_next(page))
+        call(static_cast<uint32_t>(page));
+#else
+    for (size_t page = 0u; page < pages.size(); ++page)
+        if (pages.test(page))
+            call(static_cast<uint32_t>(page));
+#endif
+}
+
 // Pixel dimensions of one 8 KiB page in a given PSM. Zero for PSMs with no
 // defined page geometry, which callers must treat as "assume everything".
 struct GsPageExtent {

@@ -9,6 +9,7 @@
 #include "gfx/gs/gs_vram.h"
 
 #include "runtime/gs/gs_cpu_backend.h"
+#include "runtime/gs/ps2_gs_memory.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -544,6 +545,29 @@ bool heldWritesCase() {
     return true;
 }
 
+// A row read at once is the row read pixel by pixel.
+bool rowReadsCase() {
+    std::mt19937 random(3u);
+    std::vector<uint8_t> memory = seedVram(5u), got(1024u * 4u);
+    dq8::gfx::GsVram vram;
+    vram.attach(memory.data(), kVramBytes);
+    for (uint32_t step = 0u; step < 20000u; ++step) {
+        const uint32_t base = random() % 0x4000u, bw = 1u + random() % 10u, x = random() % 128u, y = random() % 256u;
+        const uint32_t count = 1u + random() % 512u;
+        const bool depth = random() % 4u == 0u;
+        (depth ? GSMem::ReadRowZ32 : GSMem::ReadRowCT32)(memory.data(), base, bw, x, y, count, got.data());
+        for (uint32_t i = 0u; i < count; ++i) {
+            uint32_t pixel;
+            std::memcpy(&pixel, got.data() + i * 4u, 4u);
+            if (pixel == vram.read(depth ? GS_PSM_Z32 : GS_PSM_CT32, base, bw, x + i, y))
+                continue;
+            std::fprintf(stderr, "FAIL: a row read at once, base %x, width %u, %u,%u\n", base, bw, x + i, y);
+            return false;
+        }
+    }
+    return true;
+}
+
 // Page marking drives cache invalidation, so an under-marked range is a
 // silently stale texture. Checked against pixel addresses rather than itself.
 bool pageMarkingCase() {
@@ -724,7 +748,7 @@ bool rasterThreadsCase() {
 int main() {
     if (!hostToLocalCase() || !hostToLocalChunkedCase() || !hostToLocalOddWidthCase() || !payloadCarryCase() ||
         !ct24CarryCase() || !localToLocalCase() || !localToHostCase() ||
-        !heldWritesCase() || !pageMarkingCase() || !offsetPageMarkingCase() || !rasterThreadsCase())
+        !heldWritesCase() || !rowReadsCase() || !pageMarkingCase() || !offsetPageMarkingCase() || !rasterThreadsCase())
         return 1;
     std::printf("PASS: GS transfer engine matches the CPU oracle\n");
     return 0;

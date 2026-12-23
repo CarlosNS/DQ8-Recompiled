@@ -367,11 +367,12 @@ skipped: no $STATES/$STATE.sav$NEEDS"
       sleep 1
     done
   ) > "$RUN/watch.txt" 2>&1 &
-  # Every 30 s, per thread: CPU time, time spent waiting for a CPU, and how
-  # often it slept by itself or was pushed off (sched.txt).
+  # After 4 s and then every 30, per thread: CPU time, time spent waiting for
+  # a CPU, and how often it slept by itself or was pushed off (sched.txt).
   (
+    REST=4
     while kill -0 "$DQ8_PID" 2>/dev/null; do
-      sleep 30
+      sleep "$REST"; REST=30
       echo "== $(date +%T)"
       for t in /proc/"$DQ8_PID"/task/*; do
         echo "$(cat "$t/comm" 2>/dev/null) schedstat=$(cat "$t/schedstat" 2>/dev/null)" \

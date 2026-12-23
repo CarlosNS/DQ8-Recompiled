@@ -160,18 +160,6 @@ void dumpTexture(const GsTextureKey &key,
                  static_cast<unsigned long long>(opaque));
 }
 
-template <typename Call>
-void forEachPage(const GsPageSet &pages, Call call) {
-#ifdef __GLIBCXX__
-    for (size_t page = pages._Find_first(); page < pages.size(); page = pages._Find_next(page))
-        call(static_cast<uint32_t>(page));
-#else
-    for (size_t page = 0u; page < pages.size(); ++page)
-        if (pages.test(page))
-            call(static_cast<uint32_t>(page));
-#endif
-}
-
 // FNV-1a. Not cryptographic, and does not need to be: a texture pack holds
 // thousands of entries, not billions.
 constexpr uint64_t kHashSeed = 1469598103934665603ull;
@@ -330,7 +318,7 @@ void GsTextureCache::invalidate(const GsPageSet &pages, InvalidationSource sourc
     // Mapping pages to texels belongs at consumption, not at each of the
     // movie's 896 tiny writes.
     ++m_writes;
-    forEachPage(pages, [&](uint32_t page) {
+    gsEachPage(pages, [&](uint32_t page) {
         if ((lanes & kGsColorBytes) != 0u)
             m_colorWritten[page] = m_writes;
         if ((lanes & kGsHighByte) != 0u)
@@ -583,10 +571,10 @@ SDL_GPUTexture *GsTextureCache::acquire(const GSDrawState &state, uint64_t queue
             return nullptr;
         GsPageSet pages;
         markTexelPages(key, pages);
-        forEachPage(pages, [&](uint32_t page) { entry.texelPages.push_back(static_cast<uint16_t>(page)); });
+        gsEachPage(pages, [&](uint32_t page) { entry.texelPages.push_back(static_cast<uint16_t>(page)); });
         pages.reset();
         markClutPages(key, pages);
-        forEachPage(pages, [&](uint32_t page) { entry.clutPages.push_back(static_cast<uint16_t>(page)); });
+        gsEachPage(pages, [&](uint32_t page) { entry.clutPages.push_back(static_cast<uint16_t>(page)); });
         entry.seenWrites = m_writes;
         found = m_entries.emplace(key, std::move(entry)).first;
     }
@@ -969,6 +957,12 @@ void GsTextureCache::markClutReads(const GsTextureKey &key, GsPageSet &pages) co
     const bool fourBit = key.psm == GS_PSM_T4 || key.psm == GS_PSM_T4HL || key.psm == GS_PSM_T4HH;
     const uint32_t count = fourBit ? 16u : 256u;
     const uint32_t bw = std::max<uint32_t>(key.texclut & 0xffu, 1u);
+    // CSM1 stores a whole palette as a square, in an order of its own.
+    if (!fourBit && key.csm == 0u && key.csa == 0u) {
+        const uint32_t x = (key.texclut >> 8u) & 0xffu, y = key.texclut >> 16u;
+        m_targets.markReadPagesCt32(pages, key.cbp, bw, {x, y, x + 16u, y + 16u});
+        return;
+    }
     for (uint32_t i = 0u; i < count; ++i) {
         const uint32_t index = resolveClutIndex(i, key.cpsm, key.csm, key.csa, key.psm);
         const uint32_t x = ((key.texclut >> 8u) & 0xffu) + (index & 15u);
