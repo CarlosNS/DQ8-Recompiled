@@ -700,6 +700,14 @@ void reportInterval(double span, uint64_t vsyncs, uint64_t frames, const std::ma
     }
     s_geometry = geometry;
 
+    static Ps2GsQueueStats s_queue;
+    const Ps2GsQueueStats queue = ps2GsQueueStats();
+    if (queue.idleNanos > s_queue.idleNanos)
+        logLine("[perf]   queue to the GS thread: full %.0f%% of the time, that thread without work %.0f%%",
+                100.0 * static_cast<double>(queue.fullNanos - s_queue.fullNanos) / (1e9 * span),
+                100.0 * static_cast<double>(queue.idleNanos - s_queue.idleNanos) / (1e9 * span));
+    s_queue = queue;
+
     // Of those bytes, the ones nobody had to copy.
     static PS2GuestSourceStats s_sources;
     const PS2GuestSourceStats sources = ps2GuestSourceStats();
