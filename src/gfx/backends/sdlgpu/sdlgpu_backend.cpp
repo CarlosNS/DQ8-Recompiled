@@ -217,6 +217,9 @@ struct DrawBatch {
     bool pageCopy = false;
     // Of the texture. Nobody knows what is in a live target.
     GsAlphaRange textureAlpha;
+    // Of the vertices, noted as they come: reading them all again at the flush
+    // misses the cache of a small device. Not kept for page copies and blurs.
+    GsAlphaRange vertexAlpha{255u, 0u};
     // The live target is read by the sampler alone, see simplifyReads.
     bool plainRead = false;
     // Stores the alpha of the batch before it, see alphaPass.
@@ -2072,6 +2075,8 @@ struct SdlGpuBackend::Impl {
         const uint32_t addedVertices = static_cast<uint32_t>(vertices.size()) - firstVertex;
         if (addedVertices == 0u)
             return;
+        for (size_t i = firstVertex; i < vertices.size(); ++i)
+            draw.vertexAlpha.merge({vertices[i].a, vertices[i].a});
 
         ++stats.primitivesDrawn;
         stats.trianglesDrawn += addedVertices / 3u;
@@ -2123,6 +2128,7 @@ struct SdlGpuBackend::Impl {
             batches[open - 1u].sameStateAs(alphaDraw)) {
             for (size_t index = open - 2u; index < open; ++index) {
                 batches[index].vertexCount += addedVertices;
+                batches[index].vertexAlpha.merge(draw.vertexAlpha);
                 batches[index].written.merge(draw.written);
                 batches[index].sourceReads.merge(draw.sourceReads);
                 batches[index].writtenPages |= draw.writtenPages;
@@ -2130,6 +2136,7 @@ struct SdlGpuBackend::Impl {
             notePending(draw.color, draw.writtenPages);
         } else if (!alphaPass && open >= 1u && batches.back().sameStateAs(draw)) {
             batches.back().vertexCount += addedVertices;
+            batches.back().vertexAlpha.merge(draw.vertexAlpha);
             batches.back().written.merge(draw.written);
             batches.back().sourceReads.merge(draw.sourceReads);
             batches.back().writtenPages |= draw.writtenPages;
@@ -2271,6 +2278,9 @@ struct SdlGpuBackend::Impl {
         if (repeat.pieceOf2d)
             ++frameNow.pieces;
 
+        GsAlphaRange alpha{255u, 0u};
+        for (uint32_t i = repeat.corners == 2u ? 1u : 0u; i < repeat.corners; ++i)
+            alpha.merge({triangle.vertices[i].a, triangle.vertices[i].a});
         const auto convert = [&](const GSVertex &vertex) {
             return makeVertex(vertex, repeat.state, repeat.offsetX, repeat.offsetY, repeat.depthScale);
         };
@@ -2286,9 +2296,11 @@ struct SdlGpuBackend::Impl {
         DrawBatch &last = batches.back();
         DrawBatch *const first = repeat.pair ? &last - 1 : nullptr;
         last.vertexCount += added;
+        last.vertexAlpha.merge(alpha);
         last.written.merge(written);
         if (first) {
             first->vertexCount += added;
+            first->vertexAlpha.merge(alpha);
             first->written.merge(written);
         }
         // As gsMarkPages does, but nearly always they are marked already.
@@ -2786,12 +2798,9 @@ struct SdlGpuBackend::Impl {
             // The alpha they store must be the same throughout, since the last
             // one drawn is the one that stays.
             size_t end = i;
-            const uint8_t alpha = countsInto(batches[i]) ? vertices[batches[i].firstVertex].a : uint8_t(0u);
+            const uint8_t alpha = countsInto(batches[i]) ? batches[i].vertexAlpha.least : uint8_t(0u);
             const auto sameAlpha = [&](const DrawBatch &batch) {
-                for (uint32_t v = 0u; v < batch.vertexCount; ++v)
-                    if (vertices[batch.firstVertex + v].a != alpha)
-                        return false;
-                return true;
+                return batch.vertexAlpha.least == alpha && batch.vertexAlpha.most == alpha;
             };
             const DrawBatch *kinds[2] = {};
             uint32_t vertexCounts[2] = {};
@@ -3005,19 +3014,11 @@ struct SdlGpuBackend::Impl {
     // The alpha the pixels of a batch come out with, 0..255. False: anything.
     bool drawnAlpha(const DrawBatch &batch, float &least, float &most) const {
         const uint32_t control = batch.fragmentUniforms.control[0], function = batch.fragmentUniforms.control[2];
-        uint8_t low = 255u, high = 0u;
         const bool textured = (control & kFragFlagTme) != 0u;
         const bool textureOnly = textured && (control & kFragFlagTcc) != 0u &&
                                  (function == kTexDecal || function == kTexHighlight2);
-        if (!textureOnly) {
-            for (uint32_t i = 0u; i < batch.vertexCount; ++i) {
-                const uint8_t alpha = vertices[batch.firstVertex + i].a;
-                low = std::min(low, alpha);
-                high = std::max(high, alpha);
-            }
-        }
-        least = low;
-        most = high;
+        least = batch.vertexAlpha.least;
+        most = batch.vertexAlpha.most;
         if (!textured || (control & kFragFlagTcc) == 0u)
             return true;
         const float textureLeast = batch.textureAlpha.least, textureMost = batch.textureAlpha.most;
