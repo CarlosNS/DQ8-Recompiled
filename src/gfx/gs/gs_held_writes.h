@@ -13,6 +13,7 @@
 
 #include "gfx/gs/gs_vram.h"
 
+#include "runtime/gs/gs_kept_upload.h"
 #include "runtime/gs/gs_types.h"
 
 #include <array>
@@ -31,6 +32,12 @@ struct GsHeldWriteStats {
     uint64_t copies = 0u;
 };
 
+// Who holds the bytes of an upload, when they need no copy: at most one.
+struct GsPayloadOwner {
+    std::vector<uint8_t> *vector = nullptr; // it may be taken, its bytes stay where they are
+    const GSKeptBytes *kept = nullptr;
+};
+
 class GsHeldWrites {
 public:
     // Whether a transfer is worth holding, and covers whole blocks only.
@@ -44,8 +51,7 @@ public:
     // has to follow it.
     void begin(uint8_t *memory, uint32_t size, const GSTransferCommand &command);
     bool collecting() const { return m_collecting; }
-    // `owner` is the vector that holds data, when the caller is done with it.
-    void collect(const uint8_t *data, uint32_t bytes, std::vector<uint8_t> *owner = nullptr);
+    void collect(const uint8_t *data, uint32_t bytes, const GsPayloadOwner &owner = {});
     // Another transfer begins; an incomplete one lands.
     void endCollecting(uint8_t *memory, uint32_t size);
 
@@ -69,24 +75,41 @@ public:
     const GsHeldWriteStats &stats() const { return m_stats; }
 
 private:
+    // Bytes of its own, or somebody else's that stay as they are.
+    class Payload {
+    public:
+        const uint8_t *data() const { return m_kept.lease ? m_kept.data : m_own.data(); }
+        size_t size() const { return m_kept.lease ? m_kept.size : m_own.size(); }
+        bool empty() const { return size() == 0u; }
+        // Whether it can hold these without a copy, after what it has; keep() does.
+        bool keeps(const uint8_t *next, const GSKeptBytes &from);
+        void keep(uint32_t more) { m_kept.size += more; }
+        bool kept() const { return m_kept.lease != nullptr; }
+        std::vector<uint8_t> &own(); // copies somebody else's
+
+    private:
+        std::vector<uint8_t> m_own;
+        GSKeptBytes m_kept;
+    };
+
     struct Write {
         uint32_t id = 0u; // 1 and up; newer ones are higher
         GSTransferCommand command{};
-        std::vector<uint8_t> payload;
+        Payload payload;
         GsPageSet pages;
         uint32_t blocks = 0u, owned = 0u; // of its own blocks, those with nothing newer over all of them
         bool highByteCovered = false;     // a newer T8H write lies over part of it
     };
 
-    void add(const GSTransferCommand &command, std::vector<uint8_t> &&payload);
+    void add(const GSTransferCommand &command, Payload &&payload);
     void landWrite(uint8_t *memory, uint32_t size, const GSTransferCommand &command,
-                   const std::vector<uint8_t> &payload);
+                   const Payload &payload);
     void landMarked(uint8_t *memory, uint32_t size);
     Write *find(uint32_t id);
     // The write that holds all of a rectangle, with nothing newer over it.
     Write *holding(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x1, uint32_t y1);
     void removeMarked();
-    void recycle(std::vector<uint8_t> &&buffer);
+    void recycle(Payload &&payload);
     void updatePages();
 
     std::vector<Write> m_writes; // oldest first
@@ -96,7 +119,7 @@ private:
     GSTransferCommand m_arriving{};
     GsPageSet m_arrivingPages;
     uint32_t m_arrivingBytes = 0u; // when complete
-    std::vector<uint8_t> m_arrived;
+    Payload m_arrived;
     size_t m_bytes = 0u;
     uint32_t m_nextId = 1u;
     std::array<uint32_t, kGsPageCount * 32u> m_newest{}; // a write's id, by block

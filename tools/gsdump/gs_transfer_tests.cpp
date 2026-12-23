@@ -447,11 +447,15 @@ bool heldWritesCase() {
             const uint32_t value = random();
             for (size_t i = 0u; i < payload.size(); ++i)
                 payload[i] = static_cast<uint8_t>(i * 31u + value + (i >> 8u));
+            // Half of them stay as they are and need no copy.
+            const auto lease = pick(2u) == 0u ? std::make_shared<std::vector<uint8_t>>(payload) : nullptr;
+            const uint8_t *const sent = lease ? lease->data() : payload.data();
             const size_t chunk = pick(3u) == 0u ? 16u * (1u + pick(100u)) : payload.size();
             for (size_t offset = 0u; offset < payload.size() && (offset == 0u || pick(200u) != 0u); offset += chunk) {
                 const uint32_t count = static_cast<uint32_t>(std::min(chunk, payload.size() - offset));
                 directEngine.upload(payload.data() + offset, count);
-                waitingEngine.upload(payload.data() + offset, count);
+                const GSKeptBytes kept{sent + offset, count, 1u, lease};
+                waitingEngine.upload(sent + offset, count, {.kept = lease && pick(50u) != 0u ? &kept : nullptr});
                 const GSTransferSnapshot a = directEngine.snapshot(), b = waitingEngine.snapshot();
                 // The position of a finished transfer means nothing.
                 if ((a.direction == 0u && (a.x != b.x || a.y != b.y)) || a.copiedPixels != b.copiedPixels || a.totalPixels != b.totalPixels ||
@@ -468,15 +472,19 @@ bool heldWritesCase() {
             // A face, a sheet of eyes, and one of them put on the face.
             const uint32_t face = pick(8u) * 32u, sheet = (8u + pick(8u)) * 32u;
             std::vector<uint8_t> payload(128u * 128u);
+            std::vector<std::shared_ptr<std::vector<uint8_t>>> kept;
             for (const uint32_t place : {face, sheet}) {
                 for (uint8_t &texel : payload)
                     texel = static_cast<uint8_t>(random());
                 const GSTransferCommand sent = makeTransfer(0u, place, 2u, GS_PSM_T8H, 0u, 0u, 128u, 128u);
-                for (GsTransferEngine *engine : {&directEngine, &waitingEngine}) {
-                    engine->begin(sent);
-                    engine->upload(payload.data(), static_cast<uint32_t>(payload.size()));
-                }
+                directEngine.begin(sent);
+                directEngine.upload(payload.data(), static_cast<uint32_t>(payload.size()));
+                kept.push_back(std::make_shared<std::vector<uint8_t>>(payload));
+                const GSKeptBytes bytes{kept.back()->data(), static_cast<uint32_t>(payload.size()), 1u, kept.back()};
+                waitingEngine.begin(sent);
+                waitingEngine.upload(bytes.data, bytes.size, {.kept = &bytes});
             }
+            const std::vector<uint8_t> faceSent = *kept.front();
             GSTransferCommand patch = makeTransfer(2u, face, 2u, GS_PSM_T8H, static_cast<uint32_t>(pick(64u)),
                                                    static_cast<uint32_t>(pick(64u)), 1u + pick(64u), 1u + pick(64u));
             patch.bitbltbuf.sbp = static_cast<uint16_t>(sheet);
@@ -486,6 +494,10 @@ bool heldWritesCase() {
             patch.trxpos.ssay = static_cast<uint16_t>(pick(64u));
             directEngine.begin(patch);
             waitingEngine.begin(patch);
+            if (*kept.front() != faceSent) {
+                std::fprintf(stderr, "FAIL: a copy was made in bytes that belong to somebody else\n");
+                return false;
+            }
             const uint8_t *texels = waitingVram.held().texture(GS_PSM_T8H, face, 2u, 128u, 128u);
             for (uint32_t i = 0u; i < 128u * 128u && texels; ++i) {
                 if (texels[i] != directVram.read(GS_PSM_T8H, face, 2u, i % 128u, i / 128u)) {

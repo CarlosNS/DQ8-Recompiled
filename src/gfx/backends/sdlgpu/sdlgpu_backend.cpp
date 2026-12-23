@@ -4523,16 +4523,18 @@ void SdlGpuBackend::BeginTransfer(const GSTransferCommand &command) {
 }
 
 void SdlGpuBackend::UploadImage(const uint8_t *data, uint32_t sizeBytes) {
-    upload(data, sizeBytes, nullptr);
+    upload(data, sizeBytes, {});
 }
 
 void SdlGpuBackend::UploadImageOwned(std::vector<uint8_t> &bytes) {
-    upload(bytes.data(), static_cast<uint32_t>(bytes.size()), &bytes);
+    upload(bytes.data(), static_cast<uint32_t>(bytes.size()), {.vector = &bytes});
 }
 
-// `owner`, if given, is the vector that holds data; it may be taken, its
-// bytes stay where they are.
-void SdlGpuBackend::upload(const uint8_t *data, uint32_t sizeBytes, std::vector<uint8_t> *owner) {
+void SdlGpuBackend::UploadImageKept(const GSKeptBytes &bytes) {
+    upload(bytes.data, bytes.size, {.kept = &bytes});
+}
+
+void SdlGpuBackend::upload(const uint8_t *data, uint32_t sizeBytes, const GsPayloadOwner &owner) {
     std::lock_guard lock(m_impl->mutex);
     m_impl->repeat.valid = false;
     Impl::ScopedTimer timer(m_impl->backendNanos);
@@ -4568,7 +4570,7 @@ void SdlGpuBackend::upload(const uint8_t *data, uint32_t sizeBytes, std::vector<
     }
     m_impl->transfer->upload(data, sizeBytes, owner);
     if (m_impl->textures && data && sizeBytes != 0u)
-        m_impl->textures->nameUpload(command, before, m_impl->transfer->snapshot(), data, sizeBytes);
+        m_impl->textures->nameUpload(command, before, m_impl->transfer->snapshot(), data, sizeBytes, owner.kept);
     if (m_impl->coveredTransferOpen) {
         const auto state = m_impl->transfer->snapshot();
         m_impl->coveredTransferOpen = state.direction == 0u && state.copiedPixels < state.totalPixels;

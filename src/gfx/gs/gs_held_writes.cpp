@@ -64,29 +64,46 @@ void GsHeldWrites::begin(uint8_t *memory, uint32_t size, const GSTransferCommand
     gsMarkPages(m_arrivingPages, command.bitbltbuf.dbp, std::max<uint32_t>(command.bitbltbuf.dbw, 1u),
                 command.bitbltbuf.dpsm, command.trxreg.rrw, command.trxreg.rrh);
     if (!m_buffers.empty()) {
-        m_arrived = std::move(m_buffers.back());
+        m_arrived.own() = std::move(m_buffers.back());
         m_buffers.pop_back();
+        m_arrived.own().clear();
     }
-    m_arrived.clear();
 }
 
-void GsHeldWrites::collect(const uint8_t *data, uint32_t bytes, std::vector<uint8_t> *owner) {
-    // A transfer in one piece keeps the buffer it came in.
-    if (owner && m_arrived.empty() && data == owner->data() && bytes >= m_arrivingBytes) {
-        recycle(std::move(m_arrived));
-        m_arrived = std::move(*owner);
-        m_arrived.resize(m_arrivingBytes);
-        m_collecting = false;
-        add(m_arriving, std::move(m_arrived));
-        return;
+bool GsHeldWrites::Payload::keeps(const uint8_t *next, const GSKeptBytes &from) {
+    if (empty()) {
+        m_kept = {next, 0u, from.version, from.lease};
+        return m_kept.lease != nullptr;
     }
+    return m_kept.lease && m_kept.lease == from.lease && m_kept.data + m_kept.size == next;
+}
+
+std::vector<uint8_t> &GsHeldWrites::Payload::own() {
+    if (m_kept.lease) {
+        m_own.assign(m_kept.data, m_kept.data + m_kept.size);
+        m_kept = {};
+    }
+    return m_own;
+}
+
+void GsHeldWrites::collect(const uint8_t *data, uint32_t bytes, const GsPayloadOwner &owner) {
     // The last quadword can reach past the last pixel.
-    bytes = std::min(bytes, m_arrivingBytes - static_cast<uint32_t>(m_arrived.size()));
-    m_arrived.insert(m_arrived.end(), data, data + bytes);
+    const uint32_t wanted = std::min(bytes, m_arrivingBytes - static_cast<uint32_t>(m_arrived.size()));
+    if (owner.kept && m_arrived.keeps(data, *owner.kept)) {
+        m_arrived.keep(wanted);
+    } else if (owner.vector && m_arrived.empty() && data == owner.vector->data() && wanted == m_arrivingBytes) {
+        // A transfer in one piece keeps the buffer it came in.
+        recycle(std::exchange(m_arrived, {}));
+        m_arrived.own() = std::move(*owner.vector);
+        m_arrived.own().resize(wanted);
+    } else {
+        std::vector<uint8_t> &arrived = m_arrived.own();
+        arrived.insert(arrived.end(), data, data + wanted);
+    }
     if (m_arrived.size() < m_arrivingBytes)
         return;
     m_collecting = false;
-    add(m_arriving, std::move(m_arrived));
+    add(m_arriving, std::exchange(m_arrived, {}));
 }
 
 void GsHeldWrites::endCollecting(uint8_t *memory, uint32_t size) {
@@ -97,12 +114,14 @@ void GsHeldWrites::endCollecting(uint8_t *memory, uint32_t size) {
         land(memory, size, m_arrivingPages);
         landWrite(memory, size, m_arriving, m_arrived);
     }
-    recycle(std::move(m_arrived));
+    recycle(std::exchange(m_arrived, {}));
 }
 
-void GsHeldWrites::recycle(std::vector<uint8_t> &&buffer) {
-    if (m_buffers.size() < kMaxBuffers)
-        m_buffers.push_back(std::move(buffer));
+void GsHeldWrites::recycle(Payload &&payload) {
+    if (payload.kept())
+        payload = {}; // nobody has to wait for this lease
+    else if (m_buffers.size() < kMaxBuffers && payload.own().capacity() != 0u)
+        m_buffers.push_back(std::move(payload.own()));
 }
 
 GsHeldWrites::Write *GsHeldWrites::find(uint32_t id) {
@@ -111,7 +130,7 @@ GsHeldWrites::Write *GsHeldWrites::find(uint32_t id) {
     return found != m_writes.end() && found->id == id ? &*found : nullptr;
 }
 
-void GsHeldWrites::add(const GSTransferCommand &command, std::vector<uint8_t> &&payload) {
+void GsHeldWrites::add(const GSTransferCommand &command, Payload &&payload) {
     Write write;
     write.id = m_nextId++;
     write.command = command;
@@ -224,7 +243,7 @@ void GsHeldWrites::landMarked(uint8_t *memory, uint32_t size) {
 }
 
 void GsHeldWrites::landWrite(uint8_t *memory, uint32_t size, const GSTransferCommand &command,
-                             const std::vector<uint8_t> &payload) {
+                             const Payload &payload) {
     GSTransferSnapshot state{};
     state.direction = 0u;
     state.totalPixels = uint32_t(command.trxreg.rrw) * command.trxreg.rrh;
@@ -300,8 +319,9 @@ bool GsHeldWrites::copy(const GSTransferCommand &command) {
         return false;
     const size_t bytes = blt.dpsm == GS_PSM_CT32 ? 4u : 1u;
     const size_t fromPitch = from->command.trxreg.rrw * bytes, toPitch = to->command.trxreg.rrw * bytes;
+    uint8_t *const texels = to->payload.own().data();
     for (uint32_t y = 0u; y < height; ++y)
-        std::memcpy(to->payload.data() + (dy + y) * toPitch + dx * bytes,
+        std::memcpy(texels + (dy + y) * toPitch + dx * bytes,
                     from->payload.data() + (sy + y) * fromPitch + sx * bytes, width * bytes);
     m_copiedTo = to->command;
     ++m_stats.copies;

@@ -12,6 +12,7 @@
 #include "gfx/backends/sdlgpu/sdlgpu_targets.h"
 #include "gfx/gs/gs_vram.h"
 
+#include "runtime/gs/gs_kept_upload.h"
 #include "runtime/gs/gs_types.h"
 
 #include <SDL3/SDL_gpu.h>
@@ -151,7 +152,8 @@ public:
     // changed part of it there.
     void nameHeld(const GSTransferCommand &command);
     void nameUpload(const GSTransferCommand &command, const GSTransferSnapshot &before,
-                    const GSTransferSnapshot &after, const uint8_t *data, uint32_t sizeBytes);
+                    const GSTransferSnapshot &after, const uint8_t *data, uint32_t sizeBytes,
+                    const GSKeptBytes *kept = nullptr);
 
     const GsTextureCacheStats &stats() const { return m_stats; }
     void resetStats() { m_stats = {}; }
@@ -289,6 +291,12 @@ private:
     uint64_t m_writes = 0u;
     std::array<uint64_t, kGsPageCount> m_colorWritten{}, m_highWritten{};
     std::vector<UploadName> m_names;
+    // What the texels of uploads that stay as they are came out as, by place.
+    struct KeptHash {
+        uint64_t version = 0u, shape = 0u, texels = 0u;
+        uint32_t bytes = 0u;
+    };
+    std::unordered_map<const uint8_t *, KeptHash> m_keptHashes;
     uint64_t m_namesSerial = 1u;
     uint32_t m_loadRows = 0u;
     // rowsSent's last answer.

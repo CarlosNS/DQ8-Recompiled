@@ -6,6 +6,7 @@
 #include "ps2_runtime.h"
 #include "runtime/gs/gs_frame_stats.h"
 #include "runtime/ps2_geometry_stats.h"
+#include "runtime/ps2_guest_sources.h"
 #include "runtime/ps2_save_state.h"
 
 #include <algorithm>
@@ -618,6 +619,16 @@ void reportInterval(double span, uint64_t vsyncs, uint64_t frames, const std::ma
                 static_cast<double>(geometry.drains - s_geometry.drains) / span);
     }
     s_geometry = geometry;
+
+    // Of those bytes, the ones nobody had to copy.
+    static PS2GuestSourceStats s_sources;
+    const PS2GuestSourceStats sources = ps2GuestSourceStats();
+    if (sources.bytes > s_sources.bytes)
+        logLine("[perf]   sent without a copy: %.1f MB/s; pages kept %.0f/s, written again %.0f/s",
+                static_cast<double>(sources.bytes - s_sources.bytes) / (1e6 * span),
+                static_cast<double>(sources.copiedPages - s_sources.copiedPages) / span,
+                static_cast<double>(sources.writtenPages - s_sources.writtenPages) / span);
+    s_sources = sources;
     if (g_extraReport)
         logLine("[perf]   %s", g_extraReport(span).c_str());
 }

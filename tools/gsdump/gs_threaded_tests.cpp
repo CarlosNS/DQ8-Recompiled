@@ -1,3 +1,4 @@
+#include "runtime/gs/gs_kept_upload.h"
 #include "runtime/gs/gs_threaded_backend.h"
 #include "runtime/gs/gs_frontend.h"
 #include "runtime/gs/gs_run_backend.h"
@@ -198,6 +199,87 @@ void joinedUpload()
             require(between == interrupted, "upload pieces moved past another command");
         }
     }
+}
+
+class KeptProbe final : public Probe, public GSKeptUploadBackend
+{
+public:
+    using Probe::Probe;
+    void UploadImageKept(const GSKeptBytes &bytes) override { kept.push_back(bytes); }
+    std::vector<GSKeptBytes> kept;
+};
+
+void keptUpload()
+{
+    alignas(4096) static uint8_t page[4096];
+    for (size_t i = 0; i < sizeof(page); ++i) page[i] = static_cast<uint8_t>(i * 13u);
+    auto lease = std::make_shared<int>(0);
+    Record record;
+    auto probe = std::make_unique<KeptProbe>(record);
+    KeptProbe &seen = *probe;
+    GSThreadedBackend worker(std::move(probe));
+    GSTransferCommand transfer{};
+    transfer.bitbltbuf.dpsm = GS_PSM_CT32;
+    transfer.trxreg.rrw = 16;
+    transfer.trxreg.rrh = 16; // 1024 bytes
+    const auto upload = [&](const uint8_t *data, uint32_t size, bool kept) {
+        const GSKeptBytes bytes{data, size, 5u, lease};
+        g_gsKeptBytes = kept ? &bytes : nullptr;
+        worker.UploadImage(data, size);
+        g_gsKeptBytes = nullptr;
+    };
+    const uint8_t head[16] = {page[256], page[257], page[258], page[259], page[260], page[261], page[262], page[263],
+                              page[264], page[265], page[266], page[267], page[268], page[269], page[270], page[271]};
+    const uint8_t other[16] = {};
+
+    // All in one piece; a copied beginning that the kept page has as well; two
+    // kept pieces. None of them needs a copy.
+    worker.BeginTransfer(transfer);
+    upload(page + 256, 1024, true);
+    worker.BeginTransfer(transfer);
+    upload(head, 16, false);
+    upload(page + 272, 1008, true);
+    worker.BeginTransfer(transfer);
+    upload(page + 256, 512, true);
+    upload(page + 768, 512, true);
+    worker.Sync(GSSyncReason::Finish);
+    size_t bytes = 0u;
+    for (const GSKeptBytes &kept : seen.kept) {
+        require(kept.lease == lease && kept.version == 5u, "a kept upload lost its lease");
+        require(kept.data >= page + 256 && kept.data + kept.size <= page + 1280, "a kept upload moved");
+        bytes += kept.size;
+    }
+    // An idle worker may have fetched the first piece of a transfer already.
+    require(bytes == 3072u || bytes == 3056u, "kept uploads were copied");
+    // Different beginnings, or a copy that follows, make one of the bytes.
+    for (const bool keptFirst : {false, true}) {
+        seen.kept.clear();
+        record.events.clear();
+        worker.BeginTransfer(transfer);
+        if (keptFirst) {
+            upload(page, 1008, true);
+            upload(other, 16, false);
+        } else {
+            upload(other, 16, false);
+            upload(page + 16, 1008, true);
+        }
+        worker.Sync(GSSyncReason::Finish);
+        std::vector<uint8_t> copied;
+        for (size_t i = 0; i < record.events.size();) {
+            const uint32_t op = record.events[i], size = record.events[i + 1];
+            i += 2;
+            if (op == 5) for (uint32_t n = 0; n < size; ++n) copied.push_back(static_cast<uint8_t>(record.events[i++]));
+        }
+        size_t kept = 0u;
+        for (const GSKeptBytes &piece : seen.kept) kept += piece.size;
+        require(copied.size() + kept == 1024u, "an upload lost bytes");
+        const std::vector<uint8_t> tail(other, other + 16);
+        require(copied.size() >= 16u && (keptFirst ? std::equal(tail.begin(), tail.end(), copied.end() - 16)
+                                                   : std::equal(tail.begin(), tail.end(), copied.begin())),
+                "a copied piece changed");
+    }
+    require(lease.use_count() >= 1, "the lease is gone");
+    seen.kept.clear();
 }
 
 void boundedQueue()
@@ -533,6 +615,7 @@ int main()
     {
         orderedOwnership();
         joinedUpload();
+        keptUpload();
     boundedQueue();
         primitiveRuns();
         presentationBarrier();

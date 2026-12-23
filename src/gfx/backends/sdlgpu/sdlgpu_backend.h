@@ -6,6 +6,7 @@
 #pragma once
 
 #include "runtime/gs/gs_backend.h"
+#include "runtime/gs/gs_kept_upload.h"
 #include "runtime/gs/gs_run_backend.h"
 #include "gfx/backends/sdlgpu/sdlgpu_window.h"
 
@@ -114,7 +115,9 @@ struct SdlGpuStats {
     }
 };
 
-class SdlGpuBackend final : public GSRasterBackend, public GSRunBackend {
+struct GsPayloadOwner;
+
+class SdlGpuBackend final : public GSRasterBackend, public GSRunBackend, public GSKeptUploadBackend {
 public:
     SdlGpuBackend();
     ~SdlGpuBackend() override;
@@ -131,6 +134,7 @@ public:
     void BeginTransfer(const GSTransferCommand &command) override;
     void UploadImage(const uint8_t *data, uint32_t sizeBytes) override;
     void UploadImageOwned(std::vector<uint8_t> &bytes) override;
+    void UploadImageKept(const GSKeptBytes &bytes) override;
 
     void Flush() override;
     void TextureFlush() override;
@@ -209,7 +213,7 @@ public:
     void resetStats();
 
 private:
-    void upload(const uint8_t *data, uint32_t sizeBytes, std::vector<uint8_t> *owner);
+    void upload(const uint8_t *data, uint32_t sizeBytes, const GsPayloadOwner &owner);
     friend std::unique_ptr<SdlGpuBackend> createSdlGpuBackend(std::string &error);
 
     struct Impl;

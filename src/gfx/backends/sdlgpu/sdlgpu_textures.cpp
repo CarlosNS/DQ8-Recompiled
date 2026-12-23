@@ -27,6 +27,7 @@ constexpr uint64_t kIdleFrames = 300u;
 constexpr uint64_t kMaxIdleBytes = 64u << 20u;
 constexpr size_t kMaxSeenContents = 8192u;
 // Far more than the textures local memory holds at once.
+constexpr size_t kMaxKeptHashes = 4096u;
 constexpr size_t kMaxUploadNames = 128u;
 
 uint32_t rgba5551To8888(uint32_t value) {
@@ -343,7 +344,8 @@ void GsTextureCache::invalidate(const GsPageSet &pages, InvalidationSource sourc
 }
 
 void GsTextureCache::nameUpload(const GSTransferCommand &command, const GSTransferSnapshot &before,
-                                const GSTransferSnapshot &after, const uint8_t *data, uint32_t sizeBytes) {
+                                const GSTransferSnapshot &after, const uint8_t *data, uint32_t sizeBytes,
+                                const GSKeptBytes *kept) {
     static const bool disabled = std::getenv("DQ8_GFX_READ_UPLOADS") != nullptr;
     const uint32_t texelBytes = uploadedTexelBytes(command.bitbltbuf.dpsm);
     if (before.direction != 0u || before.totalPixels == 0u || texelBytes == 0u || disabled) {
@@ -374,10 +376,23 @@ void GsTextureCache::nameUpload(const GSTransferCommand &command, const GSTransf
         m_arrivingNamed = false;
         return;
     }
-    m_arriving.texels = hashBlocks(m_arriving.texels, data, last ? bytes : sizeBytes);
-    if (!last)
-        return;
-    m_arriving.texels = hashEnd(m_arriving.texels, data + bytes / 16u * 16u, size_t(before.totalPixels) * texelBytes);
+    KeptHash *known = nullptr;
+    if (kept && last && before.copiedPixels == 0u) {
+        if (m_keptHashes.size() >= kMaxKeptHashes)
+            m_keptHashes.clear();
+        known = &m_keptHashes[data];
+    }
+    if (known && known->version == kept->version && known->shape == m_arriving.texels && known->bytes == bytes) {
+        m_arriving.texels = known->texels;
+    } else {
+        const uint64_t shape = m_arriving.texels;
+        m_arriving.texels = hashBlocks(m_arriving.texels, data, last ? bytes : sizeBytes);
+        if (!last)
+            return;
+        m_arriving.texels = hashEnd(m_arriving.texels, data + bytes / 16u * 16u, size_t(before.totalPixels) * texelBytes);
+        if (known)
+            *known = {kept->version, shape, m_arriving.texels, bytes};
+    }
     m_arrivingNamed = false;
     if (m_names.size() < kMaxUploadNames) {
         m_names.push_back(m_arriving);
