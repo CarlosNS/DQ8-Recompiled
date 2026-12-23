@@ -902,17 +902,21 @@ bool GsTextureCache::resolveSource(const GsTextureKey &key, const GsRegion &regi
     const bool texelsOwned = m_targets.ownsAny(conservative, lanes);
     conservative.reset();
     markClutPages(key, conservative);
-    if (!texelsOwned && !m_targets.ownsAny(conservative)) return true;
+    const bool clutOwned = m_targets.ownsAny(conservative);
 
     GsPageSet pages;
-    if (key.psm == GS_PSM_CT32 || key.psm == GS_PSM_CT24 ||
-        key.psm == GS_PSM_T8H || key.psm == GS_PSM_T4HL || key.psm == GS_PSM_T4HH) {
-        m_targets.markReadPagesCt32(pages, key.tbp0, key.tbw, region);
-    } else if (!region.empty()) {
-        m_targets.markReadBlocks(pages, key.psm, key.tbp0, key.tbw, region);
+    if (texelsOwned) {
+        if (key.psm == GS_PSM_CT32 || key.psm == GS_PSM_CT24 ||
+            key.psm == GS_PSM_T8H || key.psm == GS_PSM_T4HL || key.psm == GS_PSM_T4HH) {
+            m_targets.markReadPagesCt32(pages, key.tbp0, key.tbw, region);
+        } else if (!region.empty()) {
+            m_targets.markReadBlocks(pages, key.psm, key.tbp0, key.tbw, region);
+        }
+        if (!m_targets.resolve(pages, error, lanes))
+            return false;
     }
-    if (texelsOwned && !m_targets.resolve(pages, error, lanes))
-        return false;
+    if (!clutOwned)
+        return true;
     pages.reset();
     markClutReads(key, pages);
     return m_targets.resolve(pages, error);
