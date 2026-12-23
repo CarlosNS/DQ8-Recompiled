@@ -14,6 +14,7 @@ constexpr uint32_t kMaxHeldBytes = 512u * 1024u;
 constexpr size_t kMaxWaitingBytes = 8u * 1024u * 1024u;
 constexpr size_t kMaxWaiting = 256u;
 constexpr size_t kMaxBuffers = 16u;
+constexpr size_t kMaxFootprints = 1024u;
 
 uint32_t heldBytes(const GSTransferCommand &command) {
     return uint32_t(command.trxreg.rrw) * command.trxreg.rrh * gsBitsPerPixel(command.bitbltbuf.dpsm) / 8u;
@@ -26,12 +27,6 @@ void eachBlock(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x0, uint32_t y
     for (uint32_t y = y0 / block.height * block.height; y < y1; y += block.height)
         for (uint32_t x = x0 / block.width * block.width; x < x1; x += block.width)
             visit(gsBlockAt(psm, base, bw, x, y));
-}
-
-template <typename Visit>
-void eachBlock(const GSTransferCommand &command, Visit &&visit) {
-    eachBlock(command.bitbltbuf.dpsm, command.bitbltbuf.dbp, std::max<uint32_t>(command.bitbltbuf.dbw, 1u), 0u, 0u,
-              command.trxreg.rrw, command.trxreg.rrh, visit);
 }
 
 } // namespace
@@ -130,6 +125,22 @@ GsHeldWrites::Write *GsHeldWrites::find(uint32_t id) {
     return found != m_writes.end() && found->id == id ? &*found : nullptr;
 }
 
+const GsHeldWrites::Footprint &GsHeldWrites::footprint(const GSTransferCommand &command) {
+    const GSBitBltBuf &blt = command.bitbltbuf;
+    const uint32_t bw = std::max<uint32_t>(blt.dbw, 1u), width = command.trxreg.rrw, height = command.trxreg.rrh;
+    const uint64_t key = uint64_t(blt.dbp) | uint64_t(bw) << 14u | uint64_t(blt.dpsm) << 20u |
+                         uint64_t(width) << 26u | uint64_t(height) << 38u;
+    if (m_footprints.size() >= kMaxFootprints)
+        m_footprints.clear();
+    Footprint &found = m_footprints[key];
+    if (found.blocks.empty())
+        eachBlock(blt.dpsm, blt.dbp, bw, 0u, 0u, width, height, [&](uint32_t block) {
+            found.blocks.push_back(static_cast<uint16_t>(block));
+            found.pages.set(block >> 5u);
+        });
+    return found;
+}
+
 void GsHeldWrites::add(const GSTransferCommand &command, Payload &&payload) {
     Write write;
     write.id = m_nextId++;
@@ -138,25 +149,30 @@ void GsHeldWrites::add(const GSTransferCommand &command, Payload &&payload) {
     const bool allLanes = command.bitbltbuf.dpsm != GS_PSM_T8H;
     m_marked.assign(m_writes.size(), 0u);
     bool dropped = false;
-    eachBlock(command, [&](uint32_t block) {
-        ++write.blocks;
-        write.pages.set(block >> 5u);
+    const Footprint &covered = footprint(command);
+    write.blocks = static_cast<uint32_t>(covered.blocks.size());
+    write.pages = covered.pages;
+    // Neighbours mostly belonged to the same write.
+    uint32_t lastId = 0u;
+    Write *older = nullptr;
+    for (const uint16_t block : covered.blocks) {
         const uint32_t before = std::exchange(m_newest[block], write.id);
-        if (before == 0u)
-            return;
-        Write *older = find(before);
+        if (before != lastId) {
+            lastId = before;
+            older = find(before);
+        }
         if (!older)
-            return;
+            continue;
         // One that only fills the high bytes leaves the rest of the older one.
         if (!allLanes && older->command.bitbltbuf.dpsm != GS_PSM_T8H) {
             older->highByteCovered = true;
-            return;
+            continue;
         }
         if (--older->owned != 0u)
-            return;
+            continue;
         m_marked[static_cast<size_t>(older - m_writes.data())] = 1u;
         dropped = true;
-    });
+    }
     write.owned = write.blocks;
     if (dropped) {
         for (size_t i = 0u; i < m_writes.size(); ++i) {
@@ -190,10 +206,12 @@ void GsHeldWrites::land(uint8_t *memory, uint32_t size, uint32_t psm, uint32_t b
     }
     m_marked.assign(m_writes.size(), 0u);
     bool any = false;
+    uint32_t lastId = 0u;
     eachBlock(psm, base, std::max<uint32_t>(bw, 1u), x0, y0, x1, y1, [&](uint32_t block) {
-        if (m_newest[block] == 0u)
+        if (m_newest[block] == lastId)
             return;
-        if (const Write *write = find(m_newest[block])) {
+        lastId = m_newest[block];
+        if (const Write *write = find(lastId)) {
             m_marked[static_cast<size_t>(write - m_writes.data())] = 1u;
             any = true;
         }

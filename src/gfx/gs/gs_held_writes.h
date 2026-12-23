@@ -19,6 +19,7 @@
 #include <array>
 #include <cstdint>
 #include <optional>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -101,6 +102,14 @@ private:
         bool highByteCovered = false;     // a newer T8H write lies over part of it
     };
 
+    // The blocks a transfer covers, in the order of its pixels. Games send the
+    // same ones to the same places again and again.
+    struct Footprint {
+        std::vector<uint16_t> blocks;
+        GsPageSet pages;
+    };
+    const Footprint &footprint(const GSTransferCommand &command);
+
     void add(const GSTransferCommand &command, Payload &&payload);
     void landWrite(uint8_t *memory, uint32_t size, const GSTransferCommand &command,
                    const Payload &payload);
@@ -123,6 +132,7 @@ private:
     size_t m_bytes = 0u;
     uint32_t m_nextId = 1u;
     std::array<uint32_t, kGsPageCount * 32u> m_newest{}; // a write's id, by block
+    std::unordered_map<uint64_t, Footprint> m_footprints;
     std::vector<std::vector<uint8_t>> m_buffers;
     std::optional<GSTransferCommand> m_copiedTo;
     GsHeldWriteStats m_stats;
