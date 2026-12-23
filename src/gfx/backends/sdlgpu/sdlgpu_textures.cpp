@@ -226,16 +226,18 @@ uint64_t partOf(const GsTextureKey &key, uint64_t texels) {
     return key.rows == key.height ? texels : hashStep(texels, key.height);
 }
 
-// Formats a host write carries exactly as readTexels lays them out, and how
-// many bytes a texel takes; 0 for the others.
-uint32_t uploadedTexelBytes(uint32_t psm) {
+// Formats whose texels a host write carries in the order of readTexels, and how
+// many bits each takes there; 0 for the others.
+uint32_t uploadedTexelBits(uint32_t psm) {
     switch (psm) {
     case GS_PSM_CT32:
     case GS_PSM_Z32:
-        return 4u;
+        return 32u;
     case GS_PSM_T8:
     case GS_PSM_T8H:
-        return 1u;
+        return 8u;
+    case GS_PSM_T4:
+        return 4u;
     default:
         return 0u;
     }
@@ -347,8 +349,8 @@ void GsTextureCache::nameUpload(const GSTransferCommand &command, const GSTransf
                                 const GSTransferSnapshot &after, const uint8_t *data, uint32_t sizeBytes,
                                 const GSKeptBytes *kept) {
     static const bool disabled = std::getenv("DQ8_GFX_READ_UPLOADS") != nullptr;
-    const uint32_t texelBytes = uploadedTexelBytes(command.bitbltbuf.dpsm);
-    if (before.direction != 0u || before.totalPixels == 0u || texelBytes == 0u || disabled) {
+    const uint32_t texelBits = uploadedTexelBits(command.bitbltbuf.dpsm);
+    if (before.direction != 0u || before.totalPixels == 0u || texelBits == 0u || disabled) {
         m_arrivingNamed = false;
         return;
     }
@@ -370,9 +372,9 @@ void GsTextureCache::nameUpload(const GSTransferCommand &command, const GSTransf
     if (!m_arrivingNamed)
         return;
     const bool last = after.copiedPixels >= before.totalPixels;
-    const uint32_t bytes = (before.totalPixels - before.copiedPixels) * texelBytes;
+    const uint32_t bytes = (before.totalPixels - before.copiedPixels) * texelBits / 8u;
     // Payloads come in quadwords, which is what the hash steps by.
-    if (last ? sizeBytes < bytes : sizeBytes % 16u != 0u || sizeBytes != (after.copiedPixels - before.copiedPixels) * texelBytes) {
+    if (last ? sizeBytes < bytes : sizeBytes % 16u != 0u || sizeBytes != (after.copiedPixels - before.copiedPixels) * texelBits / 8u) {
         m_arrivingNamed = false;
         return;
     }
@@ -389,7 +391,7 @@ void GsTextureCache::nameUpload(const GSTransferCommand &command, const GSTransf
         m_arriving.texels = hashBlocks(m_arriving.texels, data, last ? bytes : sizeBytes);
         if (!last)
             return;
-        m_arriving.texels = hashEnd(m_arriving.texels, data + bytes / 16u * 16u, size_t(before.totalPixels) * texelBytes);
+        m_arriving.texels = hashEnd(m_arriving.texels, data + bytes / 16u * 16u, size_t(before.totalPixels) * texelBits / 8u);
         if (known)
             *known = {kept->version, shape, m_arriving.texels, bytes};
     }
@@ -409,7 +411,7 @@ void GsTextureCache::nameHeld(const GSTransferCommand &command) {
         return;
     UploadName name{command.bitbltbuf.dbp, bufferWidth, psm, width, height, {}, 0u};
     gsMarkPages(name.pages, name.base, bufferWidth, psm, width, height);
-    name.texels = hashBytes(hashShape(width, height, psm), texels, size_t(width) * height * uploadedTexelBytes(psm));
+    name.texels = hashBytes(hashShape(width, height, psm), texels, size_t(width) * height * uploadedTexelBits(psm) / 8u);
     m_names.push_back(name);
     ++m_namesSerial;
 }
@@ -651,12 +653,22 @@ uint64_t GsTextureCache::readTexels(const GsTextureKey &key, const GsRegion &reg
     m_raw.resize(static_cast<size_t>(width) * region.height() * (indexed ? 1u : 4u));
     uint8_t *row = m_raw.data();
     if (!m_vram.held().empty()) {
-        const uint32_t texelBytes = uploadedTexelBytes(psm);
-        const uint8_t *sent = texelBytes == 0u ? nullptr :
+        const uint32_t texelBits = uploadedTexelBits(psm);
+        const uint8_t *sent = texelBits == 0u ? nullptr :
             m_vram.held().texture(psm, key.tbp0, key.tbw, key.width, key.rows);
         if (sent) {
-            for (uint32_t y = region.y0; y < region.y1; ++y, row += size_t(width) * texelBytes)
-                std::memcpy(row, sent + (size_t(y) * key.width + region.x0) * texelBytes, size_t(width) * texelBytes);
+            const size_t texelBytes = texelBits / 8u;
+            for (uint32_t y = region.y0; y < region.y1; ++y) {
+                const size_t first = size_t(y) * key.width + region.x0;
+                if (texelBits == 4u) {
+                    for (uint32_t x = 0u; x < width; ++x)
+                        row[x] = (sent[(first + x) / 2u] >> ((first + x) % 2u * 4u)) & 0x0fu;
+                    row += width;
+                    continue;
+                }
+                std::memcpy(row, sent + first * texelBytes, width * texelBytes);
+                row += width * texelBytes;
+            }
             return partOf(key, hashBytes(hashShape(key.width, key.rows, key.psm), m_raw.data(), m_raw.size()));
         }
         m_vram.settle(psm, key.tbp0, key.tbw, region.x0, region.y0, region.x1, region.y1);
@@ -715,7 +727,7 @@ std::optional<uint64_t> GsTextureCache::nameBlocks(const GsTextureKey &key) {
         return std::nullopt;
     if (!m_vram.held().empty()) {
         // One that waits whole, in its texels' order, is read as it is.
-        if (uploadedTexelBytes(psm) != 0u && m_vram.held().texture(psm, key.tbp0, key.tbw, key.width, key.rows))
+        if (uploadedTexelBits(psm) != 0u && m_vram.held().texture(psm, key.tbp0, key.tbw, key.width, key.rows))
             return std::nullopt;
         m_vram.settle(psm, key.tbp0, key.tbw, 0u, 0u, key.width, key.rows);
     }

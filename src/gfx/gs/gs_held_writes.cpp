@@ -16,7 +16,7 @@ constexpr size_t kMaxWaiting = 256u;
 constexpr size_t kMaxBuffers = 16u;
 
 uint32_t heldBytes(const GSTransferCommand &command) {
-    return uint32_t(command.trxreg.rrw) * command.trxreg.rrh * (command.bitbltbuf.dpsm == GS_PSM_CT32 ? 4u : 1u);
+    return uint32_t(command.trxreg.rrw) * command.trxreg.rrh * gsBitsPerPixel(command.bitbltbuf.dpsm) / 8u;
 }
 
 template <typename Visit>
@@ -38,7 +38,7 @@ void eachBlock(const GSTransferCommand &command, Visit &&visit) {
 
 bool GsHeldWrites::canHold(const GSTransferCommand &command) {
     const uint32_t psm = command.bitbltbuf.dpsm;
-    if (command.direction != 0u || (psm != GS_PSM_CT32 && psm != GS_PSM_T8 && psm != GS_PSM_T8H))
+    if (command.direction != 0u || (psm != GS_PSM_CT32 && psm != GS_PSM_T8 && psm != GS_PSM_T8H && psm != GS_PSM_T4))
         return false;
     const uint32_t width = command.trxreg.rrw, height = command.trxreg.rrh;
     const uint32_t bw = std::max<uint32_t>(command.bitbltbuf.dbw, 1u);

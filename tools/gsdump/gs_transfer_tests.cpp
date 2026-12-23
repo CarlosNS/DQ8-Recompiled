@@ -420,6 +420,7 @@ bool heldWritesCase() {
     constexpr uint32_t kPsms[] = {GS_PSM_T8H, GS_PSM_T8H, GS_PSM_T8H, GS_PSM_CT32, GS_PSM_CT32, GS_PSM_T8,
                                   GS_PSM_T4, GS_PSM_CT16, GS_PSM_CT24, GS_PSM_T4HL, GS_PSM_Z32};
 
+    bool heldT4 = false;
     for (uint32_t step = 0u; step < 6000u; ++step) {
         // Few places and sizes, so that they keep meeting each other.
         const uint32_t psm = kPsms[pick(std::size(kPsms))];
@@ -465,6 +466,16 @@ bool heldWritesCase() {
                 }
                 if (pick(40u) == 0u)
                     waitingVram.settle(psm, base, bw, 0u, 0u, 8u, 8u);
+            }
+            if (psm == GS_PSM_T4) {
+                const uint8_t *texels = waitingVram.held().texture(psm, base, bw, width, height);
+                for (uint32_t i = 0u; i < width * height && texels; ++i) {
+                    if ((texels[i / 2u] >> (i % 2u * 4u) & 0x0fu) != directVram.read(psm, base, bw, i % width, i / width)) {
+                        std::fprintf(stderr, "FAIL: a held T4 texture is not what local memory should have\n");
+                        return false;
+                    }
+                    heldT4 = true;
+                }
             }
             continue;
         }
@@ -519,7 +530,7 @@ bool heldWritesCase() {
     }
     const GsHeldWriteStats &stats = waitingVram.held().stats();
     if (stats.dropped == 0u || stats.landed == 0u || stats.copies == 0u ||
-        stats.readDirectly == 0u) {
+        stats.readDirectly == 0u || !heldT4) {
         std::fprintf(stderr, "FAIL: the held writes were not exercised: dropped %llu, landed %llu, copies %llu, read %llu\n",
                      static_cast<unsigned long long>(stats.dropped), static_cast<unsigned long long>(stats.landed),
                      static_cast<unsigned long long>(stats.copies), static_cast<unsigned long long>(stats.readDirectly));

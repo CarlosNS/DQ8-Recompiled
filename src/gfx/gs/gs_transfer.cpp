@@ -210,14 +210,14 @@ bool GsTransferEngine::hold(const uint8_t *data, uint32_t sizeBytes, const GsPay
         held.begin(m_vram.data(), m_vram.size(), m_command);
     else if (!held.collecting())
         return false;
-    const uint32_t pixelBytes = gsBitsPerPixel(m_command.bitbltbuf.dpsm) / 8u;
+    const uint32_t pixelBits = gsBitsPerPixel(m_command.bitbltbuf.dpsm);
     const uint32_t left = m_state.totalPixels - m_state.copiedPixels;
-    if (sizeBytes % pixelBytes != 0u && sizeBytes / pixelBytes < left) {
+    if (sizeBytes * 8u % pixelBits != 0u && sizeBytes * 8u / pixelBits < left) {
         held.endCollecting(m_vram.data(), m_vram.size());
         return false;
     }
     held.collect(data, sizeBytes, owner);
-    const uint32_t count = std::min(sizeBytes / pixelBytes, left);
+    const uint32_t count = std::min(sizeBytes * 8u / pixelBits, left);
     m_state.copiedPixels += count;
     if (count == left) {
         // As gsUploadToMemory leaves a complete transfer.
