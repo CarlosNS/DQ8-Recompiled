@@ -265,6 +265,8 @@ public:
     // presentation composite from the scaled texture instead of forcing a
     // resolve down to native resolution.
     GsSurface *findColorSurface(uint32_t base, uint32_t psm) const;
+    // The depth surface there that has been drawn into, or null.
+    GsSurface *findDepthSurface(uint32_t base, uint32_t bufferWidth) const;
 
     // A colour surface that can stand in for a texture read of this region --
     // same base, format and buffer width, and already holding drawn content.

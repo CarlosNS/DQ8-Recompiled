@@ -400,6 +400,15 @@ GsSurface *GsTargetCache::findColorSurface(uint32_t base, uint32_t psm) const {
     return nullptr;
 }
 
+GsSurface *GsTargetCache::findDepthSurface(uint32_t base, uint32_t bufferWidth) const {
+    for (const auto &candidate : m_surfaces) {
+        if (candidate->depth && candidate->base == base && candidate->bufferWidth == bufferWidth &&
+            candidate->texture && !candidate->undefined)
+            return candidate.get();
+    }
+    return nullptr;
+}
+
 namespace {
 bool sampleCompatible(const GsSurface &surface, uint32_t base, uint32_t psm, uint32_t bufferWidth) {
     const bool compatible = surface.psm == psm || (surface.psm == GS_PSM_CT32 && psm == GS_PSM_CT24);

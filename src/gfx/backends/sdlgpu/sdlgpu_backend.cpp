@@ -8,6 +8,7 @@
 #include "gfx/gs/gs_state.h"
 #include "gfx/gs/gs_transfer.h"
 #include "gfx/gs/gs_vram.h"
+#include "runtime/gs/gs_depth_probe.h"
 #include "runtime/gs/ps2_gs_psmct16.h"
 #include "runtime/gs/ps2_gs_psmct32.h"
 #include "runtime/gs/ps2_gs_psmt8.h"
@@ -4536,6 +4537,110 @@ struct SdlGpuBackend::Impl {
         return true;
     }
 
+    // --- small reads of the depth buffer (gs_depth_probe.h) ---
+
+    struct DepthRead {
+        SDL_GPUTransferBuffer *buffer = nullptr;
+        bool sent = false;      // its answer has not been read yet
+        uint64_t serial = 0u;   // of the work that has the copy
+        GSDepthProbes::Place place;
+        GsScale scale;
+        uint32_t psm = 0u;      // of the surface
+        uint32_t firstX = 0u, firstY = 0u, width = 0u, height = 0u; // in texture pixels
+        uint32_t bytes = 0u;
+        uint64_t picture = 0u;
+    };
+    // The answers take a picture or two; when all are under way, a read is
+    // left out.
+    std::array<DepthRead, 16u> depthReads;
+    uint32_t nextDepthRead = 0u; // the oldest
+
+    // Copies what a read of the depth buffer asks for, for later. False when it
+    // is one that somebody waits for.
+    bool probeDepth(const GSTransferCommand &command) {
+        const GSDepthProbes::Place place{command.bitbltbuf.sbp, command.bitbltbuf.sbw, command.bitbltbuf.spsm,
+                                         command.trxpos.ssax, command.trxpos.ssay,
+                                         command.trxreg.rrw, command.trxreg.rrh};
+        if (!gsDepthProbes().takes(place) || !gsDepthProbes().take(place))
+            return false;
+        answerDepthReads();
+        if (!flushDraws())
+            return true;
+        DepthRead &read = depthReads[nextDepthRead];
+        const GsSurface *const surface = targets->findDepthSurface(place.base, std::max(place.bufferWidth, 1u));
+        if (read.sent || !surface || place.x + place.width > surface->width || place.y + place.height > surface->height)
+            return true;
+
+        const GsScale by = surface->scale;
+        const uint32_t lastX = by.size(surface->width) - 1u, lastY = by.size(surface->height) - 1u;
+        read.firstX = std::min(by.holder(place.x), lastX);
+        read.firstY = std::min(by.holder(place.y), lastY);
+        read.width = std::min(by.holder(place.x + place.width - 1u), lastX) - read.firstX + 1u;
+        read.height = std::min(by.holder(place.y + place.height - 1u), lastY) - read.firstY + 1u;
+        const uint32_t bytes = read.width * read.height * uint32_t(sizeof(float));
+        if (read.bytes < bytes) {
+            if (read.buffer)
+                device.release(read.buffer);
+            SDL_GPUTransferBufferCreateInfo info{};
+            info.usage = SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD;
+            info.size = bytes;
+            read.buffer = SDL_CreateGPUTransferBuffer(device.handle(), &info);
+            read.bytes = read.buffer ? bytes : 0u;
+            if (!read.buffer)
+                return true;
+        }
+
+        GpuCommands *const copy = gpu::BeginCopyPass(device.commands());
+        SDL_GPUTextureRegion source{};
+        source.texture = surface->texture;
+        source.x = read.firstX;
+        source.y = read.firstY;
+        source.w = read.width;
+        source.h = read.height;
+        source.d = 1u;
+        SDL_GPUTextureTransferInfo destination{};
+        destination.transfer_buffer = read.buffer;
+        destination.pixels_per_row = read.width;
+        destination.rows_per_layer = read.height;
+        gpu::DownloadFromTexture(copy, &source, &destination);
+        gpu::EndCopyPass(copy);
+
+        read.sent = true;
+        read.serial = device.serial();
+        read.place = place;
+        read.scale = by;
+        read.psm = surface->psm;
+        read.picture = stats.presents;
+        nextDepthRead = (nextDepthRead + 1u) % depthReads.size();
+        return true;
+    }
+
+    // Hands on the ones the GPU has finished.
+    void answerDepthReads() {
+        for (size_t i = 0u; i < depthReads.size(); ++i) {
+            DepthRead &read = depthReads[(nextDepthRead + i) % depthReads.size()];
+            if (!read.sent)
+                continue;
+            if (read.serial >= device.serial() || read.serial > device.submitter().finished())
+                return; // nor have the later ones
+            read.sent = false;
+            const auto *const depth =
+                static_cast<const float *>(SDL_MapGPUTransferBuffer(device.handle(), read.buffer, false));
+            if (!depth)
+                continue;
+            const double most = depthMaximumForPsm(read.psm);
+            std::array<uint32_t, GSDepthProbes::kMostPixels> words{};
+            for (uint32_t pixel = 0u; pixel < read.place.width * read.place.height; ++pixel) {
+                const uint32_t x = read.scale.holder(read.place.x + pixel % read.place.width) - read.firstX;
+                const uint32_t y = read.scale.holder(read.place.y + pixel / read.place.width) - read.firstY;
+                const float value = depth[std::min(y, read.height - 1u) * read.width + std::min(x, read.width - 1u)];
+                words[pixel] = uint32_t(std::clamp(double(value), 0.0, 1.0) * most + 0.5);
+            }
+            SDL_UnmapGPUTransferBuffer(device.handle(), read.buffer);
+            gsDepthProbes().answer(read.place, words, read.picture);
+        }
+    }
+
     void acquirePresentation(const GSPresentationRequest &request, PresentStage &stage) {
         PresentationFrame &frame = stage.frame;
         ++stats.presents;
@@ -4854,6 +4959,10 @@ SdlGpuBackend::SdlGpuBackend() : m_impl(std::make_unique<Impl>()) {}
 SdlGpuBackend::~SdlGpuBackend() {
     CancelPreparedPresentations();
     if (m_impl->device.valid()) {
+        gsDepthProbes().serve(false);
+        gsDepthProbes().forget();
+        for (const auto &read : m_impl->depthReads)
+            if (read.buffer) m_impl->device.release(read.buffer);
         m_impl->device.submitCommands();
         for (auto &slot : m_impl->presentationPool->slots) {
             for (auto *fence : {&slot.prepared, &slot.displayed})
@@ -4921,6 +5030,7 @@ void SdlGpuBackend::Initialize(uint8_t *vram, uint32_t vramSize) {
     if (!m_impl->textures)
         m_impl->textures = std::make_unique<GsTextureCache>(m_impl->device, m_impl->vram,
                                                             *m_impl->targets);
+    gsDepthProbes().serve(m_impl->device.valid() && m_impl->device.depthFormat() == SDL_GPU_TEXTUREFORMAT_D32_FLOAT);
     m_impl->targets->setScale(m_impl->scale);
     m_impl->unfilled = nullptr;
     m_impl->targets->reset();
@@ -4974,6 +5084,8 @@ void SdlGpuBackend::BeginTransfer(const GSTransferCommand &command) {
     Impl::ScopedTimer timer(m_impl->backendNanos);
     ++m_impl->stats.transfersBegun;
     m_impl->noteTransferInterrupted();
+    if (command.direction == 1u && m_impl->probeDepth(command))
+        return;
     if (command.direction == 2u) {
         GsPageSet sourcePages;
         gsMarkPages(sourcePages, command.bitbltbuf.sbp,
@@ -5150,6 +5262,7 @@ GSPresentationTicket SdlGpuBackend::PreparePresentation(const GSPresentationRequ
         m_impl->reportStats();
         m_impl->lastError.clear();
         m_impl->finishBlockWrite();
+        m_impl->answerDepthReads();
         m_impl->applyRequestedScale();
         m_impl->acquirePresentation(request, stage);
         m_impl->finishPresentation(stage);
