@@ -26,8 +26,10 @@ cd "$GAMEDIR" || exit 1
 # Settings (language, volume, picture, speed) live in dq8.conf and are changed
 # in the game: Select + Y opens the menu. Two drawing threads unless it says
 # otherwise: faster than 3 on the Smart Pro, where the game thread keeps a core.
+# The 3D geometry has a thread of its own there.
 [ -f "$GAMEDIR/dq8.conf" ] || echo "language=en" > "$GAMEDIR/dq8.conf"
 grep -q '^gs_threads=' "$GAMEDIR/dq8.conf" || printf '\ngs_threads=2\n' >> "$GAMEDIR/dq8.conf"
+grep -q '^geometry_thread=' "$GAMEDIR/dq8.conf" || printf '\ngeometry_thread=1\n' >> "$GAMEDIR/dq8.conf"
 
 ISO=$(ls "$GAMEDIR"/game/*.iso "$GAMEDIR"/game/*.ISO 2>/dev/null | head -n 1)
 if [ -z "$ISO" ] || [ ! -f "$GAMEDIR/dq8" ]; then

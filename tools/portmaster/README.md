@@ -41,17 +41,27 @@ Saves go to `ports/dq8/disc/mc0/`. Select + Y, or the menu key (F1 on a keyboard
 | `aspect` | `auto` (the game's own Normal / Wide Screen option), `4:3`, `16:9`, `stretch` |
 | `filter` | `smooth`, `sharp` |
 | `integer_scale` | `1` shows whole multiples of the picture only |
-| `frameskip` | `0` draws every frame; `auto` skips every other one while the game cannot keep up; `1` or `2` always skip that many. The game itself keeps its speed |
+| `frameskip` | `0` draws every frame; `auto` leaves one out whenever the game has fallen behind, never two in a row; `1` or `2` always skip that many. The game itself keeps its speed |
 | `shadows` | `full`; `simple` leaves their edges hard; `off` is the fastest |
 | `effects` | `full`; `simple` leaves out the glow and the blur over the picture, about a third of the graphics chip's work in a battle |
 | `gs_threads` | `1` to `3` drawing threads (at the next start) |
-| `geometry_thread` | `1` runs the 3D geometry on its own core (at the next start; experimental) |
+| `geometry_thread` | `1` runs the 3D geometry on its own core (at the next start) |
 | `renderer` | `cpu`; `gpu` starts `dq8-gpu` instead, when it is there (at the next start; experimental) |
 | `gpu_scale` | resolution of the GPU renderer in percent: `100`, `75`, `50` (at once when the GPU renderer is on). Text and menus drawn over the 3D keep all their pixels |
 
 `dq8-gpu` is the same program built with the SDL GPU renderer
 (`DQ8_GFX_ENABLE_SDLGPU=ON` and SDL3), stripped and copied next to `dq8`. Its
 own menu opens with Select + Y too, and its Display page goes back to `cpu`.
+
+`gpu-env.sh` holds what suits a small handheld and has no place in the menu.
+Any of these can be changed there, or for one test in `bench/env.sh` (`env=NAME=VALUE`):
+
+| Variable | What it does |
+| --- | --- |
+| `PS2X_THREADS` | the core and priority of each thread, as in `GameThread=0/-10`; empty leaves it to the system |
+| `PS2X_GEOMETRY_QUEUE_KB`, `DQ8_GS_QUEUE_MB` | room between the game's thread, the geometry's and the renderer's. More hides uneven pictures and costs memory and a little delay |
+| `PS2X_CATCH_UP_FIELDS` | fields (20 ms) the game may fall behind and still make up for |
+| `PS2X_LIST_THREAD` | `0` copies the lists of 3D commands on the game's thread, as before |
 
 ### Saving anywhere
 
