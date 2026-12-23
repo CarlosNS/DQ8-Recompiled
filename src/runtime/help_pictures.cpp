@@ -20,9 +20,6 @@ namespace {
 // Where the pictures are
 // ---------------------------------------------------------------------------
 
-constexpr int kWidth = 512, kHeight = 448;
-constexpr size_t kTexels = size_t{kWidth} * kHeight;
-
 enum class Place : uint8_t { Up, Right, Down, Left };
 
 // A button mark of the game's: its middle, and the button it stands for.
@@ -33,9 +30,10 @@ struct Mark {
 };
 
 enum class Style : uint8_t {
-    Pad,    // the pad with all its controls, `shift` pixels down, and four marks
-    Marks,  // marks between text: the four buttons, one lit
-    Buttons // marks that already stand where the buttons are: a button each
+    Pad,     // the pad with all its controls, `shift` pixels down, and four marks
+    Marks,   // marks between text: the four buttons, one lit
+    Buttons, // marks that already stand where the buttons are: a button each
+    Signs    // the signs that go in the game's texts and menus
 };
 
 struct Picture {
@@ -46,6 +44,9 @@ struct Picture {
     float shift;
     std::array<Mark, 4> marks;
     uint32_t markCount;
+    int width = 512, height = 448;
+
+    constexpr size_t size() const { return static_cast<size_t>(width) * static_cast<size_t>(height); }
 };
 
 #if defined(DQ8_GAME_PAL)
@@ -75,6 +76,15 @@ constexpr Picture flyingPicture(uint64_t file, float x) {
               {x, 129.0f, 10.6f, Place::Down},
               {x - 27.6f, 101.0f, 10.6f, Place::Left}}}, 4u};
 }
+// The signs of the texts, such as the one before "Back" in the menus: one
+// picture for all languages, with the pointing hands and the digits.
+constexpr Picture signsPicture() {
+    return {kDataDat + 1732278272u, kFirstOfTwo, "gaiji2", Style::Signs, 0.0f,
+            {{{11.0f, 31.0f, 10.0f, Place::Right},
+              {33.0f, 31.0f, 10.0f, Place::Up},
+              {55.0f, 31.0f, 10.0f, Place::Left},
+              {77.0f, 31.0f, 10.0f, Place::Down}}}, 4u, 256, 256};
+}
 
 // English, German, French, Italian, Spanish.
 constexpr Picture kPictures[] = {
@@ -103,6 +113,7 @@ constexpr Picture kPictures[] = {
     flyingPicture(1710557184u + kFileStride, 341.4f),
     flyingPicture(1710557184u + 2u * kFileStride, 351.4f),
     flyingPicture(1710557184u + 3u * kFileStride, 346.4f),
+    signsPicture(),
 };
 #else
 constexpr std::span<const Picture> kPictures{};
@@ -112,11 +123,11 @@ constexpr std::span<const Picture> kPictures{};
 // The texels: 8-bit indices, stored as the 32-bit upload the GS unpacks them from
 // ---------------------------------------------------------------------------
 
-size_t texelOffset(int x, int y) {
-    const int block = (y & ~15) * kWidth + (x & ~15) * 2;
+size_t texelOffset(int width, int x, int y) {
+    const int block = (y & ~15) * width + (x & ~15) * 2;
     const int swap = (((y + 2) >> 2) & 1) * 4;
     const int row = (((y & ~3) >> 1) + (y & 1)) & 7;
-    return static_cast<size_t>(block + row * kWidth * 2 + ((x + swap) & 7) * 4 + ((y >> 1) & 1) + ((x >> 2) & 2));
+    return static_cast<size_t>(block + row * width * 2 + ((x + swap) & 7) * 4 + ((y >> 1) & 1) + ((x >> 2) & 2));
 }
 
 struct Color {
@@ -126,17 +137,18 @@ struct Color {
 class Canvas {
 public:
     // `texels` and the palette after them, changed in place by finish().
-    explicit Canvas(uint8_t *texels) : m_texels(texels), m_pixels(kTexels), m_touched(kTexels, 0u) {
-        const uint8_t *const palette = texels + kTexels;
+    Canvas(uint8_t *texels, int width, int height)
+        : m_texels(texels), m_width(width), m_height(height), m_pixels(at(0, height)), m_touched(at(0, height), 0u) {
+        const uint8_t *const palette = texels + at(0, height);
         for (int i = 0; i < 256; ++i) {
             // CSM1 swaps the middle two of every four rows of eight.
             const uint8_t *const entry = palette + ((i & 0xE7) | ((i & 8) << 1) | ((i & 16) >> 1)) * 4;
             m_palette[i] = {float(entry[0]), float(entry[1]), float(entry[2])};
             m_solid[i] = entry[3] >= 0x78u;
         }
-        for (int y = 0; y < kHeight; ++y)
-            for (int x = 0; x < kWidth; ++x)
-                m_pixels[at(x, y)] = m_palette[m_texels[texelOffset(x, y)]];
+        for (int y = 0; y < m_height; ++y)
+            for (int x = 0; x < m_width; ++x)
+                m_pixels[at(x, y)] = m_palette[m_texels[texel(x, y)]];
     }
 
     // Repeats a piece of the background somewhere else.
@@ -144,11 +156,11 @@ public:
         std::vector<uint8_t> piece;
         for (int y = 0; y < height; ++y)
             for (int x = 0; x < width; ++x)
-                piece.push_back(m_texels[texelOffset(fromX + x, fromY + y)]);
+                piece.push_back(m_texels[texel(fromX + x, fromY + y)]);
         for (int y = 0; y < height; ++y)
             for (int x = 0; x < width; ++x) {
                 const uint8_t index = piece[static_cast<size_t>(y * width + x)];
-                m_texels[texelOffset(toX + x, toY + y)] = index;
+                m_texels[texel(toX + x, toY + y)] = index;
                 m_pixels[at(toX + x, toY + y)] = m_palette[index];
             }
     }
@@ -156,8 +168,8 @@ public:
     // `distance` gives how far a point is outside the shape, negative inside.
     template <typename Distance>
     void fill(float x0, float y0, float x1, float y1, Color color, Distance distance, float alpha = 1.0f, float soft = 1.0f) {
-        const int left = std::max(int(x0 - soft) - 1, 0), right = std::min(int(x1 + soft) + 2, kWidth);
-        const int top = std::max(int(y0 - soft) - 1, 0), bottom = std::min(int(y1 + soft) + 2, kHeight);
+        const int left = std::max(int(x0 - soft) - 1, 0), right = std::min(int(x1 + soft) + 2, m_width);
+        const int top = std::max(int(y0 - soft) - 1, 0), bottom = std::min(int(y1 + soft) + 2, m_height);
         for (int y = top; y < bottom; ++y)
             for (int x = left; x < right; ++x) {
                 const float cover = std::clamp(0.5f - distance(x + 0.5f, y + 0.5f) / soft, 0.0f, 1.0f) * alpha;
@@ -199,14 +211,15 @@ public:
 
     // Back to texels, with the closest colours the picture's palette has.
     void finish() {
-        for (int y = 0; y < kHeight; ++y)
-            for (int x = 0; x < kWidth; ++x)
+        for (int y = 0; y < m_height; ++y)
+            for (int x = 0; x < m_width; ++x)
                 if (m_touched[at(x, y)])
-                    m_texels[texelOffset(x, y)] = closest(m_pixels[at(x, y)]);
+                    m_texels[texel(x, y)] = closest(m_pixels[at(x, y)]);
     }
 
 private:
-    static size_t at(int x, int y) { return static_cast<size_t>(y) * kWidth + static_cast<size_t>(x); }
+    size_t at(int x, int y) const { return static_cast<size_t>(y) * static_cast<size_t>(m_width) + static_cast<size_t>(x); }
+    size_t texel(int x, int y) const { return texelOffset(m_width, x, y); }
 
     uint8_t closest(const Color &color) {
         // Large parts are one colour.
@@ -230,6 +243,7 @@ private:
     }
 
     uint8_t *m_texels;
+    int m_width, m_height;
     std::array<Color, 256> m_palette{};
     std::array<bool, 256> m_solid{};
     std::vector<Color> m_pixels;
@@ -258,6 +272,15 @@ void drawMark(Canvas &canvas, const Mark &mark) {
         const float radius = (lit ? 5.2f : 4.0f) * unit;
         canvas.circle(x, y, radius, kEdge);
         canvas.circle(x, y, radius - (lit ? 1.3f : 1.1f) * std::max(unit, 0.8f), lit ? kLit : kIdle);
+    }
+}
+
+// The same on the dark button the game's sign is; its rim stays.
+void drawSign(Canvas &canvas, const Mark &mark) {
+    canvas.circle(mark.x, mark.y, mark.radius - 1.0f, kBody);
+    for (int i = 0; i < 4; ++i) {
+        const bool lit = i == static_cast<int>(mark.place);
+        canvas.circle(mark.x + 5.0f * kPlaceX[i], mark.y + 5.0f * kPlaceY[i], lit ? 3.4f : 2.4f, lit ? kLit : kButton);
     }
 }
 
@@ -346,13 +369,15 @@ void drawPad(Canvas &canvas, float shift) {
 }
 
 void drawOver(uint8_t *texels, const Picture &picture) {
-    Canvas canvas(texels);
+    Canvas canvas(texels, picture.width, picture.height);
     if (picture.style == Style::Pad)
         drawPad(canvas, picture.shift);
     for (const Mark &mark : std::span(picture.marks).first(picture.markCount)) {
         if (picture.style == Style::Buttons) {
             canvas.circle(mark.x, mark.y, mark.radius, kEdge);
             canvas.circle(mark.x, mark.y, mark.radius - 2.0f, kButton);
+        } else if (picture.style == Style::Signs) {
+            drawSign(canvas, mark);
         } else {
             drawMark(canvas, mark);
         }
@@ -372,15 +397,15 @@ bool g_known = false; // it was the picture expected there
 std::vector<uint8_t> g_texels;
 
 void onRead(uint64_t offset, uint8_t *dst, size_t size, ps2x::disc::ReadImage readImage) {
-    constexpr size_t kPixels = kTexels; // the palette stays as it is
     for (const Picture &picture : kPictures) {
-        const uint64_t begin = picture.file + picture.texels, end = begin + kPixels;
+        const size_t pixels = picture.size(); // the palette stays as it is
+        const uint64_t begin = picture.file + picture.texels, end = begin + pixels;
         if (offset >= end || offset + size <= begin)
             continue;
         std::lock_guard<std::mutex> lock(g_mutex);
         if (g_drawn != &picture) {
             char header[32] = {};
-            g_texels.resize(kPixels + 1024u);
+            g_texels.resize(pixels + 1024u);
             g_drawn = &picture;
             g_known = readImage(picture.file, reinterpret_cast<uint8_t *>(header), sizeof(header)) &&
                       std::memcmp(header, "IM3", 4u) == 0 &&
