@@ -109,19 +109,66 @@ GpuSubmissionTimes &gpuSubmissionTimes() {
     return times;
 }
 
+namespace {
+
+// Empty vertex lists with memory of their own, for whoever fills the next one.
+// Kept in one place: each work with its own kept the longest list of a battle
+// many times over, well over 100 MB in all.
+class VertexMemory {
+public:
+    std::vector<GsGpuVertex> take() {
+        std::lock_guard lock(m_mutex);
+        if (m_free.empty())
+            return {};
+        std::vector<GsGpuVertex> list = std::move(m_free.back());
+        m_free.pop_back();
+        m_bytes -= bytesOf(list);
+        return list;
+    }
+    void give(std::vector<GsGpuVertex> &&list) {
+        list.clear();
+        std::lock_guard lock(m_mutex);
+        if (m_bytes + bytesOf(list) > kMostBytes)
+            return;
+        m_bytes += bytesOf(list);
+        m_free.push_back(std::move(list));
+    }
+
+private:
+    static constexpr size_t kMostBytes = 12u << 20u;
+    static size_t bytesOf(const std::vector<GsGpuVertex> &list) { return list.capacity() * sizeof(GsGpuVertex); }
+    std::mutex m_mutex;
+    std::vector<std::vector<GsGpuVertex>> m_free;
+    size_t m_bytes = 0u;
+};
+
+VertexMemory g_vertexMemory;
+
+// Less than this is copied at once: not worth a list.
+constexpr size_t kShortCopy = 32u * 1024u;
+
+} // namespace
+
 void GpuWork::copyVertices(std::vector<GsGpuVertex> &vertices, void *to) {
-    if (m_waiting == m_copies.size())
-        m_copies.emplace_back();
-    VertexCopy &copy = m_copies[m_waiting++];
-    copy.from.swap(vertices);
-    copy.to = to;
-    vertices.clear();
+    const size_t bytes = vertices.size() * sizeof(GsGpuVertex);
+    if (bytes <= kShortCopy) {
+        std::memcpy(to, vertices.data(), bytes);
+        vertices.clear();
+        return;
+    }
+    std::vector<GsGpuVertex> next = g_vertexMemory.take();
+    if (next.capacity() < vertices.size())
+        next.reserve(vertices.size() + vertices.size() / 4u);
+    m_copies.push_back({std::move(vertices), to});
+    vertices = std::move(next);
 }
 
 void GpuWork::makeCopies() {
-    for (size_t i = 0u; i < m_waiting; ++i)
-        std::memcpy(m_copies[i].to, m_copies[i].from.data(), m_copies[i].from.size() * sizeof(GsGpuVertex));
-    m_waiting = 0u;
+    for (VertexCopy &copy : m_copies) {
+        std::memcpy(copy.to, copy.from.data(), copy.from.size() * sizeof(GsGpuVertex));
+        g_vertexMemory.give(std::move(copy.from));
+    }
+    m_copies.clear();
 }
 
 void GpuWork::releaseAll(SDL_GPUDevice *device) {

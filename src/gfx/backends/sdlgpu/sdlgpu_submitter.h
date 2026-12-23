@@ -85,8 +85,7 @@ struct GpuWork {
     void releaseAll(SDL_GPUDevice *device);
 
 private:
-    std::vector<VertexCopy> m_copies; // the first m_waiting are to be made
-    size_t m_waiting = 0u;
+    std::vector<VertexCopy> m_copies; // to be made
 };
 
 // Submitting a frame costs the TrimUI Smart Pro's driver some 30 ms of CPU
