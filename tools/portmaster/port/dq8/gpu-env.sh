@@ -22,7 +22,7 @@ if ! ls /usr/lib/libgbm.so* /usr/lib/*/libgbm.so* >/dev/null 2>&1; then
 fi
 # Four threads carry the game. Left to the system they take turns on the same
 # core while another sits idle: give each its own, ahead of the rest. An empty
-# PS2X_THREADS leaves it to the system.
+# PS2X_THREADS leaves it to the system. ListCopy works beside the game's.
 if [ "$(nproc 2>/dev/null || echo 1)" -ge 4 ]; then
-  export PS2X_THREADS="${PS2X_THREADS-GameThread=0/-10,GeometryThread=1/-10,GSWorker=2/-10,GpuSubmit=3/-10}"
+  export PS2X_THREADS="${PS2X_THREADS-GameThread=0/-10,GeometryThread=1/-10,GSWorker=2/-10,GpuSubmit=3/-10,ListCopy=1+2+3/-10}"
 fi
