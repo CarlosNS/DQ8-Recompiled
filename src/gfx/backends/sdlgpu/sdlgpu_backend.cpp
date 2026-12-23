@@ -167,6 +167,24 @@ struct DrawBatch {
     GsRegion written{};
     GsRegion overwritten{};
     GsPageSet writtenPages{};
+    // Of those, the ones that need not hold anything before these draws.
+    GsPageSet replacedPages{};
+    GsRegion replacedLast{}; // by the last ones: strips add up to whole pages
+
+    void replaces(const GsRegion &region) {
+        if (region.empty())
+            return;
+        const GsRegion &last = replacedLast;
+        const bool beside = last.y0 == region.y0 && last.y1 == region.y1 && last.x0 <= region.x1 && region.x0 <= last.x1;
+        const bool below = last.x0 == region.x0 && last.x1 == region.x1 && last.y0 <= region.y1 && region.y0 <= last.y1;
+        if (beside || below)
+            replacedLast.merge(region);
+        else
+            replacedLast = region;
+        gsMarkCoveredPages(replacedPages, color->base, color->bufferWidth, color->psm, replacedLast.width(),
+                           replacedLast.height(), replacedLast.x0, replacedLast.y0);
+    }
+
     uint32_t firstVertex = 0u;
     uint32_t vertexCount = 0u;
     // A live target sampled directly. Its texture is bound when the batch is
@@ -281,6 +299,33 @@ GsRegion opaqueSpriteBounds(const GSPrimitiveBatch &batch, const GsSurface &surf
             clipped(std::min(y0, y1), context.scissor.y0, context.scissor.y1 + 1u),
             clipped(std::max(x0, x1), context.scissor.x0, context.scissor.x1 + 1u),
             clipped(std::max(y0, y1), context.scissor.y0, context.scissor.y1 + 1u)};
+}
+
+// The pixels of which the draw leaves nothing: a sprite that writes every bit
+// and passes every test.
+GsRegion replacedRegion(const GSPrimitiveBatch &batch, const GsSurface &surface, const GsTestState &test) {
+    const auto &state = batch.state;
+    const auto &context = state.context;
+    if (state.prim.type != GS_PRIM_SPRITE || batch.vertexCount != 2u || state.prim.abe ||
+        context.frame.fbmsk != 0u || surface.psm != GS_PSM_CT32 || test.destinationAlphaTestEnabled ||
+        (test.alphaTestEnabled && test.alphaTest != kAlphaAlways) ||
+        (test.depthTestEnabled && test.depthTest != kDepthAlways))
+        return {};
+    const auto span = [](double a, double b, uint32_t low, uint32_t high, uint32_t &first, uint32_t &end) {
+        if (!std::isfinite(a) || !std::isfinite(b))
+            return false;
+        first = static_cast<uint32_t>(std::ceil(std::clamp(std::min(a, b), double(low), double(high))));
+        end = static_cast<uint32_t>(std::floor(std::clamp(std::max(a, b), double(low), double(high))));
+        return first < end;
+    };
+    const double offsetX = context.xyoffset.ofx / 16.0, offsetY = context.xyoffset.ofy / 16.0;
+    uint32_t x0 = 0u, x1 = 0u, y0 = 0u, y1 = 0u;
+    if (span(batch.vertices[0].x - offsetX, batch.vertices[1].x - offsetX, context.scissor.x0,
+             context.scissor.x1 + 1u, x0, x1) &&
+        span(batch.vertices[0].y - offsetY, batch.vertices[1].y - offsetY, context.scissor.y0,
+             context.scissor.y1 + 1u, y0, y1))
+        return {x0, y0, x1, y1};
+    return {};
 }
 
 // Whether the draw leaves nothing of what the surface shows: one sprite over
@@ -1214,7 +1259,7 @@ struct SdlGpuBackend::Impl {
             GsSurface *owner = targets->nativeOwner(one, true);
             if (surface.psm == GS_PSM_CT32 && owner && owner->scale == surface.scale) {
                 std::string error;
-                if (owner->cpuPatches.empty() && owner->needsUpload.empty())
+                if (owner->currentIn(one))
                     continue;
                 if (!flushDraws() || !targets->refresh(*owner, error))
                     return false;
@@ -1814,7 +1859,7 @@ struct SdlGpuBackend::Impl {
                             taps.width(), taps.height(), taps.x0, taps.y0);
                 return pendingDrawsTouchOthers(pages, candidate);
             };
-            const bool inOrder = candidate && candidate->cpuPatches.empty() && candidate->needsUpload.empty() &&
+            const bool inOrder = candidate && candidate->currentIn(sourcePages) &&
                                  !othersTouch();
             if (inOrder && candidate != color && samplesFitSurface(batch, *candidate)) {
                 sampled = candidate;
@@ -2039,6 +2084,9 @@ struct SdlGpuBackend::Impl {
         if (draw.snapshotOf)
             pendingSurfacePages |= draw.snapshotOf->pages | tailPages;
 
+        if (!alphaPass && !color->needsUpload.empty() && draw.source != color && draw.snapshotOf != color)
+            draw.replaces(replacedRegion(batch, *color, test));
+
         // Merge into the open batch when nothing about the state changed. The
         // frontend hands over one primitive at a time, so without this every
         // triangle would be its own draw call. A colour/alpha pair grows as a
@@ -2058,6 +2106,7 @@ struct SdlGpuBackend::Impl {
             batches.back().written.merge(draw.written);
             batches.back().sourceReads.merge(draw.sourceReads);
             batches.back().writtenPages |= draw.writtenPages;
+            batches.back().replaces(draw.replacedLast);
             notePending(draw.color, draw.writtenPages);
         } else {
             notePending(draw.color, draw.writtenPages);
@@ -2881,15 +2930,24 @@ struct SdlGpuBackend::Impl {
         for (DrawBatch &batch : batches) {
             // The first queued primitive can replace every pixel an upload would supply.
             if (batch.color && batch.overwritten.contains(batch.color->needsUpload))
-                batch.color->needsUpload.clear();
-            if (batch.color && !targets->refresh(*batch.color, error))
+                batch.color->nothingStale();
+            else if (batch.color && batch.color->pageWise())
+                batch.color->stalePages &= ~batch.replacedPages;
+            if (batch.color && !targets->refresh(*batch.color, error, &batch.writtenPages))
                 return setError(std::move(error));
             // The pages it takes are the source's own, whatever else of the source is stale.
             if (batch.pageCopy)
                 continue;
             // A sampled target that grew since the batch was queued reloads here too.
-            for (GsSurface *sampled : {batch.source, batch.snapshotOf})
-                if (sampled && !targets->refresh(*sampled, error))
+            if (batch.source) {
+                GsPageSet read;
+                gsMarkPages(read, batch.source->base, batch.source->bufferWidth, batch.source->psm,
+                            batch.sourceReads.width(), batch.sourceReads.height(),
+                            batch.sourceReads.x0, batch.sourceReads.y0);
+                if (!targets->refresh(*batch.source, error, &read))
+                    return setError(std::move(error));
+            }
+            if (batch.snapshotOf && !targets->refresh(*batch.snapshotOf, error))
                 return setError(std::move(error));
         }
 
@@ -3108,7 +3166,7 @@ struct SdlGpuBackend::Impl {
         if (!device.finishCommands())
             return setError(std::string("SDL_SubmitGPUCommandBuffer(clear): ") + SDL_GetError());
         // A clear covers the whole surface and supersedes any pending upload.
-        surface.needsUpload.clear();
+        surface.nothingStale();
         surface.cpuPatches.clear();
         targets->markDrawn(surface, surface.wholeRegion());
         return true;
@@ -3181,6 +3239,9 @@ struct SdlGpuBackend::Impl {
         GsSurface *surface = forceMemoryPath
                                  ? nullptr
                                  : targets->findColorSurface(sourceBase, sourcePsm);
+        std::string refreshError;
+        if (surface && !targets->refreshDeferred(*surface, refreshError))
+            surface = nullptr;
         // Host transfers can replace a cached target without another draw.
         // Read local memory until that target has consumed the new pixels.
         if (surface && !surface->undefined && surface->scale == factor &&
@@ -3927,8 +3988,9 @@ struct SdlGpuBackend::Impl {
             return false;
         GsSurface *surface1 = targets->findColorSurface(circuit1.fbp << 5u, circuit1.psm);
         GsSurface *surface2 = targets->findColorSurface(circuit2.fbp << 5u, circuit2.psm);
-        const auto valid = [factor](const GsSurface *surface) {
-            return surface && !surface->undefined && surface->scale == factor &&
+        std::string error;
+        const auto valid = [&](GsSurface *surface) {
+            return surface && targets->refreshDeferred(*surface, error) && !surface->undefined && surface->scale == factor &&
                    surface->needsUpload.empty() && surface->cpuPatches.empty();
         };
         // Mirror readCircuit's valid texture view without changing ownership or
@@ -3960,7 +4022,6 @@ struct SdlGpuBackend::Impl {
         uniforms.sizes[1] = factor.size(surface1->height);
         uniforms.sizes[2] = factor.size(surface2->width);
         uniforms.sizes[3] = factor.size(surface2->height);
-        std::string error;
         if (!device.composeDisplay(surface1->texture, surface2->texture, presentSource,
                                    width, height, uniforms, preparingSlot->prepared, error)) {
             setError(std::move(error));
@@ -4039,7 +4100,8 @@ struct SdlGpuBackend::Impl {
         if (window != nullptr && !gsScreenshotEnabled() && circuit1.valid != circuit2.valid) {
             const GsDisplaySetup &only = circuit1.valid ? circuit1 : circuit2;
             GsSurface *surface = targets->findColorSurface(only.fbp << 5u, only.psm);
-            if (surface != nullptr && !surface->undefined && surface->scale == factor &&
+            std::string error;
+            if (surface != nullptr && targets->refreshDeferred(*surface, error) && !surface->undefined && surface->scale == factor &&
                 surface->needsUpload.empty() && surface->cpuPatches.empty() &&
                 only.originX == 0u && only.originY == 0u &&
                 !halfHeightSource) {

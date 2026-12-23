@@ -94,8 +94,12 @@ struct GsSurface {
 
     // Bounds of GPU writes; only ownedPages within these bounds may resolve.
     GsRegion gpuDirty;
-    // Where local memory holds pixels the texture does not.
+    // Where local memory holds pixels the texture does not: the bounds, and
+    // exactly which pages of them, for a surface of whole pages.
     GsRegion needsUpload;
+    GsPageSet stalePages;
+    // Some of those were left for whoever needs them (see refresh()).
+    bool deferred = false;
     // Exact CPU writes may coexist with GPU-owned neighbours in the same page.
     std::vector<GsRegion> cpuPatches;
     // Nothing has been drawn or uploaded yet, so a load can be discarded.
@@ -106,6 +110,23 @@ struct GsSurface {
     GsPageSet ownedPages;
 
     bool ownsAnything() const { return !gpuDirty.empty(); }
+    // Local memory, or another surface, has newer pixels in these pages.
+    void outdate(const GsPageSet &outdated, const GsRegion &region) {
+        needsUpload.merge(region);
+        stalePages |= outdated & pages;
+    }
+    void nothingStale() {
+        needsUpload.clear();
+        stalePages.reset();
+        deferred = false;
+    }
+    // A CT32 or CT24 surface made of whole pages, which can go up one by one.
+    bool pageWise() const;
+    // Whether the texture has the newest pixels of these pages, as far as
+    // local memory goes.
+    bool currentIn(const GsPageSet &wanted) const {
+        return cpuPatches.empty() && (needsUpload.empty() || (pageWise() && (stalePages & wanted).none()));
+    }
     GsRegion wholeRegion() const { return {0u, 0u, width, height}; }
 };
 
@@ -215,8 +236,13 @@ public:
     // does not, i.e. reading those pages would need a resolve first.
     bool ownsAny(const GsPageSet &pages, uint32_t lanes = kGsAllBytes) const;
 
-    // Brings a surface's texture up to date with local memory if needed.
-    bool refresh(GsSurface &surface, std::string &error);
+    // Brings a surface's texture up to date with local memory if needed. With
+    // `wanted`, a surface of whole pages may leave the others for later.
+    bool refresh(GsSurface &surface, std::string &error, const GsPageSet *wanted = nullptr);
+    // Brings what was left for later, before a use that reads all of it.
+    bool refreshDeferred(GsSurface &surface, std::string &error) {
+        return !surface.deferred || refresh(surface, error);
+    }
 
     // Copy native CT32 pages across pitches, reinterpret matching CT32/CT16
     // views, or resolve unsupported aliases before this view uses them.

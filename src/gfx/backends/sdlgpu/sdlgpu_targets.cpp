@@ -366,6 +366,8 @@ GsSurface *GsTargetCache::acquire(uint32_t base,
         surface.gpuDirty.clear();
         surface.ownedPages.reset();
         surface.needsUpload = surface.depth ? GsRegion{} : surface.wholeRegion();
+        surface.stalePages = surface.pages;
+        surface.deferred = false;
         return &surface;
     }
 
@@ -383,6 +385,7 @@ GsSurface *GsTargetCache::acquire(uint32_t base,
     // A colour surface starts by adopting whatever local memory already holds,
     // which is how a buffer the game filled with transfers becomes drawable.
     created->needsUpload = depth ? GsRegion{} : created->wholeRegion();
+    created->stalePages = created->pages;
     ++m_stats.surfacesCreated;
     traceSurface("create", *created);
     m_surfaces.push_back(std::move(created));
@@ -490,14 +493,14 @@ void GsTargetCache::markDrawn(GsSurface &surface, const GsRegion &region) {
     for (auto &candidate : m_surfaces) {
         GsSurface &other = *candidate;
         if (&other != &surface && !other.depth && (other.pages & writtenPages).any())
-            other.needsUpload.merge(regionForPages(other, writtenPages));
+            other.outdate(writtenPages, regionForPages(other, writtenPages));
     }
     // The texture is now ahead of local memory here, so a pending upload of the
     // same region would undo the draw.
     if (surface.needsUpload.empty())
         return;
     if (clipped.contains(surface.needsUpload))
-        surface.needsUpload.clear();
+        surface.nothingStale();
 }
 
 void GsTargetCache::invalidate(const GsPageSet &pages, bool preserveOwned, uint32_t lanes) {
@@ -506,7 +509,8 @@ void GsTargetCache::invalidate(const GsPageSet &pages, bool preserveOwned, uint3
         if ((gsByteLanes(surface.psm) & lanes) == 0u || (surface.pages & pages).none())
             continue;
         if (preserveOwned && !surface.depth && !surface.gpuDirty.empty()) {
-            surface.needsUpload.merge(regionForPages(surface, pages & ~surface.ownedPages));
+            const GsPageSet others = pages & ~surface.ownedPages;
+            surface.outdate(others, regionForPages(surface, others));
             continue;
         }
         if (surface.depth) {
@@ -529,7 +533,7 @@ void GsTargetCache::invalidate(const GsPageSet &pages, bool preserveOwned, uint3
         // was resolved before the write landed (see Impl::settleFor); leaving
         // it marked dirty lets a stale surface overwrite the new contents at
         // the next resolve, which blanked the display buffer.
-        surface.needsUpload.merge(written);
+        surface.outdate(pages, written);
         surface.ownedPages &= ~pages;
         if (surface.ownedPages.none() || written.contains(surface.gpuDirty)) {
             surface.gpuDirty.clear();
@@ -809,7 +813,7 @@ bool GsTargetCache::resolveForHostWrite(const GsPageSet &pages, std::string &err
             // them there: hand them over, so the next write to the same pages
             // does not stall on another readback.
             surface.ownedPages &= ~partial;
-            surface.needsUpload.merge(regionForPages(surface, partial));
+            surface.outdate(partial, regionForPages(surface, partial));
             if (surface.ownedPages.none()) {
                 surface.gpuDirty.clear();
                 surface.ownedPages.reset();
@@ -818,6 +822,12 @@ bool GsTargetCache::resolveForHostWrite(const GsPageSet &pages, std::string &err
         }
         // Include earlier CPU writes: two disjoint invalidations can merge
         // across a GPU-owned middle even when neither alone touches it.
+        // Uploads of a surface of whole pages leave out those it owns.
+        if (surface.pageWise()) {
+            if ((surface.ownedPages & pages).any())
+                surfaces.push_back(&surface);
+            continue;
+        }
         GsRegion upload = surface.needsUpload;
         upload.merge(regionForPages(surface, pages));
         if (upload.intersects(surface.gpuDirty))
@@ -968,32 +978,44 @@ void GsTargetCache::writeResolved(GsSurface &surface, GsRegion region,
     m_stats.resolvedPixels += static_cast<uint64_t>(regionWidth) * region.height();
 }
 
-bool GsTargetCache::refresh(GsSurface &surface, std::string &error) {
+bool GsSurface::pageWise() const {
+    return ct32Layout(psm) && (base & 31u) == 0u && width == bufferWidth * 64u;
+}
+
+bool GsTargetCache::refresh(GsSurface &surface, std::string &error, const GsPageSet *wanted) {
     if (!applyCpuPatches(surface, error))
         return false;
     if (surface.needsUpload.empty())
         return true;
     const GsRegion region = surface.needsUpload;
     if (surface.depth) {
-        surface.needsUpload.clear();
+        surface.nothingStale();
         return true;
     }
 
-    if (ct32Layout(surface.psm) &&
-        (surface.base & 31u) == 0u && surface.width == surface.bufferWidth * 64u &&
-        surface.ownedPages.any()) {
+    if (surface.pageWise() && surface.ownedPages.any()) {
+        GsRegion left;
         for (uint32_t row = 0u; row < (surface.height + 31u) / 32u; ++row) {
             for (uint32_t column = 0u; column < surface.bufferWidth; ++column) {
                 const uint32_t page = ((surface.base >> 5u) + row * surface.bufferWidth + column) % kGsPageCount;
-                if (surface.ownedPages.test(page)) continue;
-                addCpuPatch(surface, {std::max(column * 64u, region.x0),
-                    std::max(row * 32u, region.y0),
-                    std::min((column + 1u) * 64u, region.x1),
-                    std::min((row + 1u) * 32u, region.y1)});
+                if (surface.ownedPages.test(page) || !surface.stalePages.test(page)) continue;
+                const GsRegion part{std::max(column * 64u, region.x0), std::max(row * 32u, region.y0),
+                                    std::min((column + 1u) * 64u, region.x1), std::min((row + 1u) * 32u, region.y1)};
+                if (part.empty()) continue;
+                if (wanted && !wanted->test(page))
+                    left.merge(part);
+                else
+                    addCpuPatch(surface, part);
             }
         }
         if (!applyCpuPatches(surface, error)) return false;
-        surface.needsUpload.clear();
+        if (left.empty()) {
+            surface.nothingStale();
+        } else {
+            surface.needsUpload = left;
+            surface.stalePages &= ~(*wanted | surface.ownedPages);
+            surface.deferred = true;
+        }
         surface.undefined = false;
         return true;
     }
@@ -1026,7 +1048,7 @@ bool GsTargetCache::refresh(GsSurface &surface, std::string &error) {
 
     if (!uploadNative(surface, region, m_staging, error))
         return false;
-    surface.needsUpload.clear();
+    surface.nothingStale();
     surface.undefined = false;
     ++m_stats.colorRefreshes;
     m_stats.refreshedPixels += static_cast<uint64_t>(regionWidth) * regionHeight;
@@ -1054,7 +1076,7 @@ bool GsTargetCache::prepareColorView(GsSurface &surface, std::string &error, std
             source.width == source.bufferWidth * 64u && height32 % 32u == 0u &&
             height16 == height32 * 2u && source.pages == surface.pages &&
             source.pages.count() == source.bufferWidth * (height32 / 32u) &&
-            source.needsUpload.empty() && !source.undefined) {
+            !source.undefined && refreshDeferred(source, error) && source.needsUpload.empty()) {
             // The complete texture is authoritative: GPU-owned pixels plus
             // unchanged pixels imported from VRAM. Reinterpret those same GS
             // bytes and move ownership, so later resolves cannot write an old
@@ -1065,7 +1087,7 @@ bool GsTargetCache::prepareColorView(GsSurface &surface, std::string &error, std
                 return false;
             source.gpuDirty.clear();
             source.ownedPages.reset();
-            surface.needsUpload.clear();
+            surface.nothingStale();
             markDrawn(surface, surface.wholeRegion());
             traceSurface("reinterpret", surface, source.psm);
             return true;
@@ -1088,7 +1110,7 @@ bool GsTargetCache::prepareColorView(GsSurface &surface, std::string &error, std
     if (!resolveSurfaces(surfaces, error))
         return false;
     for (auto *other : surfaces) {
-        surface.needsUpload.merge(regionForPages(surface, other->pages));
+        surface.outdate(other->pages, regionForPages(surface, other->pages));
     }
     return true;
 }
@@ -1103,7 +1125,7 @@ bool GsTargetCache::takeOver(GsSurface &surface) {
             disown(other, other.ownedPages & surface.pages);
     }
     surface.cpuPatches.clear();
-    surface.needsUpload.clear();
+    surface.nothingStale();
     surface.undefined = false;
     traceSurface("take-over", surface);
     return true;
@@ -1127,26 +1149,8 @@ bool GsTargetCache::importColorPages(GsSurface &surface,
                                     const std::vector<GsSurface *> &sources,
                                     std::string &error, std::vector<GsPageCopy> *copies) {
     if (!applyCpuPatches(surface, error)) return false;
-    GsPageSet gpuPages = surface.ownedPages;
-    for (auto *source : sources) {
+    for (auto *source : sources)
         if (!applyCpuPatches(*source, error)) return false;
-        gpuPages |= source->ownedPages;
-    }
-    // Import CPU pages around the GPU-owned pages, then fill those holes with
-    // GPU copies. A bounding upload would silently overwrite resident data.
-    for (uint32_t row = 0u; row < surface.height / 32u; ++row) {
-        for (uint32_t column = 0u; column < surface.bufferWidth; ++column) {
-            const uint32_t page = ((surface.base >> 5u) + row * surface.bufferWidth + column) % kGsPageCount;
-            if (gpuPages.test(page)) continue;
-            GsRegion region{column * 64u, row * 32u, (column + 1u) * 64u, (row + 1u) * 32u};
-            region.x0 = std::max(region.x0, surface.needsUpload.x0);
-            region.y0 = std::max(region.y0, surface.needsUpload.y0);
-            region.x1 = std::min(region.x1, surface.needsUpload.x1);
-            region.y1 = std::min(region.y1, surface.needsUpload.y1);
-            addCpuPatch(surface, region);
-        }
-    }
-    if (!applyCpuPatches(surface, error)) return false;
     auto fail = [&](const char *operation) {
         error = std::string(operation) + "(target page import): " + SDL_GetError();
         return false;
@@ -1217,9 +1221,11 @@ bool GsTargetCache::importColorPages(GsSurface &surface,
         disown(*source, shared);
         traceSurface("page-import", surface, shared.count());
     }
-    surface.needsUpload.clear();
     surface.undefined = false;
-    return true;
+    // The pages around them come from local memory once something needs them:
+    // DQ8 keeps textures over most of the buffers it draws a corner of.
+    const GsPageSet none;
+    return refresh(surface, error, &none);
 }
 
 bool GsTargetCache::download(GsSurface &surface,

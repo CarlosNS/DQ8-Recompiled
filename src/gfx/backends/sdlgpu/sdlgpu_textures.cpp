@@ -924,7 +924,7 @@ bool GsTextureCache::expandFromTarget(const GsTextureKey &key, Entry &entry, GsR
     // The palette is still read on the CPU; only the texels come from the target.
     GsPageSet clutPages;
     markClutReads(key, clutPages);
-    if (!m_targets.resolve(clutPages, error) || !m_targets.refresh(*target, error))
+    if (!m_targets.resolve(clutPages, error) || !m_targets.refresh(*target, error, &texelPages))
         return false;
     buildPalette(key);
 

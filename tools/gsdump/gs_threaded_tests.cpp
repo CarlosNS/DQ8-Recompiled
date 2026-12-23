@@ -3,6 +3,7 @@
 #include "runtime/gs/gs_run_backend.h"
 #include "runtime/ps2_memory.h"
 
+#include <algorithm>
 #include <atomic>
 #include <condition_variable>
 #include <cfenv>
@@ -71,6 +72,7 @@ public:
     void BeginTransfer(const GSTransferCommand &c) override { add(4, c.trxreg.rrw); }
     void UploadImage(const uint8_t *bytes, uint32_t size) override
     {
+        if (size == 0u) return; // the worker leaves out those that carry nothing
         add(5, size);
         for (uint32_t i = 0; i < size; ++i) r.events.push_back(bytes[i]);
     }
@@ -161,6 +163,41 @@ void orderedOwnership()
     require(direct.rounding == threaded.rounding, "producer rounding mode changed");
     require(threaded.submitThread != std::this_thread::get_id(), "draw stayed on producer");
     require(threaded.presentThread == std::this_thread::get_id(), "presentation left its caller");
+}
+
+void joinedUpload()
+{
+    Record record;
+    {
+        GSThreadedBackend worker(std::make_unique<Probe>(record));
+        GSTransferCommand transfer{};
+        transfer.bitbltbuf.dpsm = GS_PSM_CT32;
+        transfer.trxreg.rrw = 2;
+        transfer.trxreg.rrh = 2;
+        const uint8_t bytes[16] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+        // Pieces of one transfer, with something in between, and in an own one.
+        for (bool interrupted : {false, true}) {
+            record.events.clear();
+            worker.BeginTransfer(transfer);
+            worker.UploadImage(bytes, 4);
+            worker.UploadImage(nullptr, 0);
+            if (interrupted) worker.TextureFlush();
+            worker.UploadImage(bytes + 4, 12);
+            worker.TextureFlush();
+            worker.Sync(GSSyncReason::Finish);
+            std::vector<uint32_t> payload;
+            bool between = false;
+            const auto &e = record.events;
+            for (size_t i = 0; i < e.size();) {
+                const uint32_t op = e[i], size = e[i + 1];
+                i += 2;
+                if (op == 7) between = between || payload.size() == 4;
+                if (op == 5) for (uint32_t n = 0; n < size; ++n) payload.push_back(e[i++]);
+            }
+            require(payload.size() == 16 && std::equal(payload.begin(), payload.end(), bytes), "joined payload changed");
+            require(between == interrupted, "upload pieces moved past another command");
+        }
+    }
 }
 
 void boundedQueue()
@@ -495,7 +532,8 @@ int main()
     try
     {
         orderedOwnership();
-        boundedQueue();
+        joinedUpload();
+    boundedQueue();
         primitiveRuns();
         presentationBarrier();
         shutdownAndFailure();
