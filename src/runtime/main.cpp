@@ -52,6 +52,7 @@
 #include "../../tools/runtime/gs_fan_probe.h"
 #include "runtime/ps2_pad_host.h"
 
+#include <chrono>
 #include <utility>
 
 namespace
@@ -61,11 +62,19 @@ namespace
     {
         dq8::gfx::SdlGpuBackend *backend = nullptr;
         dq8::GpuGameMenu *menu = nullptr; // on a handheld
+        std::chrono::steady_clock::time_point pumped{};
     };
 
     bool pumpSdlGpuPresenter(void *userData)
     {
-        const auto &[backend, menu] = *static_cast<const SdlGpuPresenter *>(userData);
+        auto &[backend, menu, pumped] = *static_cast<SdlGpuPresenter *>(userData);
+        // The runtime calls this every millisecond. Asking the system for
+        // events and reading the pad that often took a tenth of a core on a
+        // handheld, and the game reads its pad once a field, every 20 ms.
+        const auto now = std::chrono::steady_clock::now();
+        if (now - pumped < std::chrono::milliseconds(8))
+            return true;
+        pumped = now;
         if (!backend->pumpEvents())
         {
             return false;
