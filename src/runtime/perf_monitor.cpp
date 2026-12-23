@@ -762,6 +762,8 @@ void beginMeasurementLocked(Clock::time_point now, uint64_t vsync)
     g_measureStart = now;
     g_measureStartVsync = vsync;
     g_measureStartFrames = framesShown();
+    if (g_extraReport)
+        (void)g_extraReport(1.0); // it counts from its last call
     if (g_config.measureFromVsync != 0u)
         logLine("[perf] vsync %llu reached after %.1f s: measuring from here",
                 static_cast<unsigned long long>(vsync), secondsBetween(g_startTime, now));
