@@ -700,6 +700,13 @@ void SdlGpuDevice::destroy() {
     if (m_displayPipeline)
         SDL_ReleaseGPUGraphicsPipeline(m_device, m_displayPipeline);
     m_displayPipeline = nullptr;
+    if (m_sharpPipeline)
+        SDL_ReleaseGPUGraphicsPipeline(m_device, m_sharpPipeline);
+    m_sharpPipeline = nullptr;
+    if (m_linearSampler)
+        SDL_ReleaseGPUSampler(m_device, m_linearSampler);
+    m_linearSampler = nullptr;
+    m_sharpFailed = false;
     m_displayCompositionChecked = false;
     if (m_sampler)
         SDL_ReleaseGPUSampler(m_device, m_sampler);

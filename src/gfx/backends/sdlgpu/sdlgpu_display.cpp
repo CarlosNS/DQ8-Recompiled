@@ -1,9 +1,12 @@
 #include "gfx/backends/sdlgpu/sdlgpu_device.h"
 #include "gfx/backends/sdlgpu/sdlgpu_window.h"
+#include "gfx/backends/sdlgpu/sdlgpu_window.h"
 
 #include "gs_display.frag.spv.h"
 #include "gs_display_safe.frag.spv.h"
 #include "gs_display_solid.frag.spv.h"
+#include "gs_present.vert.spv.h"
+#include "gs_present_sharp.frag.spv.h"
 #include "gs_reinterpret.vert.spv.h"
 #ifdef DQ8_GFX_HAS_MSL
 #include "gs_display.frag.msl.h"
@@ -209,6 +212,89 @@ bool SdlGpuDevice::drawDisplay(SDL_GPUTexture *circuit1, SDL_GPUTexture *circuit
         error = std::string("SDL_SubmitGPUCommandBufferAndAcquireFence(display): ") + SDL_GetError();
         return false;
     }
+    return true;
+}
+
+// The window thread's: a pipeline of its own per colour format of the window.
+bool SdlGpuDevice::createSharpPipeline(SDL_GPUTextureFormat format) {
+    if (m_sharpPipeline && m_sharpFormat == format)
+        return true;
+    if (m_sharpFailed || (SDL_GetGPUShaderFormats(m_device) & SDL_GPU_SHADERFORMAT_SPIRV) == 0)
+        return false;
+    if (m_sharpPipeline)
+        SDL_ReleaseGPUGraphicsPipeline(m_device, m_sharpPipeline);
+    m_sharpPipeline = nullptr;
+    if (!m_linearSampler) {
+        SDL_GPUSamplerCreateInfo sampler{};
+        sampler.min_filter = sampler.mag_filter = SDL_GPU_FILTER_LINEAR;
+        sampler.address_mode_u = sampler.address_mode_v = sampler.address_mode_w =
+            SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
+        m_linearSampler = SDL_CreateGPUSampler(m_device, &sampler);
+    }
+    SDL_GPUShaderCreateInfo vertexInfo{};
+    vertexInfo.code = reinterpret_cast<const uint8_t *>(kGsPresentVertSpirv);
+    vertexInfo.code_size = sizeof(kGsPresentVertSpirv);
+    vertexInfo.entrypoint = "main";
+    vertexInfo.format = SDL_GPU_SHADERFORMAT_SPIRV;
+    vertexInfo.stage = SDL_GPU_SHADERSTAGE_VERTEX;
+    SDL_GPUShaderCreateInfo fragmentInfo = vertexInfo;
+    fragmentInfo.code = reinterpret_cast<const uint8_t *>(kGsPresentSharpSpirv);
+    fragmentInfo.code_size = sizeof(kGsPresentSharpSpirv);
+    fragmentInfo.stage = SDL_GPU_SHADERSTAGE_FRAGMENT;
+    fragmentInfo.num_samplers = 1u;
+    fragmentInfo.num_uniform_buffers = 1u;
+    SDL_GPUShader *vertex = SDL_CreateGPUShader(m_device, &vertexInfo);
+    SDL_GPUShader *fragment = SDL_CreateGPUShader(m_device, &fragmentInfo);
+    if (vertex && fragment && m_linearSampler) {
+        SDL_GPUColorTargetDescription colorTarget{};
+        colorTarget.format = format;
+        SDL_GPUGraphicsPipelineCreateInfo info{};
+        info.vertex_shader = vertex;
+        info.fragment_shader = fragment;
+        info.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
+        info.rasterizer_state.fill_mode = SDL_GPU_FILLMODE_FILL;
+        info.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_NONE;
+        info.multisample_state.sample_count = SDL_GPU_SAMPLECOUNT_1;
+        info.target_info.color_target_descriptions = &colorTarget;
+        info.target_info.num_color_targets = 1u;
+        m_sharpPipeline = SDL_CreateGPUGraphicsPipeline(m_device, &info);
+        m_sharpFormat = format;
+    }
+    if (vertex)
+        SDL_ReleaseGPUShader(m_device, vertex);
+    if (fragment)
+        SDL_ReleaseGPUShader(m_device, fragment);
+    m_sharpFailed = m_sharpPipeline == nullptr;
+    if (m_sharpFailed)
+        std::fprintf(stderr, "[gfx] sharp picture in two passes: %s\n", SDL_GetError());
+    return !m_sharpFailed;
+}
+
+bool SdlGpuDevice::drawSharp(SDL_GPUCommandBuffer *commands, SDL_GPUTexture *source, uint32_t width,
+                             uint32_t height, uint32_t factorX, uint32_t factorY,
+                             SDL_GPUTexture *destination, SDL_GPUTextureFormat format, SdlGpuRect rect) {
+    if (!createSharpPipeline(format))
+        return false;
+    SDL_GPUColorTargetInfo target{};
+    target.texture = destination;
+    target.load_op = SDL_GPU_LOADOP_CLEAR;
+    target.store_op = SDL_GPU_STOREOP_STORE;
+    target.clear_color = SDL_FColor{0.0f, 0.0f, 0.0f, 1.0f};
+    SDL_GPURenderPass *pass = SDL_BeginGPURenderPass(commands, &target, 1u, nullptr);
+    if (!pass)
+        return false;
+    SDL_BindGPUGraphicsPipeline(pass, m_sharpPipeline);
+    const SDL_GPUViewport viewport{float(rect.x), float(rect.y), float(rect.width), float(rect.height), 0.0f, 1.0f};
+    SDL_SetGPUViewport(pass, &viewport);
+    // The triangle reaches beyond the viewport.
+    const SDL_Rect scissor{int(rect.x), int(rect.y), int(rect.width), int(rect.height)};
+    SDL_SetGPUScissor(pass, &scissor);
+    const SDL_GPUTextureSamplerBinding binding{source, m_linearSampler};
+    SDL_BindGPUFragmentSamplers(pass, 0u, &binding, 1u);
+    const float parameters[4] = {float(width), float(height), float(factorX), float(factorY)};
+    SDL_PushGPUFragmentUniformData(commands, 0u, parameters, sizeof(parameters));
+    SDL_DrawGPUPrimitives(pass, 3u, 1u, 0u, 0u);
+    SDL_EndGPURenderPass(pass);
     return true;
 }
 

@@ -3708,6 +3708,14 @@ struct SdlGpuBackend::Impl {
                 };
                 const uint32_t factorX = factorFor(rect.width, width);
                 const uint32_t factorY = factorFor(rect.height, height);
+                // DQ8_GFX_SHARP_PASSES=2: the way below, to compare.
+                static const bool twoPasses = [] {
+                    const char *value = std::getenv("DQ8_GFX_SHARP_PASSES");
+                    return value && value[0] == '2';
+                }();
+                if (!twoPasses && device.drawSharp(commands, source, width, height, factorX, factorY, target,
+                                                   SDL_GetGPUSwapchainTextureFormat(device.handle(), window), rect))
+                    return;
                 if (width * factorX <= kLimit && height * factorY <= kLimit &&
                     ensureScratch(sharpTexture, width * factorX, height * factorY,
                                   SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM)) {

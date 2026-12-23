@@ -157,6 +157,8 @@ struct GsPipelineKeyHash {
     size_t operator()(const GsPipelineKey &key) const;
 };
 
+struct SdlGpuRect;
+
 class SdlGpuDevice {
 public:
     SdlGpuDevice() = default;
@@ -288,6 +290,11 @@ public:
     // the fragment shader, which needs raw texel fetches, so the sampler's own
     // parameters never vary.
     SDL_GPUSampler *sampler() const { return m_sampler; }
+    // The Sharp filter in one pass, black around `rect`; false when it cannot be.
+    // Only from the window thread.
+    bool drawSharp(SDL_GPUCommandBuffer *commands, SDL_GPUTexture *source, uint32_t width, uint32_t height,
+                   uint32_t factorX, uint32_t factorY, SDL_GPUTexture *destination, SDL_GPUTextureFormat format,
+                   SdlGpuRect rect);
     // Bilinear, wrapping each axis by repetition or at the edge.
     SDL_GPUSampler *filteringSampler(bool repeatU, bool repeatV) const {
         return m_filteringSamplers[(repeatU ? 1u : 0u) | (repeatV ? 2u : 0u)];
@@ -332,8 +339,14 @@ private:
     SDL_GPUGraphicsPipeline *m_reinterpretPipeline = nullptr;
     SDL_GPUGraphicsPipeline *m_localCopyPipeline = nullptr;
     SDL_GPUGraphicsPipeline *m_displayPipeline = nullptr;
+    // The window thread's.
+    SDL_GPUGraphicsPipeline *m_sharpPipeline = nullptr;
+    SDL_GPUTextureFormat m_sharpFormat = SDL_GPU_TEXTUREFORMAT_INVALID;
+    SDL_GPUSampler *m_linearSampler = nullptr;
+    bool m_sharpFailed = false;
     bool m_displayCompositionChecked = false;
     bool createDisplayPipeline(int shader, std::string &error);
+    bool createSharpPipeline(SDL_GPUTextureFormat format);
     bool drawDisplay(SDL_GPUTexture *circuit1, SDL_GPUTexture *circuit2, SDL_GPUTexture *destination,
                      uint32_t width, uint32_t height, const GsDisplayUniforms &uniforms,
                      GpuSubmissionFence &completed, std::string &error);
