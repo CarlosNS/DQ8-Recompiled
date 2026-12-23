@@ -319,9 +319,11 @@ bool SdlGpuDevice::nextBuffer(UploadBuffers &from, uint32_t bytes) {
         (oldest->serial <= m_submitter.finished() || total + from.size > most)) {
         m_submitter.waitFinished(oldest->serial);
         from.current = size_t(oldest - buffers.begin());
-        // What one heavy submission needed on top.
-        for (size_t i = buffers.size(); i-- > 0u && total > most;) {
-            if (i == from.current || buffers[i].serial > m_submitter.finished())
+        // What one heavy submission needed on top, and what a burst left behind.
+        constexpr uint64_t kIdleSubmissions = 150u;
+        for (size_t i = buffers.size(); i-- > 0u;) {
+            if (i == from.current || buffers[i].serial > m_submitter.finished() ||
+                (total <= most && buffers[i].serial + kIdleSubmissions > m_serial))
                 continue;
             total -= buffers[i].size;
             gpuSubmissionTimes().uploadBytes -= buffers[i].size;

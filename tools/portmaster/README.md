@@ -60,6 +60,7 @@ Any of these can be changed there, or for one test in `bench/env.sh` (`env=NAME=
 | --- | --- |
 | `PS2X_THREADS` | the core and priority of each thread, as in `GameThread=0/-10`; empty leaves it to the system |
 | `PS2X_GEOMETRY_QUEUE_KB`, `DQ8_GS_QUEUE_MB` | room between the game's thread, the geometry's and the renderer's. More hides uneven pictures and costs memory and a little delay |
+| `DQ8_GFX_UPLOAD_LIMIT` | percent of the usual limit for the memory that data for the GPU goes up in |
 | `PS2X_CATCH_UP_FIELDS` | fields (20 ms) the game may fall behind and still make up for |
 | `PS2X_LIST_THREAD` | `0` copies the lists of 3D commands on the game's thread, as before |
 

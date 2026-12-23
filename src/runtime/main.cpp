@@ -18,6 +18,9 @@
 #include <string>
 #include <vector>
 
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 #include <unistd.h>
 
 #include "ps2_runtime.h"
@@ -257,6 +260,12 @@ namespace
 
 int main(int argc, char **argv)
 {
+#ifdef __GLIBC__
+    // Left alone, the C library raises both to 32 and 64 MB as soon as a block
+    // of that size is freed, and keeps what each thread needed at its peak.
+    mallopt(M_MMAP_THRESHOLD, 4 * 1024 * 1024);
+    mallopt(M_TRIM_THRESHOLD, 8 * 1024 * 1024);
+#endif
     // As this process got it, without what the settings add on the way.
     std::vector<std::string> environment;
     for (char **variable = environ; *variable != nullptr; ++variable)

@@ -4831,11 +4831,23 @@ void SdlGpuBackend::Initialize(uint8_t *vram, uint32_t vramSize) {
     m_impl->transfer = std::make_unique<GsTransferEngine>(m_impl->vram);
     m_impl->transfer->allowHolding(std::getenv("DQ8_GFX_WRITE_UPLOADS") == nullptr);
     m_impl->transfer->setResolveHook([impl = m_impl.get()](const GsPageSet &pages) {
-        // A local copy also asks for the pages it writes: every byte of them
-        // when its two formats differ.
-        const GSBitBltBuf &blt = impl->transferCommand.bitbltbuf;
-        const bool oneFormat = impl->transferCommand.direction != 2u || blt.spsm == blt.dpsm;
-        impl->settleFor(pages, oneFormat ? blt.spsm : uint32_t(GS_PSM_CT32));
+        const GSTransferCommand &command = impl->transferCommand;
+        const GSBitBltBuf &blt = command.bitbltbuf;
+        if (command.direction != 2u || blt.spsm == blt.dpsm) {
+            impl->settleFor(pages, blt.spsm);
+            return;
+        }
+        // A local copy also asks for the pages it writes, and there only for
+        // the bytes of its other format. DQ8 puts the faces of a conversation
+        // together in the top bytes of the picture it draws: no reason to
+        // fetch the picture.
+        GsPageSet read, written;
+        gsMarkPages(read, blt.sbp, std::max<uint32_t>(blt.sbw, 1u), blt.spsm, command.trxreg.rrw,
+                    command.trxreg.rrh, command.trxpos.ssax, command.trxpos.ssay);
+        gsMarkPages(written, blt.dbp, std::max<uint32_t>(blt.dbw, 1u), blt.dpsm, command.trxreg.rrw,
+                    command.trxreg.rrh, command.trxpos.dsax, command.trxpos.dsay);
+        impl->settleFor(read, blt.spsm);
+        impl->settleFor(written, blt.dpsm);
     });
     m_impl->transfer->setInvalidateHook([impl = m_impl.get()](const GsPageSet &pages) {
         impl->invalidatePages(pages, impl->transferCommand.bitbltbuf.dpsm);
