@@ -99,6 +99,8 @@ fi
   echo "== memory";  free -m; head -n 5 /proc/meminfo
   echo "== thermal"
   for z in /sys/class/thermal/thermal_zone*; do echo "$z $(cat $z/type 2>/dev/null) $(cat $z/temp 2>/dev/null)"; done
+  for t in /sys/class/thermal/thermal_zone*/trip_point_*_temp; do echo "$t $(cat "$t" "${t%temp}type" 2>/dev/null | tr '\n' ' ')"; done
+  for d in /sys/class/thermal/cooling_device*; do echo "$d $(cat "$d/type" "$d/max_state" 2>/dev/null | tr '\n' ' ')"; done
   echo "== display and gpu devices"; ls -la /dev/dri /dev/fb* /dev/pvr* /dev/mali* /dev/galcore 2>&1
   echo "== vulkan"
   ls -la /usr/lib/libvulkan* /usr/lib64/libvulkan* /usr/lib/aarch64-linux-gnu/libvulkan* 2>&1
@@ -343,6 +345,8 @@ skipped: no $STATES/$STATE.sav$NEEDS"
       SDL_OFFSCREEN_DISPLAY_MODE SDL_VULKAN_WAIT_BEFORE_PRESENT
     export DQ8_SHOW_FPS=1
   fi
+  # How long the CPU spent at each clock, before and after.
+  cat /sys/devices/system/cpu/cpufreq/policy0/stats/time_in_state > "$RUN/clock-before.txt" 2>/dev/null
   $BIN "$GAMEDIR/disc/SLES_539.74" --iso="$ISO" --cd-root="$GAMEDIR/disc" --mc-root="$WORK/mc0" --language=en $GSARG ${STATEARG:+--load-state="$STATEARG"} ${SAVEARG:+--save-state-at="$SAVEARG"} &
   DQ8_PID=$!
   if [ -n "$DQ8_GFX_NATIVE_CAPTURE" ]; then
@@ -357,7 +361,9 @@ skipped: no $STATES/$STATE.sav$NEEDS"
     while kill -0 "$DQ8_PID" 2>/dev/null; do
       AVAILABLE=$(awk '/^MemAvailable/ {print int($2 / 1024)}' /proc/meminfo)
       RSS=$(awk '/^VmRSS/ {print int($2 / 1024)}' "/proc/$DQ8_PID/status" 2>/dev/null)
-      echo "$(date +%T) available ${AVAILABLE} MB, game ${RSS} MB, $(cat /sys/class/thermal/thermal_zone0/temp 2>/dev/null)"
+      # Then the clock, and how far each cooling measure of the system is on.
+      echo "$(date +%T) available ${AVAILABLE} MB, game ${RSS} MB, $(cat /sys/class/thermal/thermal_zone0/temp 2>/dev/null)" \
+           "$(cat /sys/devices/system/cpu/cpufreq/policy0/scaling_cur_freq /sys/class/thermal/cooling_device*/cur_state 2>/dev/null | tr '\n' ' ')"
       # DQ8_BENCH_SYNC=0: leave it to the system, to see what the card costs.
       [ "$OUT" != "$KEEP" ] || [ "${DQ8_BENCH_SYNC:-1}" = 0 ] || sync "$RUN/watch.txt" "$OUT/log.txt" 2>/dev/null || sync
       if [ "${AVAILABLE:-9999}" -lt "${DQ8_BENCH_MIN_MB:-120}" ]; then
@@ -382,6 +388,7 @@ skipped: no $STATES/$STATE.sav$NEEDS"
   ) > "$RUN/sched.txt" 2>&1 &
   wait "$DQ8_PID"
   EXITCODE=$?
+  cat /sys/devices/system/cpu/cpufreq/policy0/stats/time_in_state > "$RUN/clock-after.txt" 2>/dev/null
   echo "dq8 with $LABEL: exit code $EXITCODE"
   # A state of another disc or an older version is refused before starting.
   REFUSED=""
