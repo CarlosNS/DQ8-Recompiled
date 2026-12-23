@@ -268,6 +268,7 @@ int main(int argc, char **argv)
     uint32_t entryPoint = kDefaultEntryPoint;
     bool tracePrintf = false;
     bool sound = true;
+    ThreadPlacement::applyGroup();
     std::string rasterBackend = "sw";
     std::string configPath;
     uint32_t resolutionPercent = 0u; // 0: the menu's saved setting

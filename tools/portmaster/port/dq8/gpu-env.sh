@@ -26,3 +26,9 @@ fi
 if [ "$(nproc 2>/dev/null || echo 1)" -ge 4 ]; then
   export PS2X_THREADS="${PS2X_THREADS-GameThread=0/-10,GeometryThread=1/-10,GSWorker=2/-10,GpuSubmit=3/-10,ListCopy=1+2+3/-10}"
 fi
+# Room for two pictures' lists, and their GS commands, on the way from one
+# thread to the next: none stops for a slow moment of another. And a picture
+# that took too long may lean on the next two fields instead of on one.
+export PS2X_GEOMETRY_QUEUE_KB="${PS2X_GEOMETRY_QUEUE_KB:-16384}"
+export DQ8_GS_QUEUE_MB="${DQ8_GS_QUEUE_MB:-8}"
+export PS2X_CATCH_UP_FIELDS="${PS2X_CATCH_UP_FIELDS:-2}"
