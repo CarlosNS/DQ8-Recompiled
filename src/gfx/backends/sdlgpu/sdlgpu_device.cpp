@@ -192,8 +192,13 @@ uint32_t gsShaderVariant(const GsFragmentUniforms &uniforms, bool hardwareSampli
     if ((flags & kFragFlagTme) == 0u)
         return variant | (flags & (kFragFlagAte | kFragFlagFge));
     variant |= (uniforms.control[2] & 3u) << GsShaderVariant::kTextureFunctionShift;
-    if (hardwareSampling)
-        return variant | (flags & ~kFragFlagNativeGrid) | GsShaderVariant::kHardwareSampling;
+    if (hardwareSampling) {
+        // Of a live target: is it smaller than the GS's, and has it an alpha?
+        if (uniforms.misc[1] >= 14.0f)
+            variant |= static_cast<uint32_t>(uniforms.misc[1]) << GsShaderVariant::kSourceScaleShift;
+        return variant | (flags & ~kFragFlagNativeGrid) | GsShaderVariant::kHardwareSampling |
+               (static_cast<uint32_t>(uniforms.misc[2]) << GsShaderVariant::kSourceFormatShift);
+    }
     variant |= flags | ((uniforms.control[3] & 15u) << GsShaderVariant::kWrapShift) |
                (std::clamp(static_cast<uint32_t>(uniforms.misc[1]), 1u, 15u) << GsShaderVariant::kSourceScaleShift) |
                ((static_cast<uint32_t>(uniforms.misc[2]) & 3u) << GsShaderVariant::kSourceFormatShift);
@@ -539,8 +544,8 @@ bool SdlGpuDevice::create(std::string &error) {
         destroy();
         return false;
     }
-    samplerInfo.min_filter = samplerInfo.mag_filter = SDL_GPU_FILTER_LINEAR;
     for (uint32_t i = 0u; i < m_filteringSamplers.size(); ++i) {
+        samplerInfo.min_filter = samplerInfo.mag_filter = i < 4u ? SDL_GPU_FILTER_LINEAR : SDL_GPU_FILTER_NEAREST;
         samplerInfo.address_mode_u = (i & 1u) != 0u ? SDL_GPU_SAMPLERADDRESSMODE_REPEAT
                                                     : SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
         samplerInfo.address_mode_v = (i & 2u) != 0u ? SDL_GPU_SAMPLERADDRESSMODE_REPEAT

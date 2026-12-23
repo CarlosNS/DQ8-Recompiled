@@ -205,6 +205,14 @@ COLOR_PRECISION vec4 fetchTexel(ivec2 texel) {
 // precision, so no coordinate the GS could produce rounds differently.
 const float POINT_SAMPLE_BIAS = 1.0 / 256.0;
 
+// What simplifyReads (sdlgpu_backend.cpp) leaves in `region`: TA0 and whether
+// black is transparent.
+COLOR_PRECISION vec4 keyedTexel(vec2 position) {
+    const COLOR_PRECISION vec3 color = texture(gsTexture, position).rgb;
+    const bool black = params.region.y != 0.0 && all(lessThan(color, vec3(0.5 / 255.0)));
+    return vec4(color, black ? 0.0 : params.region.x);
+}
+
 COLOR_PRECISION vec4 sampleTexture() {
     vec2 texel;
     if ((CONTROL & FLAG_FST) != 0u) {
@@ -219,10 +227,26 @@ COLOR_PRECISION vec4 sampleTexture() {
 
     if (HARDWARE_SAMPLING) {
         // One filtered read in place of four plain ones; the 1/16 texel steps
-        // of a UV draw are explained at the bilinear path below.
-        if ((CONTROL & FLAG_FST) != 0u)
+        // of a UV draw are explained at the bilinear path below, and a target
+        // of another size than the GS's has none.
+        if ((CONTROL & FLAG_LINEAR) == 0u)
+            texel = floor(texel + POINT_SAMPLE_BIAS) + 0.5;
+        else if ((CONTROL & FLAG_FST) != 0u && !isReduced(SOURCE_SCALE))
             texel = floor((texel - 0.5) * 16.0 + 0.002) / 16.0 + 0.5;
-        return texture(gsTexture, texel * params.textureSize.zw);
+        if (SOURCE_FORMAT != 1u)
+            return texture(gsTexture, texel * params.textureSize.zw);
+        // A CT24 target: its alpha is TA0, or 0 for black under AEM, so each
+        // of the four texels has to be seen before they are mixed.
+        if ((CONTROL & FLAG_LINEAR) == 0u)
+            return keyedTexel(texel * params.textureSize.zw);
+        const vec2 factor = vec2(isReduced(SOURCE_SCALE) ? reducedFactor(SOURCE_SCALE) : 1.0);
+        const vec2 pixel = params.textureSize.zw / factor;
+        const vec2 physical = texel * factor - 0.5;
+        const vec2 first = floor(physical);
+        const COLOR_PRECISION vec2 weight = physical - first;
+        const vec2 at = (first + 0.5) * pixel;
+        return mix(mix(keyedTexel(at), keyedTexel(at + vec2(pixel.x, 0.0)), weight.x),
+                   mix(keyedTexel(at + vec2(0.0, pixel.y)), keyedTexel(at + pixel), weight.x), weight.y);
     }
 
     if ((CONTROL & FLAG_NATIVE_GRID) != 0u) {

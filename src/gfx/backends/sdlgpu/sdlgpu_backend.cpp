@@ -23,6 +23,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -216,6 +217,8 @@ struct DrawBatch {
     bool pageCopy = false;
     // Of the texture. Nobody knows what is in a live target.
     GsAlphaRange textureAlpha;
+    // The live target is read by the sampler alone, see simplifyReads.
+    bool plainRead = false;
     // Stores the alpha of the batch before it, see alphaPass.
     bool alphaHalf = false;
 
@@ -484,16 +487,17 @@ bool samplesFitSurface(const GSPrimitiveBatch &batch, const GsSurface &surface,
 // The pixels a draw can write: exact for a sprite up to scale 1, where the vertex
 // shader's half-pixel shift covers [ceil(x0), ceil(x1)) as samplesFitSurface
 // assumes, and padded like primitiveBounds otherwise.
-GsRegion drawnPixels(const GSPrimitiveBatch &batch, GsScale scale) {
-    const GSContext &context = batch.state.context;
-    if (scale.whole() > 1u || batch.state.prim.type != GS_PRIM_SPRITE || batch.vertexCount != 2u)
-        return primitiveBounds(batch);
+template <typename Primitive>
+GsRegion drawnPixels(const Primitive &batch, const GSDrawState &state, GsScale scale) {
+    const GSContext &context = state.context;
+    if (scale.whole() > 1u || state.prim.type != GS_PRIM_SPRITE || batch.vertexCount != 2u)
+        return primitiveBounds(batch, context);
     const double offsetX = context.xyoffset.ofx / 16.0, offsetY = context.xyoffset.ofy / 16.0;
     const double x0 = batch.vertices[0].x - offsetX, x1 = batch.vertices[1].x - offsetX;
     const double y0 = batch.vertices[0].y - offsetY, y1 = batch.vertices[1].y - offsetY;
     for (double value : {x0, x1, y0, y1})
         if (!std::isfinite(value))
-            return primitiveBounds(batch);
+            return primitiveBounds(batch, context);
     auto span = [scale](double a, double b, uint32_t low, uint32_t high, uint32_t &first, uint32_t &end) {
         // In a reduced target, the GS pixels held by the ones it covers.
         const auto covered = [scale, low, high](double edge) {
@@ -1051,6 +1055,31 @@ struct SdlGpuBackend::Impl {
         return out;
     }
 
+    void appendSprite(const GsGpuVertex &v0, const GsGpuVertex &v1) {
+        // A sprite takes its colour, depth and fog from the second vertex;
+        // only position and texture coordinates come from both.
+        GsGpuVertex corner = v1;
+        const float x0 = std::min(v0.x, v1.x);
+        const float x1 = std::max(v0.x, v1.x);
+        const float y0 = std::min(v0.y, v1.y);
+        const float y1 = std::max(v0.y, v1.y);
+        const float s0 = (v0.x <= v1.x) ? v0.s : v1.s;
+        const float s1 = (v0.x <= v1.x) ? v1.s : v0.s;
+        const float t0 = (v0.y <= v1.y) ? v0.t : v1.t;
+        const float t1 = (v0.y <= v1.y) ? v1.t : v0.t;
+
+        GsGpuVertex a = corner, b = corner, c = corner, d = corner;
+        a.x = x0; a.y = y0; a.s = s0; a.t = t0;
+        b.x = x1; b.y = y0; b.s = s1; b.t = t0;
+        c.x = x1; c.y = y1; c.s = s1; c.t = t1;
+        d.x = x0; d.y = y1; d.s = s0; d.t = t1;
+        const size_t at = vertices.size();
+        vertices.resize(at + 6u);
+        const GsGpuVertex *const corners[] = {&a, &b, &c, &a, &c, &d};
+        for (size_t i = 0u; i < 6u; ++i)
+            vertices[at + i] = *corners[i];
+    }
+
     // Expands one GS primitive into triangles. Points and lines become thin
     // quads rather than host points and lines, whose rasterisation rules and
     // width limits vary by driver. `thickness` is theirs in GS pixels: one, or
@@ -1126,29 +1155,9 @@ struct SdlGpuBackend::Impl {
             vertices.push_back(convert(batch.vertices[1]));
             vertices.push_back(convert(batch.vertices[2]));
             break;
-        case GS_PRIM_SPRITE: {
-            const GsGpuVertex v0 = convert(batch.vertices[0]);
-            const GsGpuVertex v1 = convert(batch.vertices[1]);
-            // A sprite takes its colour, depth and fog from the second vertex;
-            // only position and texture coordinates come from both.
-            GsGpuVertex corner = v1;
-            const float x0 = std::min(v0.x, v1.x);
-            const float x1 = std::max(v0.x, v1.x);
-            const float y0 = std::min(v0.y, v1.y);
-            const float y1 = std::max(v0.y, v1.y);
-            const float s0 = (v0.x <= v1.x) ? v0.s : v1.s;
-            const float s1 = (v0.x <= v1.x) ? v1.s : v0.s;
-            const float t0 = (v0.y <= v1.y) ? v0.t : v1.t;
-            const float t1 = (v0.y <= v1.y) ? v1.t : v0.t;
-
-            GsGpuVertex a = corner, b = corner, c = corner, d = corner;
-            a.x = x0; a.y = y0; a.s = s0; a.t = t0;
-            b.x = x1; b.y = y0; b.s = s1; b.t = t0;
-            c.x = x1; c.y = y1; c.s = s1; c.t = t1;
-            d.x = x0; d.y = y1; d.s = s0; d.t = t1;
-            quad(a, b, c, d);
+        case GS_PRIM_SPRITE:
+            appendSprite(convert(batch.vertices[0]), convert(batch.vertices[1]));
             break;
-        }
         default:
             break;
         }
@@ -1646,10 +1655,12 @@ struct SdlGpuBackend::Impl {
         if (!gsIsColorFramePsm(context.frame.psm))
             return;
 
+        const uint32_t piecesBefore = frameNow.pieces;
         if (sharp2d && scale.reduced())
             followPicture(batch);
+        const bool pieceOf2d = frameNow.pieces > piecesBefore;
         const GsSurface *const existing = targets->findColorSurface(context.frame.fbp << 5u, context.frame.psm);
-        const GsRegion written = drawnPixels(batch, existing ? existing->scale : targets->scale());
+        const GsRegion written = drawnPixels(batch, state, existing ? existing->scale : targets->scale());
         if (written.empty())
             return;
 
@@ -1900,6 +1911,11 @@ struct SdlGpuBackend::Impl {
                     draw.fragmentUniforms.misc[3] = static_cast<float>(
                         uint32_t(state.texa.ta0) | (uint32_t(state.texa.ta1) << 8u) |
                         (state.texa.aem ? 0x10000u : 0u));
+                    draw.textureAlpha = {state.texa.ta0, state.texa.ta0};
+                    if (state.texa.aem)
+                        draw.textureAlpha.merge({0u, 0u});
+                    if (context.tex0.psm != GS_PSM_CT24)
+                        draw.textureAlpha.merge({state.texa.ta1, state.texa.ta1});
                 }
             };
             if (draw.snapshotOf) {
@@ -1976,11 +1992,11 @@ struct SdlGpuBackend::Impl {
                 // way), so a host sampler wraps and filters it like the GS.
                 // Region wrap modes and scaled 2D draws stay in the shader.
                 const GsClampState wrap = gsDecodeClamp(context.clamp);
-                hardwareSampling = texture && device.specialisedShaders() && linearFilter &&
+                hardwareSampling = texture && device.specialisedShaders() && (linearFilter || pointSampling()) &&
                     wrap.wrapU <= kWrapClamp && wrap.wrapV <= kWrapClamp &&
                     !(state.prim.fst && color->scale.whole() > 1u);
                 if (hardwareSampling)
-                    draw.sampler = device.filteringSampler(wrap.wrapU == kWrapRepeat, wrap.wrapV == kWrapRepeat);
+                    draw.sampler = device.filteringSampler(wrap.wrapU == kWrapRepeat, wrap.wrapV == kWrapRepeat, linearFilter);
             }
 
             if (texture) {
@@ -2141,11 +2157,11 @@ struct SdlGpuBackend::Impl {
             flushDraws();
         else
             rememberForRepeats(batch, draw, alphaPass, state.prim.tme && !fromCache, neededWidth, neededHeight,
-                               fixedAlpha, rowsSent, rowsSuffice);
+                               fixedAlpha, rowsSent, rowsSuffice, pieceOf2d);
     }
 
     // -----------------------------------------------------------------
-    // Triangles with the state of the one before
+    // Triangles and sprites with the state of the one before
     // -----------------------------------------------------------------
 
     static constexpr int kAlphaUnused = -2;
@@ -2163,6 +2179,9 @@ struct SdlGpuBackend::Impl {
         int fixedAlpha = kAlphaUnused;
         uint32_t rowsSent = 0u;
         bool rowsSuffice = false;
+        uint32_t corners = 3u; // two: sprites
+        bool pieceOf2d = false; // see followPicture
+        GsScale scale;
         float offsetX = 0.0f, offsetY = 0.0f, depthScale = 0.0f;
         // The pages of the target, to mark those a triangle touches.
         GsPageExtent page{};
@@ -2173,10 +2192,13 @@ struct SdlGpuBackend::Impl {
 
     void rememberForRepeats(const GSPrimitiveBatch &batch, const DrawBatch &draw, bool pair, bool otherTexture,
                             uint32_t neededWidth, uint32_t neededHeight, int fixedAlpha, uint32_t rowsSent,
-                            bool rowsSuffice) {
+                            bool rowsSuffice, bool pieceOf2d) {
         static const bool off = std::getenv("DQ8_GFX_NO_REPEATS") != nullptr;
         const GSDrawState &state = batch.state;
-        if (off || batch.vertexCount != 3u || state.prim.type < GS_PRIM_TRIANGLE || state.prim.type > GS_PRIM_TRIFAN ||
+        const bool triangle = batch.vertexCount == 3u && state.prim.type >= GS_PRIM_TRIANGLE && state.prim.type <= GS_PRIM_TRIFAN;
+        // The text: blended sprites of a texture, so none replaces what was there.
+        const bool sprite = batch.vertexCount == 2u && state.prim.type == GS_PRIM_SPRITE && state.prim.tme && state.prim.abe;
+        if (off || (!triangle && !sprite) ||
             otherTexture || draw.source || draw.snapshotOf || batches.empty() || (draw.color->base & 31u) != 0u)
             return;
         repeat.sourcePages.reset();
@@ -2203,6 +2225,9 @@ struct SdlGpuBackend::Impl {
         repeat.fixedAlpha = fixedAlpha;
         repeat.rowsSent = rowsSent;
         repeat.rowsSuffice = rowsSuffice;
+        repeat.corners = batch.vertexCount;
+        repeat.pieceOf2d = pieceOf2d;
+        repeat.scale = draw.color->scale;
         repeat.offsetX = static_cast<float>(state.context.xyoffset.ofx) / 16.0f;
         repeat.offsetY = static_cast<float>(state.context.xyoffset.ofy) / 16.0f;
         repeat.depthScale = 1.0f / static_cast<float>(depthMaximumForPsm(state.context.zbuf.psm));
@@ -2220,10 +2245,10 @@ struct SdlGpuBackend::Impl {
     // has to go the long way after all.
     template <typename Primitive>
     bool submitRepeat(const Primitive &triangle) {
-        if (!repeat.valid || triangle.vertexCount != 3u)
+        if (!repeat.valid || triangle.vertexCount != repeat.corners)
             return false;
         const GSContext &context = repeat.state.context;
-        const GsRegion written = primitiveBounds(triangle, context);
+        const GsRegion written = drawnPixels(triangle, repeat.state, repeat.scale);
         if (written.empty()) {
             ++stats.primitivesSubmitted;
             ++primitivesSubmitted;
@@ -2239,22 +2264,31 @@ struct SdlGpuBackend::Impl {
         ++stats.primitivesSubmitted;
         ++primitivesSubmitted;
         ++stats.primitivesDrawn;
-        ++stats.trianglesDrawn;
+        const uint32_t added = repeat.corners == 2u ? 6u : 3u;
+        stats.trianglesDrawn += added / 3u;
         if (repeat.state.prim.tme)
             ++stats.texturedPrimitives;
+        if (repeat.pieceOf2d)
+            ++frameNow.pieces;
 
-        const size_t at = vertices.size();
-        vertices.resize(at + 3u);
-        for (size_t i = 0u; i < 3u; ++i)
-            vertices[at + i] = makeVertex(triangle.vertices[i], repeat.state, repeat.offsetX, repeat.offsetY,
-                                          repeat.depthScale);
+        const auto convert = [&](const GSVertex &vertex) {
+            return makeVertex(vertex, repeat.state, repeat.offsetX, repeat.offsetY, repeat.depthScale);
+        };
+        if (repeat.corners == 2u) {
+            appendSprite(convert(triangle.vertices[0]), convert(triangle.vertices[1]));
+        } else {
+            const size_t at = vertices.size();
+            vertices.resize(at + 3u);
+            for (size_t i = 0u; i < 3u; ++i)
+                vertices[at + i] = convert(triangle.vertices[i]);
+        }
 
         DrawBatch &last = batches.back();
         DrawBatch *const first = repeat.pair ? &last - 1 : nullptr;
-        last.vertexCount += 3u;
+        last.vertexCount += added;
         last.written.merge(written);
         if (first) {
-            first->vertexCount += 3u;
+            first->vertexCount += added;
             first->written.merge(written);
         }
         // As gsMarkPages does, but nearly always they are marked already.
@@ -2999,6 +3033,123 @@ struct SdlGpuBackend::Impl {
         return true;
     }
 
+    // DQ8_GFX_SHADER_READS=1: the shader looks up the texels of live targets and
+    // of point-sampled draws itself, to compare.
+    static bool pointSampling() {
+        static const bool off = std::getenv("DQ8_GFX_SHADER_READS") != nullptr;
+        return !off;
+    }
+
+    // DQ8 puts its picture together from layers with sprites, which read a
+    // target through the shader's own wrapping and filtering: dozens of
+    // instructions a pixel and four texels. Where every sample of a batch lies
+    // inside what it may read, the sampler finds the same by itself; and where
+    // each lies on the middle of a pixel of the target, one texel is all.
+    void simplifyReads(DrawBatch &batch) const {
+        const GsSurface *const read = batch.snapshotOf ? batch.snapshotOf : batch.source;
+        const uint32_t *const control = batch.fragmentUniforms.control;
+        constexpr uint32_t kNeeded = kFragFlagTme | kFragFlagLinear;
+        const float format = batch.fragmentUniforms.misc[2];
+        if (!read || batch.blur != 0u || batch.pageCopy || (control[0] & (kNeeded | kFragFlagNativeGrid)) != kNeeded ||
+            format > 1.0f || read->scale.factor() > 1.0 || batch.color->scale.factor() > 1.0 || batch.vertexCount == 0u ||
+            float(read->scale.shaderCode()) != batch.fragmentUniforms.misc[1])
+            return;
+        const double from = read->scale.factor(), to = batch.color->scale.factor();
+        // The first and last pixel of the target that the shader's wrapping
+        // leaves alone. It clamps at the edges of the target as the sampler does.
+        double least[2], most[2];
+        const uint32_t held[2] = {read->scale.size(read->width), read->scale.size(read->height)};
+        bool anywhere = true, repeats[2] = {};
+        for (uint32_t axis = 0u; axis < 2u; ++axis) {
+            const uint32_t wrap = (control[3] >> (2u * axis)) & 3u;
+            const float *const region = &batch.fragmentUniforms.region[2u * axis];
+            least[axis] = wrap == kWrapRegionClamp ? region[0] * from : 0.0;
+            most[axis] = (wrap == kWrapRegionClamp ? region[1] + 1.0 : double(batch.fragmentUniforms.textureSize[axis])) * from - 1.0;
+            if (wrap == kWrapRegionRepeat)
+                return;
+            if (wrap == kWrapClamp) {
+                least[axis] = -std::numeric_limits<double>::infinity();
+                if (batch.source && most[axis] + 1.0 >= held[axis])
+                    most[axis] = std::numeric_limits<double>::infinity();
+            } else if (wrap == kWrapRepeat && batch.source && most[axis] + 1.0 == held[axis]) {
+                repeats[axis] = true;
+                least[axis] = -std::numeric_limits<double>::infinity();
+                most[axis] = std::numeric_limits<double>::infinity();
+            }
+            anywhere = anywhere && std::isinf(least[axis]) && std::isinf(most[axis]);
+        }
+        constexpr double kNear = 1.0 / 64.0;
+        const int clipStart[2] = {batch.scissor.x, batch.scissor.y};
+        const int clipEnd[2] = {batch.scissor.x + batch.scissor.w, batch.scissor.y + batch.scissor.h};
+        const bool sprites = (control[0] & kFragFlagFst) != 0u && batch.vertexCount % 6u == 0u;
+        // What lies between the corners of a triangle is read from between
+        // theirs, with Q too as long as it is positive.
+        for (uint32_t i = 0u; !sprites && !anywhere && i < batch.vertexCount; ++i) {
+            const GsGpuVertex &v = vertices[batch.firstVertex + i];
+            const bool divided = (control[0] & kFragFlagFst) == 0u;
+            if (divided && !(v.q > 1.0e-8f))
+                return;
+            const double texel[2] = {divided ? double(v.s) / v.q * batch.fragmentUniforms.textureSize[0] : v.s,
+                                     divided ? double(v.t) / v.q * batch.fragmentUniforms.textureSize[1] : v.t};
+            for (uint32_t axis = 0u; axis < 2u; ++axis)
+                if (!(texel[axis] * from - 0.5 >= least[axis]) || !(texel[axis] * from - 0.5 <= most[axis]))
+                    return;
+        }
+        bool aligned = sprites;
+        for (uint32_t i = 0u; sprites && i < batch.vertexCount; i += 6u) {
+            const GsGpuVertex *const v = &vertices[batch.firstVertex + i];
+            // As quad() lays out a sprite.
+            if (v[1].x != v[2].x || v[1].y != v[0].y || v[5].x != v[0].x || v[5].y != v[2].y || v[1].s != v[2].s ||
+                v[1].t != v[0].t || v[5].s != v[0].s || v[5].t != v[2].t) {
+                if (!anywhere)
+                    return;
+                aligned = false;
+                break;
+            }
+            const double start[2] = {v[0].x, v[0].y}, end[2] = {v[2].x, v[2].y};
+            const double texel[2] = {v[0].s, v[0].t}, texelEnd[2] = {v[2].s, v[2].t};
+            bool drawn = true;
+            double low[2], high[2];
+            for (uint32_t axis = 0u; axis < 2u; ++axis) {
+                if (!(end[axis] != start[axis])) {
+                    drawn = false;
+                    break;
+                }
+                const double shift = batch.vertexUniforms.adjust[axis];
+                const double first = std::max<double>(std::ceil((std::min(start[axis], end[axis]) + shift) * to - 0.5), clipStart[axis]);
+                const double last = std::min<double>(std::ceil((std::max(start[axis], end[axis]) + shift) * to - 0.5), clipEnd[axis]) - 1.0;
+                if (first > last) {
+                    drawn = false;
+                    break;
+                }
+                const double step = (texelEnd[axis] - texel[axis]) / (end[axis] - start[axis]);
+                const auto sample = [&](double pixel) {
+                    return (texel[axis] + ((pixel + 0.5) / to - shift - start[axis]) * step) * from - 0.5;
+                };
+                low[axis] = std::min(sample(first), sample(last));
+                high[axis] = std::max(sample(first), sample(last));
+                aligned = aligned && std::abs(low[axis] - std::round(low[axis])) <= kNear &&
+                          std::abs(high[axis] - std::round(high[axis])) <= kNear &&
+                          std::abs(high[axis] - low[axis] - (last - first)) <= kNear;
+            }
+            if (!drawn)
+                continue;
+            for (uint32_t axis = 0u; axis < 2u; ++axis)
+                if (!(low[axis] >= least[axis] - kNear) || !(high[axis] <= most[axis] + kNear))
+                    return;
+        }
+        batch.plainRead = true;
+        if (aligned)
+            batch.fragmentUniforms.control[0] &= ~kFragFlagLinear;
+        batch.sampler = device.filteringSampler(repeats[0], repeats[1], !aligned && format == 0.0f);
+        if (format != 0.0f) {
+            const uint32_t texa = static_cast<uint32_t>(batch.fragmentUniforms.misc[3]);
+            batch.fragmentUniforms.region[0] = static_cast<float>(texa & 255u) / 255.0f;
+            batch.fragmentUniforms.region[1] = (texa & 0x10000u) != 0u ? 1.0f : 0.0f;
+        }
+        batch.pipeline.shaderVariant = gsShaderVariant(batch.fragmentUniforms, true);
+    }
+
     // Spares the GPU what the alpha of a batch makes needless: a test that
     // always passes, a blend that leaves nothing of what was there, and the
     // second pass over the pixels when the first can store the alpha too.
@@ -3040,6 +3191,8 @@ struct SdlGpuBackend::Impl {
                 key.shaderVariant = gsShaderVariant(batch.fragmentUniforms,
                                                     (key.shaderVariant & GsShaderVariant::kHardwareSampling) != 0u);
             }
+            if (pointSampling())
+                simplifyReads(batch);
             const bool one = pair && (key.colorWriteMask & SDL_GPU_COLORCOMPONENT_A) != 0u;
             if (out != i)
                 batches[out] = batch;
@@ -3202,6 +3355,16 @@ struct SdlGpuBackend::Impl {
                 : batch.source ? batch.source->texture : batch.texture;
             if (batch.vertexCount == 0u)
                 continue;
+            if (batch.plainRead) {
+                const GsSurface &read = batch.snapshotOf ? *batch.snapshotOf : *batch.source;
+                uint32_t width = read.scale.size(read.width), height = read.scale.size(read.height);
+                for (const FeedbackTexture &feedback : feedbackTextures)
+                    if (feedback.texture == sampledTexture)
+                        width = feedback.width, height = feedback.height;
+                float *const size = batches[index].fragmentUniforms.textureSize;
+                size[2] = static_cast<float>(read.scale.factor() / width);
+                size[3] = static_cast<float>(read.scale.factor() / height);
+            }
             GsPipelineKey pipelineKey = batch.pipeline;
             if (plan.depth && !batch.depth) {
                 pipelineKey.hasDepth = 1u;
@@ -3253,7 +3416,7 @@ struct SdlGpuBackend::Impl {
                     stderr,
                     "[batch] target=%05x psm=%02x %ux%u depth=%s verts=%u tme=%d "
                     "ate=%d atst=%u aref=%.0f tfx=%u blend=%d src=%u dst=%u op=%u "
-                    "mask=%x zcmp=%u zwrite=%d scissor=(%d,%d %dx%d)\n",
+                    "mask=%x zcmp=%u zwrite=%d scissor=(%d,%d %dx%d) shader=%08x from=%s\n",
                     batch.color->base, batch.color->psm, batch.color->width,
                     batch.color->height, batch.depth ? "yes" : "no", batch.vertexCount,
                     (batch.fragmentUniforms.control[0] & kFragFlagTme) != 0u,
@@ -3264,7 +3427,8 @@ struct SdlGpuBackend::Impl {
                     batch.pipeline.sourceFactor, batch.pipeline.destinationFactor,
                     batch.pipeline.blendOperation, batch.pipeline.colorWriteMask,
                     batch.pipeline.depthCompare, batch.pipeline.depthWrite,
-                    batch.scissor.x, batch.scissor.y, batch.scissor.w, batch.scissor.h);
+                    batch.scissor.x, batch.scissor.y, batch.scissor.w, batch.scissor.h, batch.pipeline.shaderVariant,
+                    batch.snapshotOf ? "snapshot" : batch.source ? "target" : "texture");
             }
 
             // Known to the target since they were queued, and not news to a

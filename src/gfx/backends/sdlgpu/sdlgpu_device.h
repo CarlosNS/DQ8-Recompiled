@@ -299,8 +299,8 @@ public:
                    uint32_t factorX, uint32_t factorY, SDL_GPUTexture *destination, SDL_GPUTextureFormat format,
                    SdlGpuRect rect);
     // Bilinear, wrapping each axis by repetition or at the edge.
-    SDL_GPUSampler *filteringSampler(bool repeatU, bool repeatV) const {
-        return m_filteringSamplers[(repeatU ? 1u : 0u) | (repeatV ? 2u : 0u)];
+    SDL_GPUSampler *filteringSampler(bool repeatU, bool repeatV, bool filters = true) const {
+        return m_filteringSamplers[(repeatU ? 1u : 0u) | (repeatV ? 2u : 0u) | (filters ? 0u : 4u)];
     }
     // False: the general shader draws everything (Metal, DQ8_GFX_SHADER=general,
     // or a driver that rejected a specialised one).
@@ -322,7 +322,7 @@ private:
     SDL_GPUShader *m_specialVertexShader = nullptr;
     SDL_GPUShader *m_fragmentShader = nullptr;
     SDL_GPUSampler *m_sampler = nullptr;
-    std::array<SDL_GPUSampler *, 4> m_filteringSamplers{};
+    std::array<SDL_GPUSampler *, 8> m_filteringSamplers{}; // the last four do not
     bool m_specialisedShaders = false;
     // By variant, with the second target above it.
     std::unordered_map<uint64_t, SDL_GPUShader *> m_variantShaders;
