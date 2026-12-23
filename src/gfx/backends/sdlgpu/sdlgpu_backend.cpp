@@ -2879,6 +2879,14 @@ struct SdlGpuBackend::Impl {
                (key.blendOperation == SDL_GPU_BLENDOP_ADD || key.blendOperation == SDL_GPU_BLENDOP_REVERSE_SUBTRACT);
     }
 
+    static void prefetch(const void *address) {
+#if defined(__GNUC__)
+        __builtin_prefetch(address);
+#else
+        (void)address;
+#endif
+    }
+
     void gatherCounts() {
         constexpr uint32_t kMaxRun = 64u * 3u;
         size_t out = 0u;
@@ -2925,8 +2933,12 @@ struct SdlGpuBackend::Impl {
                 for (size_t k = i; k < end; ++k) {
                     if (!kinds[kind]->sameStateAs(batches[k]))
                         continue;
-                    for (uint32_t v = 0u; v < batches[k].vertexCount; ++v)
-                        vertices.push_back(vertices[batches[k].firstVertex + v]);
+                    // Cold by now, in pieces of a few vertices: ask for the next ones.
+                    if (k + 2u < end)
+                        prefetch(&vertices[batches[k + 2u].firstVertex]);
+                    const size_t to = vertices.size();
+                    vertices.resize(to + batches[k].vertexCount);
+                    std::copy_n(vertices.data() + batches[k].firstVertex, batches[k].vertexCount, vertices.data() + to);
                     gathered[kind].vertexCount += batches[k].vertexCount;
                     gathered[kind].written.merge(batches[k].written);
                     gathered[kind].writtenPages |= batches[k].writtenPages;
@@ -3306,6 +3318,13 @@ struct SdlGpuBackend::Impl {
         // Every target must agree with local memory before it is drawn into.
         std::string error;
         for (DrawBatch &batch : batches) {
+            if (&batch + 2 < batches.data() + batches.size()) {
+                const auto *const later = reinterpret_cast<const char *>(&batch + 2);
+                prefetch(later);
+                prefetch(later + offsetof(DrawBatch, written));
+                prefetch(later + offsetof(DrawBatch, source));
+                prefetch(later + offsetof(DrawBatch, pageCopy));
+            }
             // The first queued primitive can replace every pixel an upload would supply.
             if (batch.color && (batch.overwritten.contains(batch.color->needsUpload) ||
                                 (batch.overwrites && !batch.color->needsUpload.empty() &&

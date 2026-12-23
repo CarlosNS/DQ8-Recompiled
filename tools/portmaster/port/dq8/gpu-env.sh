@@ -20,3 +20,9 @@ if ! ls /usr/lib/libgbm.so* /usr/lib/*/libgbm.so* >/dev/null 2>&1; then
   # Pictures go to the screen without queueing behind the next one's drawing.
   export SDL_VULKAN_PRESENT_QUEUE="${SDL_VULKAN_PRESENT_QUEUE:-1}"
 fi
+# Four threads carry the game. Left to the system they take turns on the same
+# core while another sits idle: give each its own, ahead of the rest. An empty
+# PS2X_THREADS leaves it to the system.
+if [ "$(nproc 2>/dev/null || echo 1)" -ge 4 ]; then
+  export PS2X_THREADS="${PS2X_THREADS-GameThread=0/-10,GeometryThread=1/-10,GSWorker=2/-10,GpuSubmit=3/-10}"
+fi
