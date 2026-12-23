@@ -54,12 +54,13 @@ export PS2X_FULLSCREEN=1
 # With less than this left (MB), the game saves by itself, starts again and
 # goes on: the system would end it otherwise. The log says every 5 minutes how
 # much there is.
-export PS2X_RENEW_BELOW_MB="${PS2X_RENEW_BELOW_MB:-110}" PS2X_MEMORY_LOG="${PS2X_MEMORY_LOG:-300}"
+export PS2X_RENEW_BELOW_MB="${PS2X_RENEW_BELOW_MB:-90}" PS2X_MEMORY_LOG="${PS2X_MEMORY_LOG:-300}"
 
 ARGS=("$GAMEDIR/disc/SLES_539.74" --iso="$ISO" --cd-root="$GAMEDIR/disc" --config="$GAMEDIR/dq8.conf")
 
 # renderer=gpu in dq8.conf (the menu's "Draw with") starts the build with the
 # GPU renderer instead. If it cannot start, back to the processor for good.
+if [ -f "$GAMEDIR/swap.sh" ]; then . "$GAMEDIR/swap.sh"; swap_on; fi
 RENDERER=cpu
 [ -n "$DQ8_GPU_BUILD" ] && grep -q '^renderer=gpu' "$GAMEDIR/dq8.conf" && RENDERER=gpu
 if [ "$RENDERER" = gpu ]; then
@@ -82,4 +83,5 @@ if [ "$RENDERER" = cpu ]; then
   pm_platform_helper "$GAMEDIR/dq8"
   ./dq8 "${ARGS[@]}"
 fi
+[ -n "$SWAP_FILE" ] && swap_off
 pm_finish

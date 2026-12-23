@@ -681,13 +681,20 @@ void SdlGpuDevice::keepPipelines() {
 }
 
 void SdlGpuDevice::savePipelineCache() {
-    m_framesToPipelineSave = 0u;
 #ifdef SDL_DQ8_GPU_EXTENSIONS
-    const auto start = std::chrono::steady_clock::now();
-    SDL_DQ8_SavePipelineCache(m_device);
-    if (!m_pipelineList.empty())
-        std::fprintf(stderr, "[gfx] pipelines written in %.1f ms\n", millisecondsSince(start));
+    if (m_writingPipelines.exchange(true)) {
+        m_framesToPipelineSave = 150u; // after the one before
+        return;
+    }
+    m_pipelineWriter = std::jthread([this] {
+        const auto start = std::chrono::steady_clock::now();
+        SDL_DQ8_SavePipelineCache(m_device);
+        if (!m_pipelineList.empty())
+            std::fprintf(stderr, "[gfx] pipelines written in %.1f ms\n", millisecondsSince(start));
+        m_writingPipelines = false;
+    });
 #endif
+    m_framesToPipelineSave = 0u;
 }
 
 void SdlGpuDevice::destroy() {
@@ -700,8 +707,13 @@ void SdlGpuDevice::destroy() {
     submitCommands();
     m_submitter.stop();
     m_work.releaseAll(m_device);
-    if (m_framesToPipelineSave != 0u)
+    if (m_pipelineWriter.joinable())
+        m_pipelineWriter.join();
+    if (m_framesToPipelineSave != 0u) {
         savePipelineCache();
+        if (m_pipelineWriter.joinable())
+            m_pipelineWriter.join();
+    }
     for (auto &[variant, shader] : m_variantShaders) {
         (void)variant;
         SDL_ReleaseGPUShader(m_device, shader);

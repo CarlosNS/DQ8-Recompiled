@@ -1,5 +1,6 @@
 #include "memory_guard.h"
 
+#include <algorithm>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -15,7 +16,7 @@ namespace {
 
 // A game that starts with little memory would only start again and again.
 constexpr long kFirstRenewalSeconds = 300;
-constexpr long kCheckSeconds = 5;
+constexpr long kCheckSeconds = 2;
 
 // The value of a "Name:   123 kB" line, in MB; -1 when it is not there.
 long megabytesIn(const char *file, const char *name) {
@@ -55,10 +56,13 @@ struct MemoryGuard::Impl {
         int low = 0;
         long nextLog = 0;
         for (long seconds = 0;; seconds += kCheckSeconds) {
-            const long available = megabytesIn("/proc/meminfo", "MemAvailable");
+            // What could still go out to a swap file counts too.
+            const long swap = std::max(megabytesIn("/proc/meminfo", "SwapFree"), 0L);
+            const long memory = megabytesIn("/proc/meminfo", "MemAvailable");
+            const long available = memory < 0 ? -1 : memory + swap;
             if (logEvery > 0 && seconds >= nextLog) {
-                std::fprintf(stderr, "[memory] after %ld min: %ld MB available, the game holds %ld MB\n", seconds / 60,
-                             available, megabytesIn("/proc/self/status", "VmRSS"));
+                std::fprintf(stderr, "[memory] after %ld min: %ld MB available (%ld of swap), the game holds %ld MB\n",
+                             seconds / 60, available, swap, megabytesIn("/proc/self/status", "VmRSS"));
                 nextLog += logEvery;
             }
             low = available >= 0 && available < below ? low + 1 : 0;

@@ -34,4 +34,4 @@ export PS2X_GEOMETRY_QUEUE_KB="${PS2X_GEOMETRY_QUEUE_KB:-16384}"
 export DQ8_GS_QUEUE_MB="${DQ8_GS_QUEUE_MB:-8}"
 export PS2X_CATCH_UP_FIELDS="${PS2X_CATCH_UP_FIELDS:-2}"
 # Memory for what goes up to the GPU, percent of the usual limit (112 MB).
-export DQ8_GFX_UPLOAD_LIMIT="${DQ8_GFX_UPLOAD_LIMIT:-60}"
+export DQ8_GFX_UPLOAD_LIMIT="${DQ8_GFX_UPLOAD_LIMIT:-40}"
