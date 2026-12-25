@@ -51,6 +51,30 @@ Flags subtract(float (&result)[4], const float (&left)[4], const float (&right)[
     return flags;
 }
 
+// The same for numbers far from both ends of the range, all lanes at once: the
+// town asks thousands of times a picture. False: nothing done, use subtract.
+// The rounding mode has to be towards zero.
+bool subtractOrdinary(__m128 &result, __m128 left, __m128 right, Flags &flags) {
+    const __m128 magnitude = _mm_castsi128_ps(_mm_set1_epi32(0x7fffffff));
+    const __m128 least = _mm_set1_ps(std::numeric_limits<float>::min()), most = _mm_set1_ps(0x1p127f);
+    const auto ordinary = [&](__m128 value) {
+        const __m128 size = _mm_and_ps(value, magnitude);
+        return _mm_and_ps(_mm_cmplt_ps(size, most),
+                          _mm_or_ps(_mm_cmpge_ps(size, least), _mm_cmpeq_ps(value, _mm_setzero_ps())));
+    };
+    const __m128 difference = _mm_sub_ps(left, right);
+    const __m128 size = _mm_and_ps(difference, magnitude), equal = _mm_cmpeq_ps(left, right);
+    const __m128 fits = _mm_and_ps(_mm_cmplt_ps(size, most), _mm_or_ps(_mm_cmpge_ps(size, least), equal));
+    if ((_mm_movemask_ps(_mm_and_ps(fits, _mm_and_ps(ordinary(left), ordinary(right)))) & 7) != 7) return false;
+    // x is the highest of each four in MAC and the lowest lane here.
+    constexpr uint8_t reversed[8] = {0, 8, 4, 12, 2, 10, 6, 14};
+    const uint32_t zero = reversed[_mm_movemask_ps(equal) & 7], sign = reversed[_mm_movemask_ps(difference) & 7];
+    flags.current = (zero != 0u ? 1u : 0u) | (sign != 0u ? 2u : 0u);
+    flags.mac = zero | sign << 4u;
+    result = _mm_blend_ps(difference, result, 8); // w stays
+    return true;
+}
+
 template <unsigned comparison>
 void compare(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime) {
     originals[comparison](rdram, ctx, runtime);
@@ -72,17 +96,25 @@ void repairVuBoundsFlags(R5900Context &ctx, unsigned comparison) {
     // These leaf comparisons read STATUS after five NOPs. Their generated SUBs
     // already update VF25 but omit MAC/STATUS, making the result always true.
     constexpr unsigned sources[3][4] = {{1, 10, 11, 2}, {10, 2, 1, 11}, {10, 1, 1, 11}};
-    float vectors[4][4];
-    for (unsigned i = 0; i < 4; ++i)
-        _mm_storeu_ps(vectors[i], ctx.vu0_vf[sources[comparison][i]]);
-    float result[4];
-    _mm_storeu_ps(result, ctx.vu0_vf[25]);
+    const auto source = [&](unsigned index) { return ctx.vu0_vf[sources[comparison][index]]; };
     const int rounding = std::fegetround();
-    std::fesetround(FE_TOWARDZERO);
-    const auto first = subtract(result, vectors[0], vectors[1]);
-    const auto second = subtract(result, vectors[2], vectors[3]);
-    std::fesetround(rounding);
-    ctx.vu0_vf[25] = _mm_loadu_ps(result);
+    if (rounding != FE_TOWARDZERO) std::fesetround(FE_TOWARDZERO);
+    Flags first, second;
+    __m128 difference = ctx.vu0_vf[25];
+    if (!subtractOrdinary(difference, source(0), source(1), first) ||
+        !subtractOrdinary(difference, source(2), source(3), second)) {
+        float vectors[4][4];
+        for (unsigned i = 0; i < 4; ++i)
+            _mm_storeu_ps(vectors[i], source(i));
+        float result[4];
+        _mm_storeu_ps(result, ctx.vu0_vf[25]);
+        first = subtract(result, vectors[0], vectors[1]);
+        second = subtract(result, vectors[2], vectors[3]);
+        difference = _mm_loadu_ps(result);
+    }
+    // Written before the mode changes, or the compiler may work it out after.
+    ctx.vu0_vf[25] = difference;
+    if (rounding != FE_TOWARDZERO) std::fesetround(rounding);
     ctx.vu0_mac_flags = second.mac;
     ctx.vu0_status = second.current | ((first.current | second.current) << 6u);
     SET_GPR_U64(&ctx, 2, (ctx.vu0_status & 0x80u) == 0u ? 1u : 0u);
