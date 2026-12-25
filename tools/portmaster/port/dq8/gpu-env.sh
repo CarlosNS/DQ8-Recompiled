@@ -23,9 +23,10 @@ if ! ls /usr/lib/libgbm.so* /usr/lib/*/libgbm.so* >/dev/null 2>&1; then
 fi
 # Four threads carry the game. Left to the system they take turns on the same
 # core while another sits idle: give each its own, ahead of the rest. An empty
-# PS2X_THREADS leaves it to the system. ListCopy works beside the game's.
+# PS2X_THREADS leaves it to the system. ListCopy works beside the game's. The
+# sound goes first: it needs little, and whatever comes late is a crackle.
 if [ "$(nproc 2>/dev/null || echo 1)" -ge 4 ]; then
-  export PS2X_THREADS="${PS2X_THREADS-GameThread=0/-10,GeometryThread=1/-10,GSWorker=2/-10,GpuSubmit=3/-10,ListCopy=1+2+3/-10}"
+  export PS2X_THREADS="${PS2X_THREADS-GameThread=0/-10,GeometryThread=1/-10,GSWorker=2/-10,GpuSubmit=3/-10,ListCopy=1+2+3/-10,Sound=1+2+3/-15}"
 fi
 # Room for two pictures' lists, and their GS commands, on the way from one
 # thread to the next: none stops for a slow moment of another. And a picture
@@ -40,3 +41,6 @@ export DQ8_GFX_UPLOAD_LIMIT="${DQ8_GFX_UPLOAD_LIMIT:-40}"
 # Pro. PipeWire works in blocks of the largest power of two within a quarter
 # of it: 85.4 ms is the least that gives 1024 samples.
 export PULSE_LATENCY_MSEC="${PULSE_LATENCY_MSEC:-88}"
+# And what the game has made and not played yet: 125 ms instead of 85, for the
+# moments when it falls behind.
+export PS2X_AUDIO_QUEUE_MS="${PS2X_AUDIO_QUEUE_MS:-125}"
