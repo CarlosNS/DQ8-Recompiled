@@ -73,12 +73,12 @@ struct GpuWork {
     // Vertices still to be put in the upload buffer the draws read them from:
     // copying them there is left to the thread that submits.
     struct VertexCopy {
-        std::vector<GsGpuVertex> from;
+        GsGpuVertices from;
         void *to = nullptr;
     };
     // Takes `vertices` and leaves an empty one there, with memory of its own
     // from an earlier turn.
-    void copyVertices(std::vector<GsGpuVertex> &vertices, void *to);
+    void copyVertices(GsGpuVertices &vertices, void *to);
     void makeCopies();
 
     bool empty() const { return early.empty() && main.empty(); }

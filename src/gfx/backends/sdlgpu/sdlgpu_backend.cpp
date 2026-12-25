@@ -676,7 +676,7 @@ struct SdlGpuBackend::Impl {
     std::unique_ptr<GsTargetCache> targets;
     std::unique_ptr<GsTextureCache> textures;
 
-    std::vector<GsGpuVertex> vertices;
+    GsGpuVertices vertices;
     // Those of the flush under way, once uploadVertices() has let go of them.
     const GsGpuVertex *sentVertices = nullptr;
     std::vector<DrawBatch> batches;

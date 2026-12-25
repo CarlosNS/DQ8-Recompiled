@@ -116,16 +116,16 @@ namespace {
 // many times over, well over 100 MB in all.
 class VertexMemory {
 public:
-    std::vector<GsGpuVertex> take() {
+    GsGpuVertices take() {
         std::lock_guard lock(m_mutex);
         if (m_free.empty())
             return {};
-        std::vector<GsGpuVertex> list = std::move(m_free.back());
+        GsGpuVertices list = std::move(m_free.back());
         m_free.pop_back();
         m_bytes -= bytesOf(list);
         return list;
     }
-    void give(std::vector<GsGpuVertex> &&list) {
+    void give(GsGpuVertices &&list) {
         list.clear();
         std::lock_guard lock(m_mutex);
         if (m_bytes + bytesOf(list) > kMostBytes)
@@ -136,9 +136,9 @@ public:
 
 private:
     static constexpr size_t kMostBytes = 12u << 20u;
-    static size_t bytesOf(const std::vector<GsGpuVertex> &list) { return list.capacity() * sizeof(GsGpuVertex); }
+    static size_t bytesOf(const GsGpuVertices &list) { return list.capacity() * sizeof(GsGpuVertex); }
     std::mutex m_mutex;
-    std::vector<std::vector<GsGpuVertex>> m_free;
+    std::vector<GsGpuVertices> m_free;
     size_t m_bytes = 0u;
 };
 
@@ -149,14 +149,14 @@ constexpr size_t kShortCopy = 32u * 1024u;
 
 } // namespace
 
-void GpuWork::copyVertices(std::vector<GsGpuVertex> &vertices, void *to) {
+void GpuWork::copyVertices(GsGpuVertices &vertices, void *to) {
     const size_t bytes = vertices.size() * sizeof(GsGpuVertex);
     if (bytes <= kShortCopy) {
         std::memcpy(to, vertices.data(), bytes);
         vertices.clear();
         return;
     }
-    std::vector<GsGpuVertex> next = g_vertexMemory.take();
+    GsGpuVertices next = g_vertexMemory.take();
     if (next.capacity() < vertices.size())
         next.reserve(vertices.size() + vertices.size() / 4u);
     m_copies.push_back({std::move(vertices), to});
