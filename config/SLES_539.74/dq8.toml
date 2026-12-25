@@ -31,6 +31,15 @@ patch_syscalls = false
 patch_cop0 = true
 patch_cache = true
 
+# What the runtime puts a function of its own in place of
+# (PS2Runtime::replaceFunction; src/runtime/game_addresses.h and main.cpp).
+# Calls to everything else go straight to the translated function.
+replaceable_functions = [
+    0x100320, 0x1680A0, 0x168040, 0x13DFA0, 0x13DFF0, 0x13E040, 0x1481E0, 0x1472B0,
+    0x16C7E0, 0x16C940, 0x16CAC0, 0x1787D0, 0x288330, 0x18A270, 0x189E60, 0x189EC0,
+    0x189E90, 0x16DE50, 0x1418B0, 0x3292F0, 0x12D4D8, 0x116FF8, 0x116F20, 0x100860,
+]
+
 # SDK calls implemented by the runtime: the NTSC-U list rebound to PAL
 # addresses by SDK name (199 of 229; the other 30 are the libpad and
 # hand-added wrappers covered above), then the PAL-only entries at the end.

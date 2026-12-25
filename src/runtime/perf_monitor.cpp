@@ -6,6 +6,7 @@
 #include "ps2_runtime.h"
 #include "runtime/gs/gs_frame_stats.h"
 #include "runtime/ps2_geometry_stats.h"
+#include "runtime/ps2_guest_memory.h"
 #include "runtime/ps2_guest_sources.h"
 #include "runtime/ps2_save_state.h"
 
@@ -717,6 +718,13 @@ void reportInterval(double span, uint64_t vsyncs, uint64_t frames, const std::ma
                 static_cast<double>(sources.copiedPages - s_sources.copiedPages) / span,
                 static_cast<double>(sources.writtenPages - s_sources.writtenPages) / span);
     s_sources = sources;
+
+    // Each costs a signal: thousands per second would be worth a look.
+    static uint64_t s_faults;
+    const uint64_t faults = ps2GuestMemoryFaults();
+    if (faults > s_faults)
+        logLine("[perf]   accesses to other than memory made aside: %.0f/s", static_cast<double>(faults - s_faults) / span);
+    s_faults = faults;
     if (g_extraReport)
         logLine("[perf]   %s", g_extraReport(span).c_str());
 }
