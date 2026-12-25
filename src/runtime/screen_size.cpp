@@ -1,10 +1,13 @@
 #include "screen_size.h"
 
 #include "ps2_runtime.h"
+#include "ps2_runtime_macros.h"
 #include "runtime/ps2_save_state.h"
 #include "game_addresses.h"
 
 #include <atomic>
+#include <cstdlib>
+#include <cstring>
 
 namespace dq8 {
 namespace {
@@ -46,6 +49,25 @@ bool installScreenSizeProbe(PS2Runtime &runtime) {
     g_applyScreenSize = runtime.lookupFunction(kApplyScreenSize);
     return runtime.replaceFunction(kSetScreenSize, &setScreenSize) &&
            runtime.replaceFunction(kApplyScreenSize, &applyScreenSize);
+}
+
+void forceScreenSize(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime) {
+    static const int wanted = [] {
+        const char *value = std::getenv("DQ8_SCREEN_SIZE");
+        return !value ? -1 : std::strcmp(value, "wide") == 0 ? 1 : std::strcmp(value, "normal") == 0 ? 0 : -1;
+    }();
+    static bool applied = false; // a loaded state may have the option without its camera
+    if (wanted < 0 || !g_setScreenSize || (applied && gameScreenSize() == wanted))
+        return;
+    applied = true;
+    const R5900Context saved = *ctx;
+    for (const uint32_t function : {kSetScreenSize, kApplyScreenSize}) {
+        setReturnU32(ctx, 0u);
+        SET_GPR_U32(ctx, 4, static_cast<uint32_t>(wanted));
+        SET_GPR_U32(ctx, 31, saved.pc);
+        runtime->callGuest(rdram, ctx, function, saved.pc);
+    }
+    *ctx = saved;
 }
 
 int gameScreenSize() { return g_screenSize.load(std::memory_order_relaxed); }

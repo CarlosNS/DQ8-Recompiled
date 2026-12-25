@@ -1,4 +1,5 @@
 #include "shadows.h"
+#include "screen_size.h"
 
 #include "game_addresses.h"
 #include "ps2_runtime.h"
@@ -34,6 +35,7 @@ void returnToCaller(R5900Context *ctx) {
 }
 
 void beginShadows(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime) {
+    forceScreenSize(rdram, ctx, runtime);
     const ShadowMode mode = g_mode.load(std::memory_order_relaxed);
     g_skipping = mode == ShadowMode::Off;
     if (g_skipping) {
