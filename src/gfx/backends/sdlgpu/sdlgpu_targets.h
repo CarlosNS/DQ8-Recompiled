@@ -327,6 +327,7 @@ private:
     struct CpuWords { uint64_t generation = 0u; uint64_t mask = 0u; };
     std::array<uint64_t, kGsPageCount> m_pageGeneration{};
     std::array<CpuWords, kGsVramBytes / 256u> m_cpuWords{};
+    std::vector<GsSurface *> m_patched; // Kept for its memory only.
     GsTargetCacheStats m_stats{};
 };
 

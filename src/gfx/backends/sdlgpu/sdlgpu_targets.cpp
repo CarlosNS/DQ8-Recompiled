@@ -518,12 +518,7 @@ void GsTargetCache::markDrawn(GsSurface &surface, const GsRegion &region) {
     gsMarkPages(writtenPages, surface.base, surface.bufferWidth, surface.psm,
                 clipped.width(), clipped.height(), clipped.x0, clipped.y0);
     surface.ownedPages |= writtenPages;
-    // A word at a time: this runs for every batch drawn.
-    const GsPageSet lowWord(~0ull);
-    for (uint32_t first = 0u; first < kGsPageCount; first += 64u) {
-        for (uint64_t word = ((writtenPages >> first) & lowWord).to_ullong(); word != 0u; word &= word - 1u)
-            ++m_pageGeneration[first + static_cast<uint32_t>(std::countr_zero(word))];
-    }
+    gsEachPage(writtenPages, [&](uint32_t page) { ++m_pageGeneration[page]; });
     for (auto &candidate : m_surfaces) {
         GsSurface &other = *candidate;
         if (&other != &surface && !other.depth && (other.pages & writtenPages).any())
@@ -638,6 +633,11 @@ void GsTargetCache::patchHostWrite(const GsPageSet &pages, const GsPageSet &whol
             });
         }
     }
+    // Few of them have anything there.
+    m_patched.clear();
+    for (auto &candidate : m_surfaces)
+        if (!candidate->depth && !candidate->gpuDirty.empty() && (candidate->ownedPages & pages).any())
+            m_patched.push_back(candidate.get());
     auto patchRect = [&](const GsRegion &rect) {
         for (uint32_t ty = rect.y0; ty < rect.y1;) {
             const uint32_t ey = std::min(rect.y1, (ty | 7u) + 1u);
@@ -649,9 +649,9 @@ void GsTargetCache::patchHostWrite(const GsPageSet &pages, const GsPageSet &whol
                 if (words.generation != m_pageGeneration[page])
                     words = {m_pageGeneration[page], 0u};
                 words.mask |= ct32Words(tx & 7u, ty & 7u, ((ex - 1u) & 7u) + 1u, ((ey - 1u) & 7u) + 1u);
-                for (auto &candidate : m_surfaces) {
-                    GsSurface &surface = *candidate;
-                    if (surface.depth || surface.gpuDirty.empty() || !surface.ownedPages.test(page))
+                for (GsSurface *const patched : m_patched) {
+                    GsSurface &surface = *patched;
+                    if (!surface.ownedPages.test(page))
                         continue;
                     const uint32_t relativePage = (page + kGsPageCount - (surface.base >> 5u)) % kGsPageCount;
                     const auto position = kBlockPositions[block & 31u];
