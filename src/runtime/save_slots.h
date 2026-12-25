@@ -14,7 +14,7 @@ class PS2Runtime;
 namespace dq8 {
 
 struct SlotPicture {
-    static constexpr int kWidth = 160, kHeight = 120;
+    static constexpr int kWidth = 320, kHeight = 240;
     std::vector<uint8_t> rgba; // kWidth x kHeight, or empty
 
     // Shrinks a picture of the screen, without black borders around it.
@@ -30,12 +30,21 @@ public:
         bool loadable = false; // its start reads well; load() checks the rest
         std::string date;      // when it was saved, in local time
         std::string played;    // since the console was turned on
+        int64_t savedAt = 0;   // the same two as numbers: Unix time, and seconds
+        uint64_t seconds = 0u;
         SlotPicture picture;
     };
     enum class Outcome { Saved, NotNow, Failed };
 
-    // `restart` starts the program again from a file; it does not return.
-    SaveSlots(PS2Runtime &runtime, std::string folder, std::function<void(const std::string &file)> restart);
+    // How the program starts again: from a saved state, or, with none, at the
+    // start menu or at the game's own beginning.
+    struct Start {
+        std::string state;
+        bool menu = false;
+    };
+
+    // `restart` starts the program again; it does not return.
+    SaveSlots(PS2Runtime &runtime, std::string folder, std::function<void(const Start &start)> restart);
 
     // Slots count from 0; the player sees them from 1.
     Slot read(int slot) const;
@@ -47,13 +56,17 @@ public:
     // Ends the game to start again from the slot (restartIfAsked()). False when
     // the slot cannot be loaded; the game then goes on.
     bool load(int slot);
+    // Ends the game to start the program again without a state.
+    void startOver(bool menu);
+    // Deletes what the slot holds. False when that fails.
+    bool erase(int slot);
 
     // Saves to a file of its own and starts the game again from it, which gives
     // back the memory it had gathered. Does nothing while something is being
     // saved, or when this is no moment to save. Any thread.
     void renew();
 
-    // Once the game has ended: starts again if load() or renew() asked for it. Called with
+    // Once the game has ended: starts again if load(), renew() or startOver() asked. Called with
     // the window still open, because a graphics driver that fails to close it
     // must not cost the player the load. The system closes it.
     void restartIfAsked() const;
@@ -63,9 +76,9 @@ private:
 
     PS2Runtime &m_runtime;
     std::string m_folder;
-    std::function<void(const std::string &)> m_restart;
-    std::string m_restartFile;
-    mutable std::mutex m_mutex; // the two below and m_restartFile, set by the thread that writes
+    std::function<void(const Start &)> m_restart;
+    std::optional<Start> m_start;
+    mutable std::mutex m_mutex; // the two below and m_start, set by the thread that writes
     bool m_saving = false;
     std::optional<Outcome> m_outcome;
 };

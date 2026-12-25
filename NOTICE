@@ -21,6 +21,9 @@ Dear ImGui: https://github.com/ocornut/imgui (MIT)
   License: thirdparty/imgui/LICENSE.txt
 Roboto Medium, from Dear ImGui's misc/fonts, embedded in the in-game menu
   (Apache License 2.0; see thirdparty/imgui/docs/FONTS.md)
+Vollkorn SemiBold: https://github.com/FAlthausen/Vollkorn-Typeface, cut to the
+  letters the port's menu uses and renamed (SIL Open Font License 1.1)
+  License: res/menu/menu-font-OFL.txt
 
 PCSX2 (https://github.com/PCSX2/pcsx2) is a reference for GS dump compatibility
 and renderer validation. Its source is licensed under GPL-3.0-or-later; retain

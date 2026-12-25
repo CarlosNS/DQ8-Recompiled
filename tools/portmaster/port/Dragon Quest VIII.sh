@@ -24,7 +24,7 @@ cd "$GAMEDIR" || exit 1
 > "$GAMEDIR/log.txt" && exec > >(tee "$GAMEDIR/log.txt") 2>&1
 
 # Settings (language, volume, picture, speed) live in dq8.conf and are changed
-# in the game: Select + Y opens the menu. Two drawing threads unless it says
+# in the start menu, or in the game: Select + Y opens the menu. Two drawing threads unless it says
 # otherwise: faster than 3 on the Smart Pro, where the game thread keeps a core.
 # The 3D geometry has a thread of its own there.
 [ -f "$GAMEDIR/dq8.conf" ] || echo "language=en" > "$GAMEDIR/dq8.conf"
@@ -58,6 +58,8 @@ export PS2X_FULLSCREEN=1
 export PS2X_RENEW_BELOW_MB="${PS2X_RENEW_BELOW_MB:-90}" PS2X_MEMORY_LOG="${PS2X_MEMORY_LOG:-300}"
 
 ARGS=("$GAMEDIR/disc/SLES_539.74" --iso="$ISO" --cd-root="$GAMEDIR/disc" --config="$GAMEDIR/dq8.conf")
+# The start menu, unless dq8.conf has start_menu=0: then straight to the game.
+grep -q '^start_menu=0' "$GAMEDIR/dq8.conf" || ARGS+=(--start-menu)
 
 # renderer=gpu in dq8.conf (the menu's "Draw with") starts the build with the
 # GPU renderer instead. If it cannot start, back to the processor for good.

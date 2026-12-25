@@ -20,22 +20,24 @@ option(DQ8_LINK_OVERLAYS
 
 if(DQ8_LINK_GENERATED)
     target_sources(dq8 PRIVATE screen_size.cpp effects.cpp shadows.cpp help_pictures.cpp vu_bounds.cpp perf_monitor.cpp game_config.cpp game_menu.cpp
-        game_menu_window.cpp memory_guard.cpp save_slots.cpp)
-    # The menu's font, Dear ImGui's Roboto Medium (Apache 2.0), compiled in.
-    # Without the submodule the menu uses raylib's own.
-    set(DQ8_MENU_FONT "${CMAKE_SOURCE_DIR}/thirdparty/imgui/misc/fonts/Roboto-Medium.ttf")
-    if(EXISTS "${DQ8_MENU_FONT}")
-        set(DQ8_MENU_FONT_SOURCE "${CMAKE_CURRENT_BINARY_DIR}/generated/game_menu_font.cpp")
+        game_menu_art.cpp game_menu_window.cpp memory_guard.cpp save_slots.cpp)
+    # The menu's font and pictures (tools/menu-art), compiled in.
+    foreach(DQ8_MENU_FILE "kMenuFontFile|menu.ttf" "kMenuSprites|sprites.png" "kMenuSheet|sheet.png"
+            "kMenuMap|map.png" "kMenuLeather|leather.png")
+        string(REPLACE "|" ";" DQ8_MENU_FILE "${DQ8_MENU_FILE}")
+        list(GET DQ8_MENU_FILE 0 DQ8_MENU_SYMBOL)
+        list(GET DQ8_MENU_FILE 1 DQ8_MENU_FILE)
+        set(DQ8_MENU_SOURCE "${CMAKE_CURRENT_BINARY_DIR}/generated/${DQ8_MENU_SYMBOL}.cpp")
         add_custom_command(
-            OUTPUT "${DQ8_MENU_FONT_SOURCE}"
-            COMMAND "${CMAKE_COMMAND}" "-DINPUT=${DQ8_MENU_FONT}" "-DOUTPUT=${DQ8_MENU_FONT_SOURCE}"
-                    -DSYMBOL=kGameMenuFont -P "${CMAKE_SOURCE_DIR}/cmake/Dq8EmbedBinary.cmake"
-            DEPENDS "${DQ8_MENU_FONT}" "${CMAKE_SOURCE_DIR}/cmake/Dq8EmbedBinary.cmake"
-            COMMENT "Embedding the menu font"
+            OUTPUT "${DQ8_MENU_SOURCE}"
+            COMMAND "${CMAKE_COMMAND}" "-DINPUT=${CMAKE_SOURCE_DIR}/res/menu/${DQ8_MENU_FILE}"
+                    "-DOUTPUT=${DQ8_MENU_SOURCE}" "-DSYMBOL=${DQ8_MENU_SYMBOL}"
+                    -P "${CMAKE_SOURCE_DIR}/cmake/Dq8EmbedBinary.cmake"
+            DEPENDS "${CMAKE_SOURCE_DIR}/res/menu/${DQ8_MENU_FILE}" "${CMAKE_SOURCE_DIR}/cmake/Dq8EmbedBinary.cmake"
+            COMMENT "Embedding the menu's ${DQ8_MENU_FILE}"
             VERBATIM)
-        target_sources(dq8 PRIVATE "${DQ8_MENU_FONT_SOURCE}")
-        set_source_files_properties(game_menu_window.cpp PROPERTIES COMPILE_DEFINITIONS DQ8_MENU_FONT=1)
-    endif()
+        target_sources(dq8 PRIVATE "${DQ8_MENU_SOURCE}")
+    endforeach()
     if(NOT TARGET ps2_runtime)
         message(FATAL_ERROR
             "DQ8_LINK_GENERATED=ON but the ps2_runtime target does not exist. "

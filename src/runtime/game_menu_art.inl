@@ -1,0 +1,22 @@
+// Made by tools/menu-art/bake.js: the pieces of res/menu/sprites.png, in pixels (x, y, width, height).
+constexpr MenuBox kArtWindow{2, 2, 560, 400};
+constexpr MenuBox kArtTabOn{566, 2, 400, 116};
+constexpr MenuBox kArtTab{2, 406, 400, 116};
+constexpr MenuBox kArtBand{406, 406, 256, 8};
+constexpr MenuBox kArtDagger{666, 406, 84, 40};
+constexpr MenuBox kArtQuill{754, 406, 52, 52};
+constexpr MenuBox kArtFlag{810, 406, 52, 52};
+constexpr MenuBox kArtSpyglass{866, 406, 52, 52};
+constexpr MenuBox kArtBoot{922, 406, 52, 52};
+constexpr MenuBox kArtArrow{978, 406, 30, 44};
+constexpr MenuBox kArtRing{2, 526, 32, 32};
+constexpr MenuBox kArtDisc{38, 526, 32, 32};
+constexpr MenuBox kArtPlate{74, 526, 72, 48};
+constexpr MenuBox kArtBlueBottom{150, 526, 54, 54};
+constexpr MenuBox kArtBlueLeft{208, 526, 54, 54};
+constexpr MenuBox kArtBlueTop{266, 526, 54, 54};
+constexpr MenuBox kArtBlueSides{324, 526, 54, 54};
+constexpr MenuBox kArtInkBottom{382, 526, 54, 54};
+constexpr MenuBox kArtInkLeft{440, 526, 54, 54};
+constexpr MenuBox kArtInkTop{498, 526, 54, 54};
+constexpr MenuBox kArtInkSides{556, 526, 54, 54};

@@ -250,15 +250,20 @@ namespace
 #endif
 
 // A state is loaded as a process starts, so to load one from the menu the game
-// starts again, by the same name: launchers watch for it.
-[[noreturn]] static void restartFrom(const std::string &file, std::vector<std::string> arguments,
+// starts again, by the same name: launchers watch for it. The start menu leads
+// to the game, and back, in the same way.
+[[noreturn]] static void restartFrom(const dq8::SaveSlots::Start &start, std::vector<std::string> arguments,
                                      const std::vector<std::string> &environment)
 {
     dq8::perf::finish();
     std::erase_if(arguments, [](const std::string &argument) {
-        return argument.starts_with("--load-state=") || argument.starts_with("--save-state-at=");
+        return argument.starts_with("--load-state=") || argument.starts_with("--save-state-at=") ||
+               argument == "--start-menu";
     });
-    arguments.push_back("--load-state=" + file);
+    if (!start.state.empty())
+        arguments.push_back("--load-state=" + start.state);
+    if (start.menu)
+        arguments.push_back("--start-menu");
     std::_Exit(dq8::startAgain(arguments, environment));
 }
 
@@ -287,6 +292,7 @@ int main(int argc, char **argv)
     uint32_t resolutionPercent = 0u; // 0: the menu's saved setting
     std::string statePath;
     std::string statesFolder;
+    bool startMenu = false;
 
     for (int i = 1; i < argc; ++i)
     {
@@ -340,6 +346,10 @@ int main(int argc, char **argv)
         {
             statesFolder = arg.substr(9);
         }
+        else if (arg == "--start-menu")
+        {
+            startMenu = true;
+        }
         else if (arg.rfind("--save-state-at=", 0) == 0)
         {
             const std::string value = arg.substr(16);
@@ -376,6 +386,9 @@ int main(int argc, char **argv)
                         "                   go on from a saved state instead of starting the game\n"
                         "  --states=DIR     where the menu's save slots are kept (default: states, beside\n"
                         "                   the settings file, or the game's ELF without one)\n"
+                        "  --start-menu     open on the port's own menu: go on from a saved game, change\n"
+                        "                   the settings, or start the game (ignored with --load-state, and\n"
+                        "                   by the desktop menu of --gs=sdlgpu)\n"
                         "  --gs=BACKEND     raster backend: sw (default) or sdlgpu\n"
                         "  --scale=N        internal resolution multiplier for --gs=sdlgpu, for this run:\n"
                         "                   1 to 8, or 0.75 or 0.5 for a slow GPU\n"
@@ -440,10 +453,10 @@ int main(int argc, char **argv)
     PS2Runtime runtime;
     // For ending the process with the graphics driver still open.
     std::function<void()> settleGraphics;
-    dq8::SaveSlots slots(runtime, statesFolder, [&](const std::string &file) {
+    dq8::SaveSlots slots(runtime, statesFolder, [&](const dq8::SaveSlots::Start &start) {
         if (settleGraphics)
             settleGraphics();
-        restartFrom(file, std::vector<std::string>(argv, argv + argc), environment);
+        restartFrom(start, std::vector<std::string>(argv, argv + argc), environment);
     });
 
 #if defined(DQ8_HAS_SDLGPU)
@@ -506,7 +519,8 @@ int main(int argc, char **argv)
                 if (full && full[0] == '1')
                 {
                     std::string menuError;
-                    handheldMenu = dq8::createGpuGameMenu(runtime, *sdlBackend, gameConfig, slots, sound, menuError);
+                    handheldMenu = dq8::createGpuGameMenu(runtime, *sdlBackend, gameConfig, slots, sound,
+                                                          startMenu && statePath.empty(), menuError);
                     if (!handheldMenu)
                         std::fprintf(stderr, "[dq8] in-game menu unavailable: %s\n", menuError.c_str());
                     presenter.menu = handheldMenu.get();
@@ -525,7 +539,7 @@ int main(int argc, char **argv)
 
     // The software renderer's window; another presenter brings its own menu.
     if (!runtime.hasExternalPresenter())
-        dq8::installGameMenu(runtime, gameConfig, slots, sound);
+        dq8::installGameMenu(runtime, gameConfig, slots, sound, startMenu && statePath.empty());
 
     if (!runtime.initialize("DQ8Recomp"))
     {
