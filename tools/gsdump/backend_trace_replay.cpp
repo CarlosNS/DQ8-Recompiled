@@ -253,10 +253,11 @@ int main(int argc, char **argv) try {
             static_cast<unsigned long long>(s.heldUploadBytes / 1024u),
             static_cast<unsigned long long>(s.landedUploadBytes / 1024u),
             static_cast<unsigned long long>(s.droppedUploadBytes / 1024u));
-        std::printf("presents: native=%llu cpu-composed=%llu gpu-composed=%llu\n",
+        std::printf("presents: native=%llu cpu-composed=%llu gpu-composed=%llu (lent %llu)\n",
             static_cast<unsigned long long>(s.nativePresents),
             static_cast<unsigned long long>(s.composedPresents),
-            static_cast<unsigned long long>(s.gpuComposedPresents));
+            static_cast<unsigned long long>(s.gpuComposedPresents),
+            static_cast<unsigned long long>(s.lentPresents));
         std::printf("approximations: blends=%llu saturated=%llu destination-alpha-factor=%llu "
                     "bit-masks=%llu destination-alpha-test=%llu alpha-fail=%llu "
                     "color-wrap=%llu untranslated-textures=%llu widened-alpha-replays=%llu "

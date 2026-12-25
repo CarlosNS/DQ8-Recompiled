@@ -184,6 +184,17 @@ public:
     GpuCommands *earlyUploads();
     // Instead of SDL_ReleaseGPU...: the work noted down may still use them.
     void release(SDL_GPUTexture *texture) { m_work.releasedTextures.push_back(texture); }
+    // The window reads the texture of a render target itself instead of a copy.
+    // Until every reader has given it back nobody writes to it: whoever wants
+    // to draws into another one and lets go of it.
+    void lend(SDL_GPUTexture *texture);
+    bool lent(SDL_GPUTexture *texture) const;
+    // Once the GPU has finished with that reader. `width`, `height`: its size.
+    void giveBack(SDL_GPUTexture *texture, uint32_t width, uint32_t height);
+    // Instead of release(), for a texture that may be lent.
+    void letGo(SDL_GPUTexture *texture);
+    // One for a colour target, new or given back; what it holds is of no use.
+    SDL_GPUTexture *colorTexture(uint32_t width, uint32_t height);
     void release(SDL_GPUBuffer *buffer) { m_work.releasedBuffers.push_back(buffer); }
     void release(SDL_GPUTransferBuffer *buffer) { m_work.releasedTransferBuffers.push_back(buffer); }
     // The next render pass begun on commands() draws only inside this
@@ -273,6 +284,10 @@ public:
                         SDL_GPUTexture *destination, uint32_t width, uint32_t height,
                         const GsDisplayUniforms &uniforms, GpuSubmissionFence &completed, std::string &error);
 
+    // Whether composing two circuits that read one target gives back `part` of
+    // it as it is, alpha apart.
+    bool copiesDisplay(const GsDisplayUniforms &uniforms, uint32_t width, uint32_t height, SDL_Rect &part) const;
+
     // Creates the composition pipeline and checks it once against the CPU
     // result on a small test picture (some drivers compose nothing). False:
     // the caller composes on the CPU.
@@ -287,7 +302,10 @@ public:
     SDL_GPUSampler *sampler() const { return m_sampler; }
     // The Sharp filter in one pass, black around `rect`; false when it cannot be.
     // Only from the window thread.
-    bool drawSharp(SDL_GPUCommandBuffer *commands, SDL_GPUTexture *source, uint32_t width, uint32_t height,
+    // The picture is the first width x height pixels of a texture that may be
+    // larger. With factors of 1 it is plain bilinear.
+    bool drawSharp(SDL_GPUCommandBuffer *commands, SDL_GPUTexture *source, uint32_t textureWidth,
+                   uint32_t textureHeight, uint32_t width, uint32_t height,
                    uint32_t factorX, uint32_t factorY, SDL_GPUTexture *destination, SDL_GPUTextureFormat format,
                    SdlGpuRect rect);
     // Bilinear, wrapping each axis by repetition or at the edge.
@@ -340,12 +358,22 @@ private:
     SDL_GPUGraphicsPipeline *m_sharpPipeline = nullptr;
     SDL_GPUTextureFormat m_sharpFormat = SDL_GPU_TEXTUREFORMAT_INVALID;
     SDL_GPUSampler *m_linearSampler = nullptr;
+    struct LentTexture {
+        SDL_GPUTexture *texture;
+        uint32_t readers;
+        bool letGo; // by its target: goes with the last reader
+    };
+    std::vector<LentTexture> m_lent;
+    struct IdleTexture {
+        SDL_GPUTexture *texture;
+        uint32_t width, height;
+    };
+    std::vector<IdleTexture> m_idle; // given back, for colorTexture()
     bool m_sharpFailed = false;
     bool m_displayCompositionChecked = false;
     bool createDisplayPipeline(int shader, std::string &error);
     bool createSharpPipeline(SDL_GPUTextureFormat format);
     SDL_GPUGraphicsPipeline *createPicturePipeline(const uint32_t *code, size_t bytes, SDL_GPUTextureFormat format);
-    bool copiesDisplay(const GsDisplayUniforms &uniforms, uint32_t width, uint32_t height, SDL_Rect &part) const;
     bool drawDisplay(SDL_GPUTexture *circuit1, SDL_GPUTexture *circuit2, SDL_GPUTexture *destination,
                      uint32_t width, uint32_t height, const GsDisplayUniforms &uniforms,
                      GpuSubmissionFence &completed, std::string &error);

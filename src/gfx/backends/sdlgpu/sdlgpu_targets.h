@@ -179,6 +179,11 @@ public:
     // scale, or starts anew. No queued draw may use the surface.
     bool rescale(GsSurface &surface, GsScale scale, bool keepPixels, std::string &error);
     bool fillFromOther(GsSurface &surface, std::string &error);
+
+    // Call before writing to a colour surface's texture. If the window has it
+    // to read, the surface goes on in another one, with the same pixels unless
+    // all of them are about to be written.
+    bool ownTexture(GsSurface &surface, bool keepPixels, std::string &error);
     GsScale scale() const { return m_scale; }
 
     void reset();

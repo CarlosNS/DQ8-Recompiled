@@ -869,6 +869,108 @@ bool preparedPresentationSlotsCase(Harness &harness) {
     return true;
 }
 
+// The window reads a target's own texture instead of a copy of it. Whatever
+// happens to the target meanwhile must not show there, nor must the target
+// lose what it had. DQ8 only ever draws over all of it, so nothing else tries
+// the other ways of writing to one.
+bool lentPictureCase(Harness &harness) {
+    for (uint32_t percent : {100u, 75u, 50u, 200u}) {
+        harness.gpu->setResolutionPercent(percent);
+        harness.begin();
+        GSPresentationRequest request{};
+        request.pmode = 3u | (1ull << 5u) | (0x80ull << 8u);
+        request.dispfb1 = request.dispfb2 = kFramePage | (uint64_t(kFrameWidthBlocks) << 9u);
+        request.display1 = request.display2 = (uint64_t(kSurfaceWidth - 1u) << 32u) |
+                                              (uint64_t(kSurfaceHeight - 1u) << 44u);
+        const GSDrawState state = baseState();
+        // In steps of 8, which every scale draws alike.
+        harness.submit(spriteBatch(state, 0.0f, 0.0f, kSurfaceWidth, kSurfaceHeight, rgba(20u, 40u, 60u, 0x80u)));
+        harness.submit(spriteBatch(state, 16.0f, 8.0f, 72.0f, 40.0f, rgba(200u, 30u, 90u, 0x40u)));
+        const auto upload = [&](uint32_t x, uint32_t y, uint32_t width, uint32_t height, uint32_t color) {
+            GSTransferCommand command{};
+            command.bitbltbuf.dbp = kFramePage << 5u;
+            command.bitbltbuf.dbw = kFrameWidthBlocks;
+            command.bitbltbuf.dpsm = GS_PSM_CT32;
+            command.trxpos.dsax = static_cast<uint16_t>(x);
+            command.trxpos.dsay = static_cast<uint16_t>(y);
+            command.trxreg.rrw = static_cast<uint16_t>(width);
+            command.trxreg.rrh = static_cast<uint16_t>(height);
+            const std::vector<uint32_t> pixels(size_t(width) * height, color);
+            for (GSRasterBackend *backend : {static_cast<GSRasterBackend *>(harness.gpu.get()),
+                                             static_cast<GSRasterBackend *>(&harness.cpu)}) {
+                backend->BeginTransfer(command);
+                backend->UploadImage(reinterpret_cast<const uint8_t *>(pixels.data()),
+                                     static_cast<uint32_t>(pixels.size() * sizeof(uint32_t)));
+            }
+        };
+        const auto copyWithin = [&] {
+            GSTransferCommand command{};
+            command.direction = 2u;
+            command.bitbltbuf.sbp = command.bitbltbuf.dbp = kFramePage << 5u;
+            command.bitbltbuf.sbw = command.bitbltbuf.dbw = kFrameWidthBlocks;
+            command.bitbltbuf.spsm = command.bitbltbuf.dpsm = GS_PSM_CT32;
+            command.trxpos.ssax = 16u;
+            command.trxpos.ssay = 8u;
+            command.trxpos.dsax = 88u;
+            command.trxpos.dsay = 16u;
+            command.trxreg.rrw = command.trxreg.rrh = 16u;
+            harness.gpu->BeginTransfer(command);
+            harness.cpu.BeginTransfer(command);
+        };
+        const std::pair<const char *, std::function<void()>> writes[] = {
+            {"a sprite", [&] { harness.submit(spriteBatch(state, 32.0f, 16.0f, 96.0f, 56.0f, rgba(10u, 220u, 30u, 0x80u))); }},
+            {"nothing", [] {}},
+            {"an upload", [&] { upload(8u, 8u, 24u, 16u, rgba(250u, 240u, 10u, 0x80u)); }},
+            {"a sprite after an upload", [&] {
+                 upload(64u, 0u, 32u, 32u, rgba(1u, 2u, 203u, 0x80u));
+                 harness.submit(spriteBatch(state, 72.0f, 8.0f, 80.0f, 16.0f, rgba(90u, 91u, 92u, 0x80u)));
+             }},
+            {"a local copy", copyWithin},
+            {"all of it", [&] { harness.submit(spriteBatch(state, 0.0f, 0.0f, kSurfaceWidth, kSurfaceHeight, rgba(77u, 0u, 99u, 0x80u))); }},
+            {"a clear", [&] {
+                 GSContext context = state.context;
+                 harness.gpu->ClearFramebuffer(context, rgba(5u, 6u, 7u, 0x80u));
+                 harness.cpu.ClearFramebuffer(context, rgba(5u, 6u, 7u, 0x80u));
+             }},
+        };
+        for (const auto &[what, write] : writes) {
+            // Something of its own in every picture.
+            harness.submit(spriteBatch(state, 104.0f, 40.0f, 120.0f, 48.0f, rgba(uint8_t(what[0]), uint8_t(what[2]), 9u, 0x80u)));
+            const uint64_t lent = harness.gpu->stats().lentPresents;
+            const PresentationFrame before = harness.gpu->Present(request);
+            const auto first = harness.gpu->PreparePresentation(request);
+            write();
+            const auto second = harness.gpu->PreparePresentation(request);
+            const uint64_t since = harness.gpu->stats().lentPresents - lent;
+            harness.submit(spriteBatch(state, 0.0f, 0.0f, 8.0f, 8.0f, rgba(240u, 3u, 240u, 0x80u)));
+            harness.gpu->Flush();
+            const PresentationFrame after = harness.gpu->DisplayPreparedPresentation(first);
+            harness.gpu->DisplayPreparedPresentation(second);
+            if (reportBackendError(harness, "lent picture") || since < 2u || before.pixels.empty() ||
+                before.pixels != after.pixels) {
+                std::fprintf(stderr, "FAIL: a picture on its way to the window changed with %s at %u %% (%llu lent)\n",
+                             what, percent, static_cast<unsigned long long>(since));
+                return false;
+            }
+        }
+        // The targets of reduced sizes give back a pixel for several.
+        if (percent < 100u)
+            continue;
+        harness.finish();
+        for (uint32_t y = 0u; y < kSurfaceHeight; ++y) {
+            for (uint32_t x = 0u; x < kSurfaceWidth; ++x) {
+                if (harness.gpuPixel(x, y) != harness.cpuPixel(x, y)) {
+                    std::fprintf(stderr, "FAIL: a lent target lost its pixels at %u %%: (%u,%u) is %08x, expected %08x\n",
+                                 percent, x, y, harness.gpuPixel(x, y), harness.cpuPixel(x, y));
+                    return false;
+                }
+            }
+        }
+    }
+    harness.gpu->setResolutionPercent(100u);
+    return true;
+}
+
 bool preparedPresentationCancellationCase() {
     std::string error;
     auto backend = dq8::gfx::createSdlGpuBackend(error);
@@ -2706,6 +2808,7 @@ int main(int argc, char **argv) {
         {"transferThenDrawCase", [&] { return transferThenDrawCase(harness); }},
         {"dualCircuitGpuCompositionCase", [&] { return dualCircuitGpuCompositionCase(harness); }},
         {"preparedPresentationSlotsCase", [&] { return preparedPresentationSlotsCase(harness); }},
+        {"lentPictureCase", [&] { return lentPictureCase(harness); }},
         {"preparedPresentationCancellationCase", [] { return preparedPresentationCancellationCase(); }},
         {"drawThenTransferPresentCase", [&] { return drawThenTransferPresentCase(harness); }},
         {"aliasedColorTargetsCase", [&] { return aliasedColorTargetsCase(harness); }},

@@ -777,6 +777,9 @@ struct SdlGpuBackend::Impl {
         uint32_t width = 0u, height = 0u;
         GpuSubmissionFence prepared, displayed;
         bool leased = false;
+        // The texture is a render target's own, of this size (see lendPicture).
+        bool lent = false;
+        uint32_t textureWidth = 0u, textureHeight = 0u;
     };
     struct PresentationPool {
         std::mutex mutex;
@@ -843,6 +846,8 @@ struct SdlGpuBackend::Impl {
     std::atomic<uint32_t> activeScale{100u};
     // Removes the PS2's one-line display blend; read by the composing thread.
     // DQ8_GFX_REMOVE_LINE_BLEND sets it for the trace replay, which has no menu.
+    // Whether the filter reads the picture of a target from its own texture.
+    std::atomic<bool> lendPictures{true};
     std::atomic<bool> removeLineBlend{std::getenv("DQ8_GFX_REMOVE_LINE_BLEND") != nullptr};
     uint64_t previousPresentDraws = 0u;
     uint64_t previousPresentTransfers = 0u;
@@ -1129,6 +1134,8 @@ struct SdlGpuBackend::Impl {
         for (const Byte &byte : bytes)
             mapping[(size_t(byte.y - box.y0) * box.width() + (byte.x - box.x0)) * 4u + byte.byte] = byte.code;
         const SDL_Rect rect{int(box.x0), int(box.y0), int(box.width()), int(box.height())};
+        if (!targets->ownTexture(*to, true, error))
+            return setError(std::move(error));
         if (!device.localCopy(from->texture, to->texture, to->width, to->height, to->scale, rect, mapping, error))
             return setError(std::move(error));
         targets->markDrawn(*to, box);
@@ -2978,10 +2985,14 @@ struct SdlGpuBackend::Impl {
     SDL_GPUTexture *drawElsewhere(const PassPlan &plan) {
         GsSurface &surface = *plan.color;
         const uint32_t width = surface.scale.size(surface.width), height = surface.scale.size(surface.height);
-        SDL_GPUTexture *const fresh = spareTarget(width, height);
+        const bool lent = device.lent(surface.texture);
+        SDL_GPUTexture *const fresh = lent ? device.colorTexture(width, height) : spareTarget(width, height);
         if (!fresh)
             return nullptr;
         SDL_GPUTexture *const old = std::exchange(surface.texture, fresh);
+        // Whoever reads it keeps it for longer than this flush.
+        if (lent)
+            device.letGo(old);
         for (SpareTarget &spare : spareTargets) {
             if (spare.texture == fresh) {
                 spare.texture = old;
@@ -3307,6 +3318,10 @@ struct SdlGpuBackend::Impl {
             take(first);
             if (row >= 2u) {
                 plan.keepsOthers = true;
+                std::string error;
+                for (size_t k = 1u; k < row; ++k)
+                    if (!targets->ownTexture(*passes[at + k].color, true, error))
+                        return setError(std::move(error));
                 for (size_t k = 0u; k < kOthers; ++k) {
                     plan.others[k] = k + 1u < row ? passes[at + k + 1u].color->texture
                                                   : spareTarget(first.color->scale.size(first.color->width),
@@ -3918,9 +3933,11 @@ struct SdlGpuBackend::Impl {
                         return setError(std::move(error));
                 }
                 SDL_GPUColorTargetInfo colorInfo[GsPipelineKey::kPassAttachments]{};
-                colorInfo[0].texture = plan.color->texture;
                 bool depthToo = false;
                 const bool drawnOver = !redrawn && drawsOverAll(plan, depthToo);
+                if (!targets->ownTexture(*plan.color, !drawnOver, error))
+                    return setError(std::move(error));
+                colorInfo[0].texture = plan.color->texture;
                 colorInfo[0].load_op = redrawn ? SDL_GPU_LOADOP_DONT_CARE : drawnOver ? spareLoadOp() : SDL_GPU_LOADOP_LOAD;
                 colorInfo[0].store_op = SDL_GPU_STOREOP_STORE;
                 for (size_t k = 0u; k < plan.others.size(); ++k) {
@@ -4088,6 +4105,9 @@ struct SdlGpuBackend::Impl {
     }
 
     bool clearSurface(GsSurface &surface, float r, float g, float b, float a) {
+        std::string error;
+        if (!targets->ownTexture(surface, false, error))
+            return setError(std::move(error));
         GpuCommands *commands = device.commands();
         SDL_GPUColorTargetInfo info{};
         info.texture = surface.texture;
@@ -4510,9 +4530,53 @@ struct SdlGpuBackend::Impl {
         }
     }
 
+    // Gives a target's texture back. The GPU has finished with the slot.
+    void returnPicture(PresentationSlot &slot) {
+        if (!slot.lent)
+            return;
+        device.giveBack(slot.texture, slot.textureWidth, slot.textureHeight);
+        slot.texture = presentSource = nullptr;
+        slot.lent = false;
+    }
+
+    // Shows a target from its own texture, which saves drawing it into another
+    // one: the target goes on in a new texture (GsTargetCache::ownTexture), and
+    // DQ8 draws over all of the picture it showed last anyway.
+    // DQ8_GFX_LEND_PICTURE=0: the copy, to compare.
+    bool lendPicture(const GsSurface &surface, uint32_t width, uint32_t height) {
+        PresentationSlot &slot = *preparingSlot;
+        SDL_GPUTexture *const texture = surface.texture;
+        device.lend(texture);
+        returnPicture(slot);
+        if (slot.texture)
+            device.release(slot.texture);
+        slot.texture = texture;
+        presentSource = nullptr;
+        slot.lent = true;
+        slot.width = width;
+        slot.height = height;
+        slot.textureWidth = surface.scale.size(surface.width);
+        slot.textureHeight = surface.scale.size(surface.height);
+        if (!device.submitCommands(&slot.prepared))
+            return setError(std::string("SDL_SubmitGPUCommandBufferAndAcquireFence(display): ") + SDL_GetError());
+        return true;
+    }
+
+    // The pixels of a slot, opaque as a composed picture is.
+    bool downloadPicture(const PresentationSlot &slot, std::vector<uint8_t> &pixels, std::string &error) {
+        if (!device.downloadTexture(slot.texture, slot.width, slot.height, pixels, error))
+            return false;
+        if (slot.lent)
+            for (size_t alpha = 3u; alpha < pixels.size(); alpha += 4u)
+                pixels[alpha] = 0xffu;
+        return true;
+    }
+
     // A leased texture cannot be overwritten until both its CPU ticket and
-    // all GPU reads are finished. Live render targets are never leased.
+    // all GPU reads are finished. A render target's own is not written to
+    // until it is given back.
     bool ensurePresentSource(uint32_t width, uint32_t height) {
+        returnPicture(*preparingSlot);
         if (presentSource != nullptr && presentSourceWidth == width &&
             presentSourceHeight == height)
             return true;
@@ -4619,6 +4683,18 @@ struct SdlGpuBackend::Impl {
         SDL_GPUTexture *source = slot.texture;
         uint32_t width = slot.width;
         uint32_t height = slot.height;
+        const SDL_GPUTextureFormat format = SDL_GetGPUSwapchainTextureFormat(device.handle(), window);
+        // A target's texture may be larger than the picture, and its alpha is the
+        // game's, neither of which a blit minds. Whole multiples come out here
+        // as with nearest, and a factor of 1 is a bilinear blit.
+        if (slot.lent && displayOptions.filter != SdlGpuFilter::Nearest) {
+            const bool sharp = displayOptions.filter == SdlGpuFilter::Sharp;
+            const uint32_t factorX = sharp ? (rect.width + width - 1u) / width : 1u;
+            const uint32_t factorY = sharp ? (rect.height + height - 1u) / height : 1u;
+            if (device.drawSharp(commands, source, slot.textureWidth, slot.textureHeight, width, height, factorX, factorY,
+                                 target, format, rect))
+                return;
+        }
         SDL_GPUFilter filter = SDL_GPU_FILTER_LINEAR;
         if (displayOptions.filter == SdlGpuFilter::Nearest) {
             filter = SDL_GPU_FILTER_NEAREST;
@@ -4642,8 +4718,8 @@ struct SdlGpuBackend::Impl {
                     const char *value = std::getenv("DQ8_GFX_SHARP_PASSES");
                     return value && value[0] == '2';
                 }();
-                if (!twoPasses && device.drawSharp(commands, source, width, height, factorX, factorY, target,
-                                                   SDL_GetGPUSwapchainTextureFormat(device.handle(), window), rect))
+                if (!twoPasses && device.drawSharp(commands, source, width, height, width, height, factorX, factorY,
+                                                   target, format, rect))
                     return;
                 if (width * factorX <= kLimit && height * factorY <= kLimit &&
                     ensureScratch(sharpTexture, width * factorX, height * factorY,
@@ -4942,8 +5018,6 @@ struct SdlGpuBackend::Impl {
             return false;
         const uint32_t width = factor.size(std::max(circuit1.width, circuit2.width));
         const uint32_t height = factor.size(std::max(circuit1.height, circuit2.height));
-        if (!ensurePresentSource(width, height))
-            return false;
         GsDisplayUniforms uniforms{};
         uniforms.control[0] = factor.shaderCode();
         uniforms.control[1] = halfHeightSource;
@@ -4965,7 +5039,18 @@ struct SdlGpuBackend::Impl {
         uniforms.sizes[1] = factor.size(surface1->height);
         uniforms.sizes[2] = factor.size(surface2->width);
         uniforms.sizes[3] = factor.size(surface2->height);
-        if (!device.composeDisplay(surface1->texture, surface2->texture, presentSource,
+        static const bool mayLend = [] {
+            const char *value = std::getenv("DQ8_GFX_LEND_PICTURE");
+            return !value || std::strcmp(value, "0") != 0;
+        }() && (SDL_GetGPUShaderFormats(device.handle()) & SDL_GPU_SHADERFORMAT_SPIRV) != 0;
+        SDL_Rect part{};
+        if (mayLend && lendPictures.load(std::memory_order_relaxed) && surface1 == surface2 && device.copiesDisplay(uniforms, width, height, part) && part.x == 0 && part.y == 0) {
+            if (!lendPicture(*surface1, width, height))
+                return false;
+            ++stats.lentPresents;
+        } else if (!ensurePresentSource(width, height)) {
+            return false;
+        } else if (!device.composeDisplay(surface1->texture, surface2->texture, presentSource,
                                    width, height, uniforms, preparingSlot->prepared, error)) {
             setError(std::move(error));
             return false;
@@ -5268,7 +5353,7 @@ struct SdlGpuBackend::Impl {
         // A one-shot request keeps readback stalls outside steady FPS measurements.
         std::vector<uint8_t> pixels;
         std::string error;
-        if (device.downloadTexture(slot.texture, slot.width, slot.height, pixels, error)) {
+        if (downloadPicture(slot, pixels, error)) {
             std::unique_ptr<SDL_Surface, decltype(&SDL_DestroySurface)> surface(
                 SDL_CreateSurfaceFrom(slot.width, slot.height, SDL_PIXELFORMAT_RGBA32,
                                       pixels.data(), slot.width * 4u), SDL_DestroySurface);
@@ -5421,6 +5506,7 @@ SdlGpuBackend::~SdlGpuBackend() {
         for (auto &slot : m_impl->presentationPool->slots) {
             for (auto *fence : {&slot.prepared, &slot.displayed})
                 m_impl->device.submitter().settle(*fence);
+            m_impl->returnPicture(slot);
             if (slot.texture) m_impl->device.release(slot.texture);
             slot.texture = nullptr;
         }
@@ -5765,7 +5851,7 @@ PresentationFrame SdlGpuBackend::DisplayPreparedPresentation(const GSPresentatio
     PresentationFrame frame = prepared->frame;
     if (prepared->download) {
         std::string error;
-        if (!m_impl->device.downloadTexture(slot.texture, slot.width, slot.height, frame.pixels, error))
+        if (!m_impl->downloadPicture(slot, frame.pixels, error))
             throw std::runtime_error(error);
     }
     if (prepared->haveFrame)
@@ -5907,6 +5993,7 @@ void SdlGpuBackend::setOverlay(SdlGpuOverlay *overlay) {
 void SdlGpuBackend::setDisplayOptions(const SdlGpuDisplayOptions &options) {
     m_impl->displayOptions = options;
     m_impl->removeLineBlend.store(options.removeLineBlend, std::memory_order_relaxed);
+    m_impl->lendPictures.store(options.filter == SdlGpuFilter::Sharp, std::memory_order_relaxed);
 }
 
 const SdlGpuDisplayOptions &SdlGpuBackend::displayOptions() const {

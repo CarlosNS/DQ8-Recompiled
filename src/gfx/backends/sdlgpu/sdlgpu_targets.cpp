@@ -235,10 +235,10 @@ void GsTargetCache::reset() {
 
 void GsTargetCache::destroySurface(GsSurface &surface) {
     if (surface.texture && m_device.valid())
-        m_device.release(surface.texture);
+        m_device.letGo(surface.texture);
     surface.texture = nullptr;
     if (surface.otherTexture && m_device.valid())
-        m_device.release(surface.otherTexture);
+        m_device.letGo(surface.otherTexture);
     surface.otherTexture = nullptr;
 }
 
@@ -251,7 +251,7 @@ bool GsTargetCache::rescale(GsSurface &surface, GsScale scale, bool keepPixels, 
     const bool undefined = surface.undefined;
     SDL_GPUTexture *const kept = surface.otherScale == scale ? surface.otherTexture : nullptr;
     if (!kept && surface.otherTexture)
-        m_device.release(surface.otherTexture);
+        m_device.letGo(surface.otherTexture);
     const bool keptUndefined = !kept || surface.otherUndefined;
     surface.otherTexture = surface.texture;
     surface.otherScale = surface.scale;
@@ -268,7 +268,32 @@ bool GsTargetCache::rescale(GsSurface &surface, GsScale scale, bool keepPixels, 
     return surface.depth || undefined || !keepPixels || fillFromOther(surface, error);
 }
 
+bool GsTargetCache::ownTexture(GsSurface &surface, bool keepPixels, std::string &error) {
+    if (!m_device.lent(surface.texture))
+        return true;
+    const uint32_t width = surface.scale.size(surface.width), height = surface.scale.size(surface.height);
+    SDL_GPUTexture *const fresh = m_device.colorTexture(width, height);
+    if (!fresh) {
+        error = std::string("SDL_CreateGPUTexture(render target): ") + SDL_GetError();
+        return false;
+    }
+    if (keepPixels && !surface.undefined) {
+        GpuCommands *copy = gpu::BeginCopyPass(m_device.commands());
+        SDL_GPUTextureLocation from{}, to{};
+        from.texture = surface.texture;
+        to.texture = fresh;
+        gpu::CopyTextureToTexture(copy, &from, &to, width, height, 1u, false);
+        gpu::EndCopyPass(copy);
+        traceSurface("own-copy", surface);
+    }
+    m_device.letGo(surface.texture);
+    surface.texture = fresh;
+    return true;
+}
+
 bool GsTargetCache::fillFromOther(GsSurface &surface, std::string &error) {
+    if (!ownTexture(surface, false, error))
+        return false;
     GpuCommands *commands = m_device.commands();
     SDL_GPUBlitInfo blit{};
     blit.source.texture = surface.otherTexture;
@@ -1090,7 +1115,7 @@ bool GsTargetCache::prepareColorView(GsSurface &surface, std::string &error, std
             // unchanged pixels imported from VRAM. Reinterpret those same GS
             // bytes and move ownership, so later resolves cannot write an old
             // view over the new format's draws. Mixed owners retain readback.
-            if (!applyCpuPatches(source, error) ||
+            if (!applyCpuPatches(source, error) || !ownTexture(surface, false, error) ||
                 !m_device.reinterpretColor(source.texture, surface.texture,
                                            surface.width, surface.height, to16, surface.scale, error))
                 return false;
@@ -1158,6 +1183,8 @@ bool GsTargetCache::importColorPages(GsSurface &surface,
                                     const std::vector<GsSurface *> &sources,
                                     std::string &error, std::vector<GsPageCopy> *copies) {
     if (!applyCpuPatches(surface, error)) return false;
+    // Pages copied by a pass of their own: that pass sees to it.
+    if (!copies && !ownTexture(surface, true, error)) return false;
     for (auto *source : sources)
         if (!applyCpuPatches(*source, error)) return false;
     auto fail = [&](const char *operation) {
@@ -1402,6 +1429,8 @@ bool GsTargetCache::applyCpuPatches(GsSurface &surface, std::string &error) {
         const GsRegion to = scaled(region);
         return (to.width() * to.height() * 4u + 255u) & ~255u;
     };
+    if (!ownTexture(surface, true, error))
+        return false;
     uint32_t bytes = 0u;
     for (const auto &region : surface.cpuPatches)
         bytes += patchBytes(region);
@@ -1497,6 +1526,8 @@ bool GsTargetCache::uploadNative(GsSurface &surface,
         error = "render target upload has too few pixels";
         return false;
     }
+    if (!ownTexture(surface, !region.contains(surface.wholeRegion()), error))
+        return false;
 
     const GsScale scale = surface.scale;
     const uint8_t *data = pixels.data();

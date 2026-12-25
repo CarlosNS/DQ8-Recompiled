@@ -276,6 +276,69 @@ bool SdlGpuDevice::finishCommands(uint32_t work) {
     return true;
 }
 
+void SdlGpuDevice::lend(SDL_GPUTexture *texture) {
+    for (LentTexture &lent : m_lent) {
+        if (lent.texture == texture) {
+            ++lent.readers;
+            return;
+        }
+    }
+    m_lent.push_back({texture, 1u, false});
+}
+
+bool SdlGpuDevice::lent(SDL_GPUTexture *texture) const {
+    return std::any_of(m_lent.begin(), m_lent.end(), [&](const LentTexture &lent) { return lent.texture == texture; });
+}
+
+void SdlGpuDevice::giveBack(SDL_GPUTexture *texture, uint32_t width, uint32_t height) {
+    const auto lent = std::find_if(m_lent.begin(), m_lent.end(),
+                                   [&](const LentTexture &candidate) { return candidate.texture == texture; });
+    if (lent == m_lent.end() || --lent->readers != 0u)
+        return;
+    const bool nobodys = lent->letGo;
+    m_lent.erase(lent);
+    if (!nobodys)
+        return;
+    // Those of a size no longer shown, and any more than the pictures on
+    // their way need, are only memory.
+    constexpr size_t kMost = 2u;
+    while (!m_idle.empty() && (m_idle.size() >= kMost || m_idle.back().width != width || m_idle.back().height != height)) {
+        release(m_idle.back().texture);
+        m_idle.pop_back();
+    }
+    m_idle.push_back({texture, width, height});
+}
+
+void SdlGpuDevice::letGo(SDL_GPUTexture *texture) {
+    for (LentTexture &lent : m_lent) {
+        if (lent.texture == texture) {
+            lent.letGo = true;
+            return;
+        }
+    }
+    release(texture);
+}
+
+SDL_GPUTexture *SdlGpuDevice::colorTexture(uint32_t width, uint32_t height) {
+    for (auto idle = m_idle.begin(); idle != m_idle.end(); ++idle) {
+        if (idle->width == width && idle->height == height) {
+            SDL_GPUTexture *const texture = idle->texture;
+            m_idle.erase(idle);
+            return texture;
+        }
+    }
+    SDL_GPUTextureCreateInfo info{};
+    info.type = SDL_GPU_TEXTURETYPE_2D;
+    info.format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
+    info.width = width;
+    info.height = height;
+    info.layer_count_or_depth = 1u;
+    info.num_levels = 1u;
+    info.sample_count = SDL_GPU_SAMPLECOUNT_1;
+    info.usage = SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER;
+    return SDL_CreateGPUTexture(m_device, &info);
+}
+
 bool SdlGpuDevice::submitCommands(GpuSubmissionFence *fence) {
     if (!m_work.early.empty())
         gpu::EndCopyPass(&m_work.early);
@@ -704,6 +767,10 @@ void SdlGpuDevice::destroy() {
     releaseIndex8();
     releaseLocalCopy();
     releaseBuffers(m_staging);
+    for (const IdleTexture &idle : m_idle)
+        release(idle.texture);
+    m_idle.clear();
+    m_lent.clear();
     submitCommands();
     m_submitter.stop();
     m_work.releaseAll(m_device);

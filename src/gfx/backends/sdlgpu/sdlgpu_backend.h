@@ -27,6 +27,8 @@ struct SdlGpuStats {
     uint64_t nativePresents = 0u;
     uint64_t composedPresents = 0u;
     uint64_t gpuComposedPresents = 0u;
+    // Of those, shown from the texture they were drawn in.
+    uint64_t lentPresents = 0u;
     // Host->local transfers, which is how a movie frame arrives: DQ8 uploads
     // one per 16x16 tile, ~900 per frame.
     uint64_t transfersBegun = 0u;

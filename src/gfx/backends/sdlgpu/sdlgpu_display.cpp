@@ -337,8 +337,8 @@ bool SdlGpuDevice::createSharpPipeline(SDL_GPUTextureFormat format) {
     return !m_sharpFailed;
 }
 
-bool SdlGpuDevice::drawSharp(SDL_GPUCommandBuffer *commands, SDL_GPUTexture *source, uint32_t width,
-                             uint32_t height, uint32_t factorX, uint32_t factorY,
+bool SdlGpuDevice::drawSharp(SDL_GPUCommandBuffer *commands, SDL_GPUTexture *source, uint32_t textureWidth,
+                             uint32_t textureHeight, uint32_t width, uint32_t height, uint32_t factorX, uint32_t factorY,
                              SDL_GPUTexture *destination, SDL_GPUTextureFormat format, SdlGpuRect rect) {
     if (!createSharpPipeline(format))
         return false;
@@ -358,7 +358,8 @@ bool SdlGpuDevice::drawSharp(SDL_GPUCommandBuffer *commands, SDL_GPUTexture *sou
     SDL_SetGPUScissor(pass, &scissor);
     const SDL_GPUTextureSamplerBinding binding{source, m_linearSampler};
     SDL_BindGPUFragmentSamplers(pass, 0u, &binding, 1u);
-    const float parameters[4] = {float(width), float(height), float(factorX), float(factorY)};
+    const float parameters[6] = {float(width),   float(height),       float(factorX),
+                                 float(factorY), float(textureWidth), float(textureHeight)};
     SDL_PushGPUFragmentUniformData(commands, 0u, parameters, sizeof(parameters));
     SDL_DrawGPUPrimitives(pass, 3u, 1u, 0u, 0u);
     SDL_EndGPURenderPass(pass);
