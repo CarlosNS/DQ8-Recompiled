@@ -1,7 +1,8 @@
-// The settings menu of the port, made for a handheld: Select + Y opens it, or
-// F1 or the controller's Guide button, and the pad alone drives it. It draws on
-// the built-in window (installGameMenu) or on the GPU renderer's
-// (game_menu_gpu.h). On a desktop that renderer has a menu of its own (src/ui).
+// The menu of the port, made for a handheld and driven by the pad alone. Over
+// the game, Select + Y opens the saves and the settings, or F1 or the
+// controller's Guide button. With --start-menu the program opens on a start
+// menu, before the game. It draws on the built-in window (installGameMenu) or
+// on the GPU renderer's (game_menu_gpu.h). On a desktop that renderer has a menu of its own (src/ui).
 #pragma once
 
 #include <functional>
@@ -26,8 +27,10 @@ public:
     // What it is given must outlive it. `sound` is false when the game was
     // started without it. `setScale` changes the GPU renderer's resolution; the
     // built-in window has none, and the setting then waits for the next start.
+    // `atStart` opens the start menu: the game waits, and every way out of it
+    // starts the program again or ends it.
     GameMenu(PS2Runtime &runtime, GameConfig &config, SaveSlots &slots, MenuScreen &screen, bool sound,
-             std::function<void(int percent)> setScale = {});
+             bool atStart, std::function<void(int percent)> setScale = {});
     ~GameMenu();
 
     // Often, for the pad. `menuKey`: the key that opens the menu went down.
@@ -45,6 +48,7 @@ private:
 
 // The menu of the built-in window. Call before PS2Runtime::initialize().
 // `config` and `slots` must outlive the runtime.
-void installGameMenu(PS2Runtime &runtime, GameConfig &config, SaveSlots &slots, bool sound);
+void installGameMenu(PS2Runtime &runtime, GameConfig &config, SaveSlots &slots, bool sound,
+                     bool atStart);
 
 } // namespace dq8

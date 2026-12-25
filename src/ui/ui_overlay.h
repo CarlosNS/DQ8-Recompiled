@@ -35,7 +35,7 @@ inline bool saveImage(SDL_Surface *surface, const char *path) { return SDL_SaveB
 // A save slot as the menu shows it.
 struct SlotView {
     static constexpr int kCount = 6;
-    static constexpr int kWidth = 160, kHeight = 120;
+    static constexpr int kWidth = 320, kHeight = 240;
     bool used = false;
     bool loadable = false;
     std::string date;

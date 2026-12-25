@@ -28,6 +28,6 @@ public:
 // Null, with the reason in `error`, when it cannot be drawn. `backend` has its
 // window; what it is given must outlive the menu.
 std::unique_ptr<GpuGameMenu> createGpuGameMenu(PS2Runtime &runtime, gfx::SdlGpuBackend &backend, GameConfig &config,
-                                               SaveSlots &slots, bool sound, std::string &error);
+                                               SaveSlots &slots, bool sound, bool atStart, std::string &error);
 
 } // namespace dq8

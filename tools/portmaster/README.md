@@ -31,10 +31,19 @@ everyone builds it from their own disc.
 Copy `out/ports/*` into the handheld's `ports` folder and your PAL disc image
 into `ports/dq8/game/`. The first launch copies about 4 MB of small files out of
 the image into `ports/dq8/disc/`; everything else is read from the image.
-Saves go to `ports/dq8/disc/mc0/`. Select + Y, or the menu key (F1 on a keyboard), pauses the game and opens a menu. Its first page saves and loads the game (below); the others are the settings: language, volume, frame rate counter, aspect ratio, scaling, frame skip, shadows, picture effects, drawing threads and the geometry thread. They are kept in `ports/dq8/dq8.conf`, which can also be edited by hand:
+Saves go to `ports/dq8/disc/mc0/`.
+
+The port opens with a menu of its own: go on from the last state saved, see
+the six of them, start from the game's title, the settings, or leave. While the
+game runs, Select + Y or the menu key (F1 on a keyboard) pauses it and opens the
+settings, with a first page that saves and loads (below) and goes back to the
+start menu. The direction pad chooses and changes, the lower or the right button
+accepts, the upper one goes back, the left one erases a saved state and L1 and R1
+change the page. The settings are kept in `ports/dq8/dq8.conf`, which can also be edited by hand:
 
 | Key | Values |
 | --- | --- |
+| `start_menu` | `0` goes straight to the game, without the start menu (only by hand) |
 | `language` | `en`, `fr`, `es`, `de`, `it` (at the next start) |
 | `volume` | `0` to `100` in tens |
 | `show_fps` | `1` shows the frame rate and speed in a corner |
@@ -74,7 +83,7 @@ Any of these can be changed there, or for one test in `bench/env.sh` (`env=NAME=
 
 ### Saving anywhere
 
-The first page of the menu keeps the game exactly as it is, in the middle of a
+The first page of the menu in the game keeps everything exactly as it is, in the middle of a
 battle or a conversation, in one of six slots, each with a picture. Loading starts the
 program again at that point. Nothing can be saved while a movie plays, the
 prologue included. The files are `ports/dq8/states/slot1.sav` to `slot6.sav` (up

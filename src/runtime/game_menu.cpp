@@ -3,6 +3,7 @@
 #include "effects.h"
 #include "game_config.h"
 #include "game_menu_screen.h"
+#include "game_menu_text.h"
 #include "save_slots.h"
 #include "shadows.h"
 
@@ -19,8 +20,10 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <ctime>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <utility>
@@ -32,69 +35,14 @@ namespace {
 // The pad report's buttons, active high (ps2PadHostHeld).
 enum Button : uint32_t {
     kSelect = 0x0001u, kUp = 0x0010u, kRight = 0x0020u, kDown = 0x0040u, kLeft = 0x0080u,
-    // Either accepts: which of the two is "A" depends on the handheld.
+    // Either accepts: which of the two is "A" depends on the handheld. The menu
+    // shows the lower one, as the game does.
     kAccept = 0x6000u,
+    // The upper button goes back and the left one erases.
     kL1 = 0x0400u, kR1 = 0x0800u, kTriangle = 0x1000u, kSquare = 0x8000u,
 };
 
-// The languages of the PAL disc; the menu speaks the one the game is set to.
-enum Language { kEnglish, kFrench, kSpanish, kGerman, kItalian, kLanguages };
-constexpr std::array<const char *, kLanguages> kLanguageCodes{"en", "fr", "es", "de", "it"};
-constexpr std::array<const char *, kLanguages> kLanguageNames{"English", "Français", "Español", "Deutsch", "Italiano"};
-
-using Text = std::array<const char *, kLanguages>;
-constexpr Text same(const char *text) { return {text, text, text, text, text}; }
-
-constexpr Text kTitle{"Settings", "Réglages", "Ajustes", "Einstellungen", "Impostazioni"};
-constexpr Text kHints{"L1/R1: page    Left/Right: change    Select + Y: close",
-                      "L1/R1 : page    Gauche/Droite : changer    Select + Y : fermer",
-                      "L1/R1: página    Izq./Der.: cambiar    Select + Y: cerrar",
-                      "L1/R1: Seite    Links/Rechts: ändern    Select + Y: schließen",
-                      "L1/R1: pagina    Sin./Des.: cambiare    Select + Y: chiudere"};
-constexpr Text kAtRestart{"Applied the next time the game starts.", "Appliqué au prochain démarrage du jeu.",
-                          "Se aplica la próxima vez que arranque el juego.", "Gilt ab dem nächsten Start des Spiels.",
-                          "Si applica al prossimo avvio del gioco."};
-constexpr Text kSaving{"Saving...", "Sauvegarde...", "Guardando...", "Speichern...", "Salvataggio..."};
-constexpr Text kSaved{"Saved in slot", "Sauvegardé dans l'emplacement", "Guardado en la ranura", "Gespeichert in Platz",
-                      "Salvato nello slot"};
-constexpr Text kNotNow{"The game cannot be saved here (during a video, for example).",
-                       "Impossible de sauvegarder ici (pendant une vidéo, par exemple).",
-                       "Aquí no se puede guardar (durante un vídeo, por ejemplo).",
-                       "Hier kann nicht gespeichert werden (etwa während eines Videos).",
-                       "Qui non si può salvare (durante un video, per esempio)."};
-constexpr Text kSaveFailed{"Could not save. Is the card full?", "Échec de la sauvegarde. Carte pleine ?",
-                           "No se ha podido guardar. ¿Está llena la tarjeta?",
-                           "Speichern fehlgeschlagen. Ist die Karte voll?", "Salvataggio non riuscito. Scheda piena?"};
-constexpr Text kEmptySlot{"Empty", "Vide", "Vacía", "Leer", "Vuoto"};
-constexpr Text kBadSlot{"Damaged, or saved by another version of the port.",
-                        "Endommagé, ou sauvegardé par une autre version du portage.",
-                        "Dañada, o guardada con otra versión del port.",
-                        "Beschädigt oder von einer anderen Version des Ports.",
-                        "Danneggiato, o salvato da un'altra versione del port."};
-constexpr Text kConfirmOverwrite{"Press again to replace what this slot holds.",
-                                 "Appuyez encore pour remplacer cet emplacement.",
-                                 "Pulsa otra vez para sustituir lo que hay en esta ranura.",
-                                 "Erneut drücken, um diesen Platz zu ersetzen.",
-                                 "Premi di nuovo per sostituire questo slot."};
-constexpr Text kConfirmLoad{"Press again to load. Unsaved progress is lost.",
-                            "Appuyez encore pour charger. La progression non sauvegardée sera perdue.",
-                            "Pulsa otra vez para cargar. Se pierde lo que no hayas guardado.",
-                            "Zum Laden erneut drücken. Nicht Gespeichertes geht verloren.",
-                            "Premi di nuovo per caricare. I progressi non salvati andranno persi."};
-constexpr Text kConfirmQuit{"Press again to quit. Unsaved progress is lost.",
-                            "Appuyez encore pour quitter. La progression non sauvegardée sera perdue.",
-                            "Pulsa otra vez para salir. Se pierde lo que no hayas guardado.",
-                            "Zum Beenden erneut drücken. Nicht Gespeichertes geht verloren.",
-                            "Premi di nuovo per uscire. I progressi non salvati andranno persi."};
-constexpr Text kOn{"Yes", "Oui", "Sí", "Ja", "Sì"};
-constexpr Text kOff{"No", "Non", "No", "Nein", "No"};
-
-constexpr std::array<Text, 4> kPages{{
-    {"Saves", "Parties", "Partida", "Stände", "Partita"},
-    {"Game", "Jeu", "Juego", "Spiel", "Gioco"},
-    {"Screen", "Écran", "Pantalla", "Bild", "Schermo"},
-    {"Performance", "Performances", "Rendimiento", "Leistung", "Prestazioni"},
-}};
+using namespace menu_text;
 
 struct Choice {
     std::string value; // in dq8.conf
@@ -115,7 +63,7 @@ struct Row {
     int chosen = 0;
 };
 
-const std::vector<Choice> kYesNo{{"0", kOff}, {"1", kOn}};
+const std::vector<Choice> kYesNo{{"0", kNo}, {"1", kYes}};
 
 int frameSkipOf(const std::string &value) {
     return value == "auto" ? ps2x::kFrameSkipAuto : std::clamp(std::atoi(value.c_str()), 0, 4);
@@ -133,15 +81,22 @@ double now() {
     return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
 }
 
-constexpr MenuColor kPanel{16, 24, 58, 245}, kBorder{214, 220, 236, 255}, kGold{240, 200, 96, 255},
-    kWhite{240, 242, 250, 255}, kMuted{160, 168, 196, 255}, kRowShade{255, 255, 255, 28};
+constexpr MenuColor kWhite{255, 255, 255, 255}, kSky{238, 244, 251, 255}, kSkyDim{169, 189, 210, 255},
+    kSkyOff{128, 149, 173, 255}, kGold{243, 207, 114, 255}, kShadow{0, 0, 0, 190}, kInk{44, 26, 12, 255},
+    kInkSoft{74, 44, 18, 255}, kInkFaint{74, 40, 12, 102}, kWax{142, 36, 23, 255};
+
+#include "game_menu_art.inl"
+constexpr float kArtUnit = 48.0f; // pixels of the sprites in a unit
+constexpr MenuBox kPageIcons[]{kArtQuill, kArtFlag, kArtSpyglass, kArtBoot};
+
+enum class Align { Left, Center, Right };
 } // namespace
 
 class GameMenu::Impl {
 public:
-    Impl(PS2Runtime &runtime, GameConfig &config, SaveSlots &slots, MenuScreen &screen, bool sound,
+    Impl(PS2Runtime &runtime, GameConfig &config, SaveSlots &slots, MenuScreen &screen, bool sound, bool atStart,
          std::function<void(int percent)> setScale)
-        : m_runtime(runtime), m_config(config), m_slots(slots), m_screen(screen), m_sound(sound),
+        : m_runtime(runtime), m_config(config), m_slots(slots), m_screen(screen), m_sound(sound), m_atStart(atStart),
           m_setScale(std::move(setScale)) {
         buildRows();
         loadScript();
@@ -160,34 +115,61 @@ public:
 
     // Reads the pad. `menuKey`: the key that opens and closes the menu went down.
     void update(bool menuKey) {
+        if (m_leaving)
+            return;
+        if (m_atStart && m_view == View::Closed)
+            show(View::Start);
         const uint32_t held = heldButtons() | scriptedButtons();
         const uint32_t pressed = held & ~m_held;
         const bool toggle = menuKey || ((held & kSelect) != 0u && (pressed & (kTriangle | kSquare)) != 0u);
         m_held = held;
-        if (toggle && !m_open)
-            m_screen.takePicture([this](SlotPicture picture) { m_picture = std::move(picture); });
-        if (toggle)
-            setOpen(!m_open);
-        else if (m_open)
-            navigate(pressed | repeated(held, pressed));
+        if (m_view == View::Closed) {
+            if (toggle) {
+                m_screen.takePicture([this](SlotPicture picture) { m_picture = std::move(picture); });
+                m_page = 0;
+                m_cursor = 0;
+                show(View::Settings);
+            }
+        } else if (toggle) {
+            if (m_view == View::Settings && !m_question)
+                show(m_atStart ? View::Start : View::Closed);
+        } else {
+            press(pressed | repeated(held, pressed));
+        }
         if (const auto outcome = m_slots.takeOutcome()) {
-            m_notice = *outcome == SaveSlots::Outcome::Saved ? text(kSaved) + (" " + std::to_string(m_savedSlot + 1))
-                       : *outcome == SaveSlots::Outcome::NotNow ? text(kNotNow)
-                                                                : text(kSaveFailed);
-            m_noticeUntil = now() + (*outcome == SaveSlots::Outcome::Saved ? 2.0 : 4.0);
-            readSlot();
+            if (*outcome == SaveSlots::Outcome::Saved)
+                notice(numbered(kSaved, m_savedSlot), 2.0);
+            else
+                notice(text(*outcome == SaveSlots::Outcome::NotNow ? kNotNow : kSaveFailed), 4.0);
+            readSlots();
         }
     }
 
-    bool visible() const { return m_open || m_slots.saving() || now() < m_noticeUntil || !m_shot.empty(); }
+    bool visible() const {
+        return m_view != View::Closed || m_leaving || m_slots.saving() || now() < m_noticeUntil || !m_shot.empty();
+    }
 
     void paint() {
-        if (m_open)
-            paintPanel();
-        else if (m_slots.saving())
+        if (visible())
+            measure();
+        if (m_leaving && m_atStart)
+            paintMap();
+        else if (m_view == View::Start)
+            paintStart();
+        else if (m_view == View::Saves)
+            paintSaves();
+        else if (m_view == View::Settings)
+            paintSettings();
+        if (m_question && !m_leaving)
+            paintQuestion();
+        if (m_leaving) {
+            if (m_loading)
+                paintNotice(text(kLoading));
+        } else if (m_view == View::Closed && m_slots.saving()) {
             paintNotice(text(kSaving));
-        else if (now() < m_noticeUntil)
+        } else if (now() < m_noticeUntil) {
             paintNotice(m_notice.c_str());
+        }
         if (!m_shot.empty())
             m_screen.capture(std::exchange(m_shot, {}));
     }
@@ -198,19 +180,128 @@ public:
     }
 
 private:
-    const char *text(const Text &text) const { return text[m_language]; }
+    enum class View { Closed, Start, Saves, Settings };
 
-    // The first press only asks `question`; true for the second one in a row.
-    bool confirmed(const Text &question) {
-        if (m_confirm == &question)
-            return true;
-        m_confirm = &question;
-        return false;
+    struct StartRow {
+        const Text *label, *help;
+        std::function<void()> press;
+    };
+
+    const char *text(const Text &text) const { return text[m_language]; }
+    // With the number of the slot, which the player sees from 1, for its #.
+    std::string numbered(const Text &words, int slot) const {
+        std::string result = text(words);
+        if (const size_t at = result.find('#'); at != std::string::npos)
+            result.replace(at, 1u, std::to_string(slot + 1));
+        return result;
+    }
+
+    void notice(std::string words, double seconds) {
+        m_notice = std::move(words);
+        m_noticeUntil = now() + seconds;
+    }
+    // Yes runs `yes`. It opens on No.
+    void ask(std::string words, std::function<void()> yes) {
+        m_question = Question{std::move(words), std::move(yes)};
+    }
+
+    // Changes what is on the screen. The game stands still under any of it.
+    void show(View view) {
+        const bool wasOpen = m_view != View::Closed, open = view != View::Closed;
+        m_view = view;
+        m_question.reset();
+        m_shownAt = now();
+        if (open && !wasOpen)
+            readSlots();
+        if (view == View::Start && !m_infos[m_latest].loadable && m_startCursor == 0)
+            m_startCursor = 2; // nothing to go on from
+        if (wasOpen && view != View::Settings)
+            m_config.save();
+        if (open == wasOpen)
+            return;
+        ps2PadSetCaptured(open);
+        m_runtime.eeScheduler().setHostPaused(open);
+        ps2_native_iop::setPaused(open);
+    }
+    // The game is about to end, or the program to start again.
+    void leave(bool loading) {
+        show(View::Closed);
+        m_leaving = true;
+        m_loading = loading;
+        m_noticeUntil = 0.0;
+    }
+
+    void readSlots() {
+        m_latest = 0;
+        for (int slot = 0; slot < SaveSlots::kCount; ++slot) {
+            m_infos[slot] = m_slots.read(slot);
+            if (m_infos[slot].loadable &&
+                (!m_infos[m_latest].loadable || m_infos[slot].savedAt > m_infos[m_latest].savedAt))
+                m_latest = slot;
+        }
+        m_shownPicture = -1;
+    }
+    void load(int slot) {
+        const SaveSlots::Slot &info = m_infos[slot];
+        if (!info.used) {
+            notice(text(kNothingHere), 2.0);
+        } else if (!info.loadable) {
+            notice(text(kCannotLoad), 3.0);
+        } else if (m_slots.load(slot)) {
+            leave(true);
+        } else {
+            m_infos[slot].loadable = false;
+            notice(text(kCannotLoad), 3.0);
+        }
+    }
+    void saveHere() {
+        m_savedSlot = m_slot;
+        m_slots.save(m_slot, m_picture);
+        show(View::Closed); // it is saved as the game goes on
+    }
+    void eraseSaved() {
+        const int slot = m_savesCursor;
+        if (!m_infos[slot].used)
+            return;
+        ask(numbered(kAskErase, slot), [this, slot] {
+            const bool erased = m_slots.erase(slot);
+            readSlots();
+            notice(erased ? numbered(kErased, slot) : text(kEraseFailed), 2.0);
+        });
     }
 
     void buildRows() {
+        m_startRows = {
+            {&kContinue, &kContinueHelp, [this] { load(m_latest); }},
+            {&kSavedGames, &kSavedGamesHelp,
+             [this] {
+                 m_savesCursor = m_latest;
+                 show(View::Saves);
+             }},
+            // As a new process, which has the settings that need a new start and
+            // none of the memory this menu took.
+            {&kFromTitle, &kFromTitleHelp,
+             [this] {
+                 m_slots.startOver(false);
+                 leave(true);
+             }},
+            {&kSettings, &kSettingsHelp,
+             [this] {
+                 m_page = 1;
+                 m_cursor = 0;
+                 show(View::Settings);
+             }},
+            {&kQuit, &kQuitHelp,
+             [this] {
+                 ask(text(kAskQuit), [this] {
+                     m_runtime.requestStop();
+                     leave(false);
+                 });
+             }},
+        };
+
         Row slot;
-        slot.label = {"Slot", "Emplacement", "Ranura", "Platz", "Slot"};
+        slot.label = kSlot;
         slot.key = "save_slot";
         slot.fallback = "1";
         static std::array<std::string, SaveSlots::kCount> numbers;
@@ -220,49 +311,43 @@ private:
         }
         slot.apply = [this](const std::string &value) {
             m_slot = std::clamp(std::atoi(value.c_str()) - 1, 0, SaveSlots::kCount - 1);
-            readSlot();
         };
         m_rows.push_back(std::move(slot));
 
         Row save;
         save.label = {"Save here", "Sauvegarder ici", "Guardar aquí", "Hier speichern", "Salva qui"};
         save.press = [this] {
-            if (m_slotInfo.used && !confirmed(kConfirmOverwrite))
-                return;
-            m_savedSlot = m_slot;
-            m_slots.save(m_slot, m_picture);
-            setOpen(false); // it is saved as the game goes on
+            if (m_infos[m_slot].used)
+                ask(numbered(kAskReplace, m_slot), [this] { saveHere(); });
+            else
+                saveHere();
         };
         m_rows.push_back(std::move(save));
 
-        Row load;
-        load.label = {"Load", "Charger", "Cargar", "Laden", "Carica"};
-        load.press = [this] {
-            if (!m_slotInfo.loadable || !confirmed(kConfirmLoad))
-                return;
-            if (m_slots.load(m_slot))
-                setOpen(false);
-            else {
-                m_slotInfo.loadable = false; // the page says so
-                m_confirm = nullptr;
-            }
+        Row loadRow;
+        loadRow.label = kLoadHint;
+        loadRow.press = [this] {
+            if (m_infos[m_slot].loadable)
+                ask(text(kAskLoad), [this] { load(m_slot); });
+            else
+                load(m_slot); // says why not
         };
-        m_rows.push_back(std::move(load));
+        m_rows.push_back(std::move(loadRow));
 
         Row resume;
         resume.label = {"Back to the game", "Retour au jeu", "Volver al juego", "Zurück zum Spiel", "Torna al gioco"};
-        resume.press = [this] { setOpen(false); };
+        resume.press = [this] { show(View::Closed); };
         m_rows.push_back(std::move(resume));
 
-        Row quit;
-        quit.label = {"Quit the game", "Quitter le jeu", "Salir del juego", "Spiel beenden", "Esci dal gioco"};
-        quit.press = [this] {
-            if (!confirmed(kConfirmQuit))
-                return;
-            setOpen(false);
-            m_runtime.requestStop();
+        Row start;
+        start.label = {"Start menu", "Menu de départ", "Menú de inicio", "Startmenü", "Menu iniziale"};
+        start.press = [this] {
+            ask(text(kAskStartMenu), [this] {
+                m_slots.startOver(true);
+                leave(true);
+            });
         };
-        m_rows.push_back(std::move(quit));
+        m_rows.push_back(std::move(start));
 
         Row language;
         language.page = 1;
@@ -271,6 +356,11 @@ private:
         language.fallback = "en";
         if (const char *current = std::getenv("PS2X_LANGUAGE"))
             language.fallback = current;
+        language.help = {"The language of the game's texts and of this menu.",
+                         "La langue des textes du jeu et de ce menu.",
+                         "El idioma de los textos del juego y de este menú.",
+                         "Die Sprache der Texte im Spiel und in diesem Menü.",
+                         "La lingua dei testi del gioco e di questo menu."};
         language.atRestart = true;
         for (int index = 0; index < kLanguages; ++index)
             language.choices.push_back({kLanguageCodes[index], same(kLanguageNames[index])});
@@ -285,6 +375,9 @@ private:
             Row volume;
             volume.page = 1;
             volume.label = {"Volume", "Volume", "Volumen", "Lautstärke", "Volume"};
+            volume.help = {"The music and the sounds together.", "La musique et les sons ensemble.",
+                           "La música y los sonidos a la vez.", "Musik und Geräusche zusammen.",
+                           "La musica e i suoni insieme."};
             volume.key = "volume";
             volume.fallback = "100";
             static std::array<std::string, 11> labels;
@@ -300,7 +393,7 @@ private:
 
         Row fps;
         fps.page = 1;
-        fps.label = {"Show the frame rate", "Afficher les images par seconde", "Mostrar los fps", "Bildrate anzeigen",
+        fps.label = {"Show the fps", "Afficher les fps", "Mostrar los fps", "FPS anzeigen",
                      "Mostra gli fps"};
         fps.help = {"Frames per second and speed, top left.", "Images par seconde et vitesse, en haut à gauche.",
                     "Imágenes por segundo y velocidad, arriba a la izquierda.",
@@ -371,9 +464,31 @@ private:
         skip.key = "frameskip";
         const int skipped = ps2x::hostOptions().frameSkip;
         skip.fallback = skipped == ps2x::kFrameSkipAuto ? "auto" : std::to_string(skipped);
-        skip.choices = {{"0", kOff}, {"auto", same("Auto")}, {"1", same("1")}, {"2", same("2")}};
+        skip.choices = {{"0", kNo}, {"auto", same("Auto")}, {"1", same("1")}, {"2", same("2")}};
         skip.apply = [](const std::string &value) { ps2x::hostOptions().frameSkip = frameSkipOf(value); };
         m_rows.push_back(std::move(skip));
+
+        // The launcher says so when the build with the GPU renderer is there.
+        const char *gpuVariable = std::getenv("DQ8_GPU_BUILD");
+        const bool gpuBuild = gpuVariable && std::string(gpuVariable) == "1";
+        if (gpuBuild) {
+            Row scale;
+            scale.page = 3;
+            scale.label = {"Resolution", "Résolution", "Resolución", "Auflösung", "Risoluzione"};
+            scale.help = {"Lower is faster and blurrier. Only when the graphics chip draws.",
+                          "Plus bas : plus rapide et plus flou. Seulement avec la puce graphique.",
+                          "Cuanto más baja, más rápido y más borroso. Solo al dibujar con la gráfica.",
+                          "Niedriger ist schneller und unschärfer. Nur wenn der Grafikchip zeichnet.",
+                          "Più bassa: più veloce e più sfocata. Solo quando disegna la grafica."};
+            scale.key = "gpu_scale";
+            scale.fallback = "100";
+            scale.atRestart = !m_setScale;
+            scale.already = true;
+            if (m_setScale)
+                scale.apply = [this](const std::string &value) { m_setScale(std::atoi(value.c_str())); };
+            scale.choices = {{"100", same("100 %")}, {"75", same("75 %")}, {"50", same("50 %")}};
+            m_rows.push_back(std::move(scale));
+        }
 
         if (shadowOptionKnown()) {
             Row shadows;
@@ -411,6 +526,23 @@ private:
             m_rows.push_back(std::move(effects));
         }
 
+        if (gpuBuild) {
+            Row renderer;
+            renderer.page = 3;
+            renderer.label = {"Draw with", "Dessiner avec", "Dibujar con", "Zeichnen mit", "Disegna con"};
+            renderer.help = {"The graphics chip is faster in 3D scenes.",
+                             "La puce graphique est plus rapide en 3D.",
+                             "La gráfica va más rápida en las zonas en 3D.",
+                             "Der Grafikchip ist in 3D-Szenen schneller.",
+                             "La grafica è più veloce nelle scene 3D."};
+            renderer.key = "renderer";
+            renderer.fallback = "cpu";
+            renderer.atRestart = true;
+            renderer.choices = {{"cpu", {"Processor", "Processeur", "Procesador", "Prozessor", "Processore"}},
+                                {"gpu", {"Graphics chip", "Puce graphique", "Gráfica", "Grafikchip", "Grafica"}}};
+            m_rows.push_back(std::move(renderer));
+        }
+
         Row threads;
         threads.page = 3;
         threads.label = {"Drawing threads", "Threads de dessin", "Hilos de dibujo", "Zeichen-Threads",
@@ -427,54 +559,19 @@ private:
 
         Row geometry;
         geometry.page = 3;
-        geometry.label = {"3D geometry on its own core", "Géométrie 3D sur son propre cœur",
-                          "Geometría 3D en otro núcleo", "3D-Geometrie auf eigenem Kern",
-                          "Geometria 3D su un altro core"};
-        geometry.help = {"Experimental: can speed up places with a lot of 3D.",
-                         "Expérimental : peut accélérer les lieux riches en 3D.",
-                         "Experimental: puede acelerar las zonas con mucho 3D.",
-                         "Experimentell: kann Orte mit viel 3D beschleunigen.",
-                         "Sperimentale: può velocizzare le zone con molto 3D."};
+        geometry.label = {"Geometry on its own core", "Géométrie sur son cœur",
+                          "Geometría en otro núcleo", "Geometrie auf eigenem Kern",
+                          "Geometria su altro core"};
+        geometry.help = {"Shares out the 3D work. Faster in places with much detail.",
+                         "Répartit le travail de la 3D. Plus rapide dans les lieux détaillés.",
+                         "Reparte el trabajo del 3D. Acelera las zonas con mucho detalle.",
+                         "Verteilt die 3D-Arbeit. Schneller an detailreichen Orten.",
+                         "Divide il lavoro del 3D. Più veloce nelle zone dettagliate."};
         geometry.key = "geometry_thread";
         geometry.fallback = "0";
         geometry.atRestart = true;
         geometry.choices = kYesNo;
         m_rows.push_back(std::move(geometry));
-
-        // The launcher says so when the build with the GPU renderer is there.
-        const char *gpuBuild = std::getenv("DQ8_GPU_BUILD");
-        if (!gpuBuild || std::string(gpuBuild) != "1")
-            return;
-        Row renderer;
-        renderer.page = 3;
-        renderer.label = {"Draw with", "Dessiner avec", "Dibujar con", "Zeichnen mit", "Disegna con"};
-        renderer.help = {"Experimental: the graphics chip can be faster in 3D scenes.",
-                         "Expérimental : la puce graphique peut être plus rapide en 3D.",
-                         "Experimental: la gráfica puede ir más rápida en las zonas 3D.",
-                         "Experimentell: Der Grafikchip kann in 3D-Szenen schneller sein.",
-                         "Sperimentale: la grafica può essere più veloce nelle scene 3D."};
-        renderer.key = "renderer";
-        renderer.fallback = "cpu";
-        renderer.atRestart = true;
-        renderer.choices = {{"cpu", {"Processor", "Processeur", "Procesador", "Prozessor", "Processore"}},
-                            {"gpu", {"Graphics chip", "Puce graphique", "Gráfica", "Grafikchip", "Grafica"}}};
-        m_rows.push_back(std::move(renderer));
-
-        Row scale;
-        scale.page = 3;
-        scale.label = {"Graphics chip resolution", "Résolution (puce graphique)", "Resolución con la gráfica",
-                       "Auflösung (Grafikchip)", "Risoluzione con la grafica"};
-        scale.help = {"Lower is faster and blurrier.", "Plus bas : plus rapide et plus flou.",
-                      "Cuanto más baja, más rápido y más borroso.", "Niedriger ist schneller und unschärfer.",
-                      "Più bassa: più veloce e più sfocata."};
-        scale.key = "gpu_scale";
-        scale.fallback = "100";
-        scale.atRestart = !m_setScale;
-        scale.already = true;
-        if (m_setScale)
-            scale.apply = [this](const std::string &value) { m_setScale(std::atoi(value.c_str())); };
-        scale.choices = {{"100", same("100 %")}, {"75", same("75 %")}, {"50", same("50 %")}};
-        m_rows.push_back(std::move(scale));
     }
 
     // DQ8_MENU_SCRIPT drives the menu without a pad, for tests: "4 MENU; 5 DOWN;
@@ -498,7 +595,7 @@ private:
                 continue;
             static constexpr std::pair<const char *, uint32_t> kNames[] = {
                 {"MENU", kSelect | kTriangle}, {"UP", kUp}, {"DOWN", kDown}, {"LEFT", kLeft}, {"RIGHT", kRight},
-                {"L1", kL1}, {"R1", kR1}, {"ACCEPT", kAccept}};
+                {"L1", kL1}, {"R1", kR1}, {"ACCEPT", kAccept}, {"BACK", kTriangle}, {"ERASE", kSquare}};
             for (const auto &[button, mask] : kNames)
                 if (name == button)
                     step.buttons = mask;
@@ -550,18 +647,6 @@ private:
         return directions;
     }
 
-    void setOpen(bool open) {
-        if (m_open == open)
-            return;
-        m_open = open;
-        m_confirm = nullptr;
-        ps2PadSetCaptured(open);
-        m_runtime.eeScheduler().setHostPaused(open);
-        ps2_native_iop::setPaused(open);
-        if (!open)
-            m_config.save();
-    }
-
     std::vector<int> pageRows() const {
         std::vector<int> rows;
         for (size_t index = 0; index < m_rows.size(); ++index)
@@ -569,22 +654,60 @@ private:
                 rows.push_back(static_cast<int>(index));
         return rows;
     }
+    // Saving and loading have a place of their own in the start menu.
+    int firstPage() const { return m_atStart ? 1 : 0; }
 
-    void navigate(uint32_t pressed) {
+    void press(uint32_t pressed) {
         if (pressed == 0u)
             return;
-        const int pages = static_cast<int>(kPages.size());
+        const int down = (pressed & kDown) != 0u ? 1 : (pressed & kUp) != 0u ? -1 : 0;
+        const auto moved = [&](int cursor, int count) { return (cursor + down + count) % count; };
+        const bool accept = (pressed & kAccept) != 0u, back = (pressed & kTriangle) != 0u;
+        if (m_question) {
+            if ((pressed & (kUp | kDown | kLeft | kRight)) != 0u) {
+                m_question->onYes = !m_question->onYes;
+            } else if (back || accept) {
+                const Question answered = *std::exchange(m_question, std::nullopt);
+                if (accept && answered.onYes)
+                    answered.yes();
+            }
+            return;
+        }
+        switch (m_view) {
+        case View::Closed: break;
+        case View::Start:
+            m_startCursor = moved(m_startCursor, static_cast<int>(m_startRows.size()));
+            if (accept)
+                m_startRows[m_startCursor].press();
+            break;
+        case View::Saves:
+            m_savesCursor = moved(m_savesCursor, SaveSlots::kCount);
+            if (back)
+                show(View::Start);
+            else if (accept)
+                load(m_savesCursor);
+            else if ((pressed & kSquare) != 0u)
+                eraseSaved();
+            break;
+        case View::Settings: pressSettings(pressed, down); break;
+        }
+    }
+
+    void pressSettings(uint32_t pressed, int down) {
+        if ((pressed & kTriangle) != 0u) {
+            show(m_atStart ? View::Start : View::Closed);
+            return;
+        }
         if ((pressed & (kL1 | kR1)) != 0u) {
-            m_page = (m_page + ((pressed & kR1) != 0u ? 1 : pages - 1)) % pages;
+            const int first = firstPage(), pages = static_cast<int>(kPages.size()) - first;
+            m_page = first + (m_page - first + ((pressed & kR1) != 0u ? 1 : pages - 1)) % pages;
             m_cursor = 0;
-            m_confirm = nullptr;
             return;
         }
         const std::vector<int> rows = pageRows();
         const int count = static_cast<int>(rows.size());
-        if ((pressed & (kUp | kDown)) != 0u) {
-            m_cursor = (m_cursor + ((pressed & kDown) != 0u ? 1 : count - 1)) % count;
-            m_confirm = nullptr;
+        if (down != 0) {
+            m_cursor = (m_cursor + down + count) % count;
             return;
         }
         Row &row = m_rows[rows[m_cursor]];
@@ -595,150 +718,531 @@ private:
             const int options = static_cast<int>(row.choices.size());
             // The volume stops at its ends; the rest go round.
             const int step = (pressed & kLeft) != 0u ? -1 : 1;
-            row.chosen = row.key == "volume" ? std::clamp(row.chosen + step, 0, options - 1)
-                                             : (row.chosen + step + options) % options;
+            row.chosen = isBar(row) ? std::clamp(row.chosen + step, 0, options - 1)
+                                    : (row.chosen + step + options) % options;
             const std::string &value = row.choices[row.chosen].value;
             m_config.set(row.key, value);
             if (row.apply)
                 row.apply(value);
         }
     }
+    static bool isBar(const Row &row) { return row.key == "volume"; }
 
-    float width(const char *string, float size) const { return m_screen.textWidth(string, size); }
-    void write(const char *string, float x, float y, float size, MenuColor color) const {
-        m_screen.text(string, std::floor(x), std::floor(y), size, color);
-    }
+    // ---- Drawing. Everything is measured in units, about a line of text, that
+    // follow the smallest side of the screen: a handheld's can be wide, 4:3 or
+    // square, and `m_wide` tells the first from the others.
 
-    void readSlot() {
-        m_slotInfo = m_slots.read(m_slot);
-        m_slotPictureStale = true;
-    }
-
-    float unitSize() const {
+    void measure() {
         const float width = m_screen.width(), height = m_screen.height();
-        return std::floor(std::max(12.0f, std::min(height / 20.0f, width / 27.0f)));
+        m_unit = std::floor(std::max(12.0f, std::min(height / 20.0f, width / 27.0f)));
+        m_width = width / m_unit;
+        m_height = height / m_unit;
+        m_wide = m_width > 30.0f;
+        m_lift = 0.0f;
+        m_screen.prepareText(static_cast<int>(std::lround(m_unit * kLetter)),
+                             m_atStart ? static_cast<int>(std::lround(m_unit * kLetter * kTitleSize)) : 0);
+    }
+    MenuBox pixels(float x, float y, float width, float height) const {
+        return {x * m_unit, (y + m_lift) * m_unit, width * m_unit, height * m_unit};
+    }
+    // The same, on whole pixels: thin lines keep their thickness.
+    MenuBox sharp(float x, float y, float width, float height) const {
+        const MenuBox box = pixels(x, y, width, height);
+        return {std::round(box.x), std::round(box.y), std::max(1.0f, std::round(box.width)),
+                std::max(1.0f, std::round(box.height))};
     }
 
-    // A line over the running game, at the bottom.
-    void paintNotice(const char *notice) {
-        const float unit = unitSize();
-        m_screen.prepareText(static_cast<int>(unit));
-        const float wide = width(notice, unit) + unit * 1.6f;
-        const MenuBox box{std::floor((m_screen.width() - wide) * 0.5f), std::floor(m_screen.height() - unit * 2.6f), wide,
-                          unit * 1.8f};
-        m_screen.fill(box, unit * 0.36f, MenuColor{16, 24, 58, 230});
-        write(notice, box.x + unit * 0.8f, box.y + unit * 0.4f, unit, kWhite);
+    float widthOf(const char *words, float size) const {
+        return m_screen.textWidth(words, size * kLetter * m_unit) / m_unit;
     }
-
-    void paintPanel() {
-        if (std::exchange(m_slotPictureStale, false))
-            m_screen.setPicture(m_slotInfo.picture);
-        const float screenWidth = m_screen.width();
-        const float screenHeight = m_screen.height();
-        // Everything in units of a line of text, sized for the smallest side.
-        const float unit = unitSize();
-        m_screen.prepareText(static_cast<int>(unit));
-        m_screen.fill({0.0f, 0.0f, screenWidth, screenHeight}, 0.0f, MenuColor{0, 0, 0, 130});
-        const float panelWidth = std::min(screenWidth - unit, unit * 26.0f);
-        // Room for the fullest page, so that the panel keeps its size.
-        size_t mostRows = 5u;
-        for (int page = 0; page < static_cast<int>(kPages.size()); ++page)
-            mostRows = std::max<size_t>(mostRows, std::count_if(m_rows.begin(), m_rows.end(),
-                                                                [page](const Row &row) { return row.page == page; }));
-        const float panelHeight = unit * std::min(19.5f, 6.8f + 1.65f * static_cast<float>(mostRows));
-        const MenuBox panel{std::floor((screenWidth - panelWidth) * 0.5f),
-                            std::floor((screenHeight - panelHeight) * 0.5f), panelWidth, panelHeight};
-        m_screen.fill(panel, unit * 0.4f, kPanel);
-        m_screen.outline(panel, unit * 0.4f, std::max(2.0f, unit * 0.1f), kBorder);
-
-        const float left = panel.x + unit * 1.1f;
-        const float right = panel.x + panel.width - unit * 1.1f;
-        float y = panel.y + unit * 0.7f;
-        write(text(kTitle), left, y, unit * 1.2f, kGold);
-        // Pages, right-aligned on the title's line.
-        float x = right;
-        for (int page = static_cast<int>(kPages.size()) - 1; page >= 0; --page) {
-            const char *name = text(kPages[page]);
-            x -= width(name, unit);
-            write(name, x, y + unit * 0.15f, unit, page == m_page ? kWhite : kMuted);
-            if (page == m_page)
-                m_screen.fill({x, y + unit * 1.3f, width(name, unit), std::max(2.0f, unit * 0.1f)}, 0.0f, kGold);
-            x -= unit * 1.1f;
+    // `y` is the middle of the line. With `most`, words wider than that shrink
+    // to it: some languages need more room than others.
+    void write(const char *words, float x, float y, float size, MenuColor color, Align align = Align::Left,
+               float most = 0.0f, bool shadow = false) const {
+        float width = most > 0.0f || align != Align::Left ? widthOf(words, size) : 0.0f;
+        if (most > 0.0f && width > most) {
+            size *= most / width;
+            width = most;
         }
-        y += unit * 2.2f;
+        x -= align == Align::Right ? width : align == Align::Center ? width * 0.5f : 0.0f;
+        const float left = std::round(x * m_unit), high = size * kLetter * m_unit;
+        const float top = std::round((y + m_lift + size * 0.32f) * m_unit - high * kBaseline);
+        if (shadow) {
+            const float away = std::max(1.0f, m_unit * 0.06f);
+            m_screen.text(words, left + away, top + away, high, kShadow);
+        }
+        m_screen.text(words, left, top, high, color);
+    }
+    void writeOnBlue(const char *words, float x, float y, float size, MenuColor color, Align align = Align::Left,
+                     float most = 0.0f) const {
+        write(words, x, y, size, color, align, most, true);
+    }
+    std::vector<std::string> wrapped(const std::string &words, float most, float size) const {
+        std::vector<std::string> lines;
+        std::istringstream stream(words);
+        std::string line;
+        for (std::string word; stream >> word;) {
+            const std::string longer = line.empty() ? word : line + ' ' + word;
+            if (!line.empty() && widthOf(longer.c_str(), size) > most) {
+                lines.push_back(line);
+                line = word;
+            } else {
+                line = longer;
+            }
+        }
+        lines.push_back(line);
+        return lines;
+    }
+
+    void sprite(MenuBox piece, float x, float y, float width, float height, MenuColor tint = kWhite) const {
+        m_screen.art(MenuArt::Sprites, piece, pixels(x, y, width, height), tint);
+    }
+    // At its own size in units times `size`, from its middle.
+    void spriteAt(MenuBox piece, float x, float y, float size, MenuColor tint = kWhite) const {
+        const float width = piece.width / kArtUnit * size, height = piece.height / kArtUnit * size;
+        sprite(piece, x - width * 0.5f, y - height * 0.5f, width, height, tint);
+    }
+    // A picture with a frame: the corners keep their shape, `edge` pixels of
+    // it over `border` of the screen, and the rest stretches.
+    void framed(MenuArt art, MenuBox piece, float edge, MenuBox box, float border) const {
+        const float fromX[]{0.0f, edge, piece.width - edge, piece.width};
+        const float fromY[]{0.0f, edge, piece.height - edge, piece.height};
+        const float toX[]{0.0f, border, box.width - border, box.width};
+        const float toY[]{0.0f, border, box.height - border, box.height};
+        for (int row = 0; row < 3; ++row)
+            for (int column = 0; column < 3; ++column)
+                m_screen.art(art,
+                             {piece.x + fromX[column], piece.y + fromY[row], fromX[column + 1] - fromX[column],
+                              fromY[row + 1] - fromY[row]},
+                             {box.x + toX[column], box.y + toY[row], toX[column + 1] - toX[column],
+                              toY[row + 1] - toY[row]},
+                             kWhite);
+    }
+    // The game's blue window.
+    void window(float x, float y, float width, float height) const {
+        const float dark = std::round(m_unit * 0.1f);
+        const MenuBox box = sharp(x, y, width, height);
+        m_screen.fill({box.x + dark, box.y + dark * 1.5f, box.width + dark, box.height + dark}, 0.0f,
+                      MenuColor{0, 0, 0, 90});
+        framed(MenuArt::Sprites, kArtWindow, 24.0f,
+               {box.x - dark, box.y - dark, box.width + 2.0f * dark, box.height + 2.0f * dark}, m_unit * 0.5f);
+    }
+    // Points at (x, y), and sways a little.
+    void dagger(float x, float y) const {
+        const float sway = static_cast<float>(std::sin(now() * 3.8)) * 0.08f;
+        const float width = kArtDagger.width / kArtUnit, height = kArtDagger.height / kArtUnit;
+        sprite(kArtDagger, x + sway + 0.12f - width, y - height * 0.5f, width, height);
+    }
+    // The saved game's picture filling the box, cut where it does not fit.
+    void picture(int slot, float x, float y, float width, float height) {
+        m_screen.fill(pixels(x, y, width, height), 0.0f, MenuColor{8, 16, 32, 255});
+        if (m_infos[slot].picture.rgba.empty())
+            return;
+        if (m_shownPicture != slot) {
+            m_screen.setPicture(m_infos[slot].picture);
+            m_shownPicture = slot;
+        }
+        constexpr float kWide = SlotPicture::kWidth, kHigh = SlotPicture::kHeight;
+        const float scale = std::max(width / kWide, height / kHigh);
+        const float pieceWidth = width / scale, pieceHeight = height / scale;
+        m_screen.picture({(kWide - pieceWidth) * 0.5f, (kHigh - pieceHeight) * 0.5f, pieceWidth, pieceHeight},
+                         pixels(x, y, width, height));
+    }
+    // A background as large as the screen, cut where it does not fit.
+    void background(MenuArt art, float width, float height) const {
+        const float scale = std::max(m_screen.width() / width, m_screen.height() / height);
+        const float pieceWidth = m_screen.width() / scale, pieceHeight = m_screen.height() / scale;
+        m_screen.art(art, {(width - pieceWidth) * 0.5f, (height - pieceHeight) * 0.5f, pieceWidth, pieceHeight},
+                     {0.0f, 0.0f, m_screen.width(), m_screen.height()}, kWhite);
+    }
+
+    struct Hint {
+        MenuBox sign;
+        const Text *words;
+    };
+    float hintsWidth(const std::vector<Hint> &hints, float size) const {
+        float width = 0.9f * static_cast<float>(hints.size() - 1u);
+        for (const Hint &hint : hints)
+            width += 1.25f * size + widthOf(text(*hint.words), size);
+        return width;
+    }
+    // What the buttons do. They are told by their place, not by a letter, since
+    // each handheld has its own.
+    void paintHints(const std::vector<Hint> &hints, float x, float y, float size, bool onBlue) const {
+        for (const Hint &hint : hints) {
+            spriteAt(hint.sign, x + 0.5f * size, y, size);
+            write(text(*hint.words), x + 1.2f * size, y, size, onBlue ? kSky : kInk, Align::Left, 0.0f, onBlue);
+            x += 1.25f * size + widthOf(text(*hint.words), size) + 0.9f;
+        }
+    }
+
+    std::string whenOf(const SaveSlots::Slot &slot) const {
+        const std::time_t when = static_cast<std::time_t>(slot.savedAt), today = std::time(nullptr);
+        std::tm saved{}, day{};
+        if (const std::tm *local = std::localtime(&when))
+            saved = *local;
+        if (const std::tm *local = std::localtime(&today))
+            day = *local;
+        const auto sameDay = [&] { return saved.tm_year == day.tm_year && saved.tm_yday == day.tm_yday; };
+        char clock[16]{}, date[32]{};
+        std::strftime(clock, sizeof(clock), "%H:%M", &saved);
+        if (sameDay())
+            return std::string(text(kToday)) + ", " + clock;
+        --day.tm_mday; // mktime() makes a day of the month before of a 0
+        day.tm_hour = 12;
+        day.tm_isdst = -1;
+        std::mktime(&day);
+        if (sameDay())
+            return std::string(text(kYesterday)) + ", " + clock;
+        std::strftime(date, sizeof(date), "%d/%m/%Y", &saved);
+        return std::string(date) + ", " + clock;
+    }
+    static std::string playedOf(const SaveSlots::Slot &slot) {
+        char words[32];
+        std::snprintf(words, sizeof(words), "%llu h %02llu min", static_cast<unsigned long long>(slot.seconds / 3600u),
+                      static_cast<unsigned long long>(slot.seconds / 60u % 60u));
+        return words;
+    }
+
+    void paintMap() const { background(MenuArt::Map, 1280.0f, 960.0f); }
+    void paintTitle(const char *title, const char *subtitle) const {
+        const float x = m_wide ? 1.9f : 1.2f;
+        const auto glowing = [&](const char *words, float y, float size) {
+            for (int step = 0; step < 16; ++step) {
+                const float turn = static_cast<float>(step) * 0.7854f, away = step < 8 ? 0.09f : 0.2f;
+                write(words, x + std::cos(turn) * away, y + std::sin(turn) * away, size, MenuColor{236, 206, 148, 60},
+                      Align::Left, m_width - 2.0f * x);
+            }
+            write(words, x, y, size, kInk, Align::Left, m_width - 2.0f * x);
+        };
+        glowing(title, 2.0f, kTitleSize);
+        if (subtitle)
+            glowing(subtitle, 3.85f, 1.05f);
+    }
+    // A saved game: its picture, when it was saved and how long it had run.
+    void paintSaved(int slot, float x, float y, float width, float height) {
+        window(x, y, width, height);
+        const float edge = 0.45f, pictureHeight = height - 2.0f * edge - 2.9f;
+        picture(slot, x + edge, y + edge, width - 2.0f * edge, pictureHeight);
+        const float line = y + edge + pictureHeight + 0.85f, room = width - 1.6f;
+        const SaveSlots::Slot &info = m_infos[slot];
+        const std::string name = std::string(text(kSlot)) + ' ' + std::to_string(slot + 1);
+        if (!info.loadable) {
+            writeOnBlue(name.c_str(), x + 0.8f, line, 1.0f, kSky);
+            writeOnBlue(text(info.used ? kBadSlot : kEmptySlot), x + 0.8f, line + 1.3f, 0.85f, kSkyDim, Align::Left, room);
+            return;
+        }
+        const std::string played = playedOf(info), when = whenOf(info);
+        writeOnBlue(played.c_str(), x + width - 0.8f, line, 1.0f, kSky, Align::Right, room * 0.55f);
+        writeOnBlue(name.c_str(), x + 0.8f, line, 1.0f, kSky, Align::Left,
+                    room - 0.4f - std::min(room * 0.55f, widthOf(played.c_str(), 1.0f)));
+        writeOnBlue(when.c_str(), x + 0.8f, line + 1.3f, 0.85f, kSkyDim, Align::Left, room * 0.66f);
+        writeOnBlue(text(kPlayed), x + width - 0.8f, line + 1.3f, 0.85f, kSkyDim, Align::Right, room * 0.32f);
+    }
+
+    void paintStart() {
+        paintMap();
+        paintTitle("Dragon Quest VIII", text(kSubtitle));
+        const float side = m_wide ? 1.6f : 1.0f, top = 5.3f, foot = m_height - 2.9f, size = m_wide ? 1.12f : 1.0f;
+        const float rows = static_cast<float>(m_startRows.size());
+        const float step = std::min(1.85f, (std::min(foot - top - 0.9f, 11.0f) - 1.0f) / rows);
+        float widest = 0.0f;
+        for (const StartRow &row : m_startRows)
+            widest = std::max(widest, widthOf(text(*row.label), size));
+        const float width = std::min(widest + 3.4f, m_width * 0.54f), height = step * rows + 1.0f;
+        window(side, top, width, height);
+        for (size_t index = 0; index < m_startRows.size(); ++index) {
+            const float y = top + 0.5f + step * (static_cast<float>(index) + 0.5f);
+            const bool here = static_cast<int>(index) == m_startCursor;
+            const bool off = index == 0u && !m_infos[m_latest].loadable;
+            writeOnBlue(text(*m_startRows[index].label), side + 2.2f, y, size, off ? kSkyOff : here ? kGold : kSky,
+                        Align::Left, width - 2.8f);
+            if (here && !m_question)
+                dagger(side + 2.0f, y);
+        }
+        const float x = side + width + 0.8f, savedWidth = m_width - side - x;
+        const float savedHeight = std::min(foot - top - 0.9f, savedWidth * 0.72f + 3.8f);
+        paintSaved(m_latest, x, top, savedWidth, m_wide ? savedHeight : std::min(savedHeight, height));
+        window(side, foot, m_width - 2.0f * side, 1.9f);
+        const std::vector<Hint> hints{{kArtBlueBottom, &kAcceptHint}};
+        const float hintWidth = m_wide ? hintsWidth(hints, 0.9f) : 0.0f;
+        if (now() >= m_noticeUntil)
+            writeOnBlue(text(*m_startRows[m_startCursor].help), side + 0.9f, foot + 0.95f, m_wide ? 0.95f : 0.85f, kSky,
+                        Align::Left, m_width - 2.0f * side - 2.4f - hintWidth);
+        if (m_wide)
+            paintHints(hints, m_width - side - 0.8f - hintWidth, foot + 0.95f, 0.9f, true);
+    }
+
+    void paintSaves() {
+        paintMap();
+        paintTitle(text(kSavedGames), nullptr);
+        const float side = m_wide ? 1.6f : 1.0f, top = 3.8f, foot = m_height - 2.9f;
+        const float height = std::min(foot - top - 0.8f, 14.0f), width = m_wide ? 14.0f : 12.3f;
+        const float step = (height - 0.8f) / static_cast<float>(SaveSlots::kCount);
+        window(side, top, width, height);
+        for (int slot = 0; slot < SaveSlots::kCount; ++slot) {
+            const float y = top + 0.4f + step * (static_cast<float>(slot) + 0.5f);
+            const bool here = slot == m_savesCursor;
+            const SaveSlots::Slot &info = m_infos[slot];
+            const MenuColor color = here ? kGold : kSky;
+            writeOnBlue(std::to_string(slot + 1).c_str(), side + 2.2f, y, 1.05f, color);
+            const std::string words = info.loadable ? whenOf(info) : text(info.used ? kBadSlot : kEmptySlot);
+            const float size = m_wide ? 1.05f : 0.95f, room = width - 4.4f;
+            writeOnBlue(words.c_str(), side + 3.6f, y, size, info.loadable ? color : kSkyOff, Align::Left, room);
+            const bool latest = slot == m_latest && info.loadable &&
+                                widthOf(words.c_str(), size) + widthOf(text(kLatest), 0.8f) + 0.4f < room;
+            if (latest)
+                writeOnBlue(text(kLatest), side + width - 0.8f, y, 0.8f, kSkyDim, Align::Right);
+            if (here && !m_question)
+                dagger(side + 2.0f, y);
+        }
+        const float x = side + width + 0.8f, savedWidth = m_width - side - x;
+        paintSaved(m_savesCursor, x, top, savedWidth, std::min(height, savedWidth * 0.75f + 3.8f));
+        window(side, foot, m_width - 2.0f * side, 1.9f);
+        if (now() < m_noticeUntil)
+            return;
+        std::vector<Hint> hints;
+        if (m_infos[m_savesCursor].loadable)
+            hints.push_back({kArtBlueBottom, &kLoadHint});
+        if (m_infos[m_savesCursor].used)
+            hints.push_back({kArtBlueLeft, &kEraseHint});
+        hints.push_back({kArtBlueTop, &kBackHint});
+        paintHints(hints, side + 0.8f, foot + 0.95f, 0.95f, true);
+    }
+
+    void paintTab(int page, float x, float bottom, float width) const {
+        const bool here = page == m_page;
+        const float top = here ? 0.55f : 0.85f, corner = 1.0f, height = bottom - top;
+        const MenuBox piece = here ? kArtTabOn : kArtTab;
+        const float cut = kArtUnit * corner, spread = 0.17f; // its foot is wider than its place
+        sprite({piece.x, piece.y, cut, piece.height}, x - spread, top, corner, height);
+        sprite({piece.x + cut, piece.y, piece.width - 2.0f * cut, piece.height}, x - spread + corner, top,
+               width + 2.0f * spread - 2.0f * corner, height);
+        sprite({piece.x + piece.width - cut, piece.y, cut, piece.height}, x + width + spread - corner, top, corner, height);
+        const float icon = m_wide ? 1.2f : 0.0f, room = width - icon - 0.75f;
+        const float size = m_wide ? 0.95f : 0.86f;
+        const float words = std::min(room, widthOf(text(kPages[page]), size)), y = here ? 1.6f : 1.75f;
+        const float left = x + (width - words - icon) * 0.5f;
+        const MenuColor color = here ? kInk : MenuColor{31, 17, 7, 255};
+        if (m_wide)
+            spriteAt(kPageIcons[page], left + 0.48f, y, 0.95f, color);
+        write(text(kPages[page]), left + icon, y, size, color, Align::Left, room);
+    }
+
+    // The arrows on both sides of a value; one that leads nowhere is faint.
+    void paintArrows(float left, float right, float y, bool less, bool more) const {
+        const float width = 0.45f, height = 0.72f;
+        const MenuBox flipped{kArtArrow.x, kArtArrow.y, -kArtArrow.width, kArtArrow.height};
+        sprite(flipped, left, y - height * 0.5f, width, height, less ? kWax : kInkFaint);
+        sprite(kArtArrow, right - width, y - height * 0.5f, width, height, more ? kWax : kInkFaint);
+    }
+
+    void paintSettings() {
+        if (m_atStart)
+            background(MenuArt::Leather, 640.0f, 480.0f);
+        else
+            m_screen.fill({0.0f, 0.0f, m_screen.width(), m_screen.height()}, 0.0f, MenuColor{14, 7, 3, 158});
+        // A sheet with a tab for each page, as in the game's own menu.
+        const float left = m_wide ? 1.0f : 0.4f, top = 2.35f, width = m_width - 2.0f * left;
+        const float height = std::min(m_height - top - 0.5f, 22.0f);
+        const float opening = std::max(0.0f, 1.0f - static_cast<float>(now() - m_shownAt) / 0.16f);
+        m_lift = (m_height - top - 0.5f - height) * 0.5f - opening * opening * 0.8f;
+        const int first = firstPage(), tabs = static_cast<int>(kPages.size()) - first;
+        const float side = 1.9f, tabWidth = std::min(8.4f, (width - 2.0f * side) / static_cast<float>(tabs));
+        const float tabsLeft = (m_width - tabWidth * static_cast<float>(tabs)) * 0.5f;
+        const auto tabAt = [&](int page) { return tabsLeft + tabWidth * static_cast<float>(page - first); };
+        for (int page = first; page < first + tabs; ++page)
+            if (page != m_page)
+                paintTab(page, tabAt(page), top + 0.55f, tabWidth);
+        framed(MenuArt::Sheet, {0.0f, 0.0f, 1206.0f, 618.0f}, 108.0f, pixels(left, top, width, height), m_unit * 3.0f);
+        paintTab(m_page, tabAt(m_page), top + 0.55f, tabWidth);
+        for (const auto &[name, x] : {std::pair{"L1", tabsLeft - side + 0.97f},
+                                      std::pair{"R1", tabsLeft + tabWidth * static_cast<float>(tabs) + side - 0.97f}}) {
+            spriteAt(kArtPlate, x, 1.55f, 0.92f);
+            write(name, x, 1.53f, 0.68f, MenuColor{240, 217, 168, 255}, Align::Center);
+        }
 
         const std::vector<int> rows = pageRows();
-        for (size_t index = 0; index < rows.size(); ++index) {
-            const Row &row = m_rows[rows[index]];
-            const bool here = static_cast<int>(index) == m_cursor;
-            // Beside the slot's picture the rows end where it starts.
-            const float shade = right - left + (m_page == 0 && index > 0u ? -unit * 8.4f : unit * 0.8f);
-            if (here)
-                m_screen.fill({left - unit * 0.4f, y - unit * 0.25f, shade, unit * 1.5f}, unit * 0.22f, kRowShade);
-            write(text(row.label), left, y, unit, here ? kGold : kWhite);
-            if (!row.choices.empty()) {
-                const std::string value = std::string("<  ") + text(row.choices[row.chosen].label) + "  >";
-                write(value.c_str(), right - width(value.c_str(), unit), y, unit, here ? kGold : kWhite);
-            }
-            y += unit * 1.65f;
-        }
-
         const Row &selected = m_rows[rows[m_cursor]];
-        const float small = unit * 0.8f;
-        const float foot = panel.y + panel.height;
-        const std::string slotLine = !m_slotInfo.used       ? text(kEmptySlot)
-                                     : !m_slotInfo.loadable ? text(kBadSlot)
-                                                            : m_slotInfo.date + "    " + m_slotInfo.played;
-        const char *help = m_confirm        ? text(*m_confirm)
-                           : m_page == 0    ? slotLine.c_str()
-                                            : selected.help[m_language];
-        if (help)
-            write(help, left, foot - unit * 3.9f, small, m_confirm ? kGold : kWhite);
-        if (m_page == 0) {
-            // The slot's picture, right of the buttons.
-            const float height = unit * 6.3f;
-            const MenuBox frame{std::floor(right - height * 4.0f / 3.0f), std::floor(panel.y + unit * 4.6f),
-                                std::floor(height * 4.0f / 3.0f), std::floor(height)};
-            m_screen.fill(frame, 0.0f, MenuColor{0, 0, 0, 160});
-            if (!m_slotInfo.picture.rgba.empty())
-                m_screen.picture(frame);
-            m_screen.outline(frame, 0.0f, std::max(1.0f, unit * 0.06f), kMuted);
-        }
-        if (selected.atRestart)
-            write(text(kAtRestart), left, foot - unit * 2.9f, small, kMuted);
-        m_screen.fill({left, std::floor(foot - unit * 1.8f), right - left, 1.0f}, 0.0f, kMuted);
-        write(text(kHints), left, foot - unit * 1.4f, small, kMuted);
+        const bool saves = m_page == 0, beside = m_wide || saves;
+        const float pad = m_wide ? 1.3f : 0.95f, x = left + pad, inside = width - 2.0f * pad;
+        const float rowsTop = top + 1.25f, bottom = top + height - 2.0f;
+        const float rowsWidth = beside ? inside * (m_wide ? 0.56f : 0.5f) : inside;
+        const float step = std::min(m_wide ? 1.95f : saves ? 1.75f : 1.55f,
+                                    (bottom - rowsTop - (beside ? 0.2f : 4.0f)) / static_cast<float>(rows.size()));
+        for (size_t index = 0; index < rows.size(); ++index)
+            paintRow(m_rows[rows[index]], x, rowsTop + step * (static_cast<float>(index) + 0.5f), rowsWidth, step,
+                     static_cast<int>(index) == m_cursor);
+
+        const float noteX = beside ? x + rowsWidth + (m_wide ? 1.0f : 0.6f) : x;
+        const float noteY = beside ? rowsTop : rowsTop + step * static_cast<float>(rows.size()) + 0.45f;
+        const float noteWidth = beside ? x + inside - noteX : inside;
+        const float noteHeight = bottom - noteY - (beside ? 0.35f : 0.1f);
+        if (saves)
+            paintSlot(noteX, noteY, noteWidth, noteHeight);
+        else
+            paintNote(selected, noteX, noteY, noteWidth, noteHeight);
+        m_screen.fill(sharp(x, bottom, inside, 0.05f), 0.0f, MenuColor{74, 40, 12, 140});
+        const Hint act = selected.choices.empty() ? Hint{kArtInkBottom, &kAcceptHint} : Hint{kArtInkSides, &kChangeHint};
+        paintHints({act, {kArtInkTop, &kBackHint}}, x + 0.1f, bottom + 0.72f, m_wide ? 0.9f : 0.85f, false);
     }
+
+    void paintRow(const Row &row, float x, float y, float width, float step, bool here) const {
+        if (here)
+            sprite(kArtBand, x, y - step * 0.46f, width, step * 0.92f);
+        m_screen.fill(sharp(x, y + step * 0.5f, width, 0.035f), 0.0f, kInkFaint);
+        const float right = x + width - 0.3f;
+        float room = width - 2.1f;
+        if (isBar(row)) {
+            const float part = 0.34f, start = right - 0.8f - 10.0f * part;
+            for (int bar = 0; bar < 10; ++bar)
+                m_screen.fill(sharp(start + part * static_cast<float>(bar), y - 0.32f, part * 0.72f, 0.64f), 0.0f,
+                              bar < row.chosen ? kWax : kInkFaint);
+            if (here)
+                paintArrows(start - 0.7f, right, y, row.chosen > 0, row.chosen < 10);
+            room -= 10.0f * part + 1.8f;
+        } else if (!row.choices.empty()) {
+            const char *value = text(row.choices[row.chosen].label);
+            const float words = std::min(widthOf(value, 1.0f), width * 0.45f);
+            write(value, right - 0.75f, y, 1.0f, here ? kInk : kInkSoft, Align::Right, width * 0.45f);
+            if (here)
+                paintArrows(right - words - 1.5f, right, y, true, true);
+            room -= words + 1.4f;
+        }
+        write(text(row.label), x + 1.75f, y, 1.0f, kInk, Align::Left, room);
+        if (here && !m_question)
+            dagger(x + 1.5f, y);
+    }
+
+    // Beside the rows, or under them: what the option does and, where there is
+    // room, the values it has.
+    void paintNote(const Row &row, float x, float y, float width, float height) const {
+        m_screen.fill(pixels(x, y, width, height), 0.0f, MenuColor{255, 240, 206, 87});
+        m_screen.outline(sharp(x, y, width, height), 0.0f, std::max(1.0f, std::round(m_unit * 0.05f)),
+                         MenuColor{74, 40, 12, 153});
+        const float pad = 0.7f, room = width - 2.0f * pad, size = m_wide ? 0.95f : 0.85f;
+        float line = y + (m_wide ? 1.0f : 0.8f);
+        if (m_wide) {
+            write(text(row.label), x + pad, line, 1.08f, kInk, Align::Left, room);
+            line += 1.45f;
+        }
+        for (const std::string &words : wrapped(text(row.help), room, size)) {
+            write(words.c_str(), x + pad, line, size, kInk);
+            line += size * 1.28f;
+        }
+        const float list = 1.22f * static_cast<float>(row.choices.size());
+        if (!isBar(row) && line + 0.55f + list < y + height - (row.atRestart ? 1.0f : 0.0f)) {
+            line += 0.55f;
+            for (size_t index = 0; index < row.choices.size(); ++index) {
+                const bool chosen = static_cast<int>(index) == row.chosen;
+                spriteAt(kArtRing, x + pad + 0.35f, line, 1.0f, kInkSoft);
+                if (chosen)
+                    spriteAt(kArtDisc, x + pad + 0.35f, line, 0.75f, kWax);
+                write(text(row.choices[index].label), x + pad + 1.05f, line, 0.95f, chosen ? kInk : kInkSoft, Align::Left,
+                      room - 1.05f);
+                line += 1.22f;
+            }
+        }
+        if (row.atRestart)
+            write(text(kAtRestart), x + pad, y + height - (m_wide ? 0.75f : 0.6f), m_wide ? 0.85f : 0.8f, kWax,
+                  Align::Left, room);
+    }
+
+    // Beside the rows of the first page: what the chosen slot holds.
+    void paintSlot(float x, float y, float width, float height) {
+        const float pictureHeight = std::min(width * 0.75f, height - 2.8f), edge = 0.12f;
+        m_screen.fill(pixels(x - edge, y - edge, width + 2.0f * edge, pictureHeight + 2.0f * edge), 0.0f,
+                      MenuColor{58, 32, 8, 255});
+        picture(m_slot, x, y, width, pictureHeight);
+        const SaveSlots::Slot &info = m_infos[m_slot];
+        const float line = y + pictureHeight + 0.95f;
+        if (!info.loadable) {
+            write(text(info.used ? kBadSlot : kEmptySlot), x, line, 0.95f, kInkSoft, Align::Left, width);
+            return;
+        }
+        write(whenOf(info).c_str(), x, line, 0.95f, kInk, Align::Left, width);
+        write((playedOf(info) + ' ' + text(kPlayed)).c_str(), x, line + 1.2f, 0.85f, kInkSoft, Align::Left, width);
+    }
+
+    void paintQuestion() {
+        m_lift = 0.0f;
+        m_screen.fill({0.0f, 0.0f, m_screen.width(), m_screen.height()}, 0.0f, MenuColor{5, 3, 2, 115});
+        const float width = std::min(m_width - 2.0f, 19.0f);
+        const std::vector<std::string> lines = wrapped(m_question->words, width - 2.4f, 1.0f);
+        const float height = 3.7f + 1.35f * static_cast<float>(lines.size());
+        const float x = (m_width - width) * 0.5f, y = (m_height - height) * 0.5f;
+        window(x, y, width, height);
+        for (size_t index = 0; index < lines.size(); ++index)
+            writeOnBlue(lines[index].c_str(), x + 1.2f, y + 1.3f + 1.35f * static_cast<float>(index), 1.0f, kSky);
+        for (const bool yes : {true, false}) {
+            const float left = x + width * 0.5f + (yes ? -3.0f : 2.0f), line = y + height - 1.4f;
+            const bool here = m_question->onYes == yes;
+            writeOnBlue(text(yes ? kYes : kNo), left, line, 1.08f, here ? kGold : kSky);
+            if (here)
+                dagger(left - 0.2f, line);
+        }
+    }
+
+    // A line over the running game, or in the start menu's window at the foot.
+    void paintNotice(const char *words) {
+        m_lift = 0.0f;
+        const float middle = m_height - 1.95f, side = m_wide ? 1.6f : 1.0f;
+        if (m_view == View::Start || m_view == View::Saves) {
+            writeOnBlue(words, side + 0.9f, middle, 0.95f, kGold, Align::Left, m_width - 2.0f * side - (m_wide ? 8.0f : 1.8f));
+            return;
+        }
+        const float width = std::min(widthOf(words, 1.0f) + 2.2f, m_width - 1.0f);
+        window((m_width - width) * 0.5f, middle - 1.05f, width, 2.1f);
+        writeOnBlue(words, m_width * 0.5f, middle, 1.0f, kSky, Align::Center, width - 1.6f);
+    }
+
+    // The font is measured by its line, 1.393 times its letters' size, with the
+    // letters' foot at 0.683 of it.
+    static constexpr float kLetter = 0.93f * 1.393f, kBaseline = 0.6834f, kTitleSize = 2.1f;
+
+    struct Question {
+        std::string words;
+        std::function<void()> yes;
+        bool onYes = false;
+    };
 
     PS2Runtime &m_runtime;
     GameConfig &m_config;
     SaveSlots &m_slots;
     MenuScreen &m_screen;
     bool m_sound;
+    bool m_atStart;
     std::function<void(int percent)> m_setScale; // none: at the next start
+    std::vector<StartRow> m_startRows;
     std::vector<Row> m_rows;
-    int m_slot = 0;
-    SaveSlots::Slot m_slotInfo;
-    bool m_slotPictureStale = true;
-    SlotPicture m_picture;
+    int m_language = kEnglish;
+    View m_view = View::Closed;
+    double m_shownAt = 0.0;
+    bool m_leaving = false, m_loading = false;
+    int m_startCursor = 0, m_savesCursor = 0;
+    int m_page = 0, m_cursor = 0;
+    int m_slot = 0; // the one the first page of the settings saves to
+    std::array<SaveSlots::Slot, SaveSlots::kCount> m_infos;
+    int m_latest = 0;
+    int m_shownPicture = -1; // the slot whose picture the screen has
+    SlotPicture m_picture;   // the game's when the menu was opened
     int m_savedSlot = 0;
+    std::optional<Question> m_question;
     std::string m_notice;
     double m_noticeUntil = 0.0;
-    int m_language = kEnglish;
-    bool m_open = false;
-    const Text *m_confirm = nullptr; // the question waiting for a second press
-    int m_page = 0;
-    int m_cursor = 0;
     uint32_t m_held = 0u;
     double m_repeatAt = 0.0;
     std::vector<Step> m_script;
     double m_scriptStart = -1.0;
     std::string m_shot;
+    float m_unit = 1.0f, m_width = 0.0f, m_height = 0.0f; // the screen's sides, in units
+    float m_lift = 0.0f;                                  // moves what is drawn, in units
+    bool m_wide = false;
 };
 
 GameMenu::GameMenu(PS2Runtime &runtime, GameConfig &config, SaveSlots &slots, MenuScreen &screen, bool sound,
-                   std::function<void(int percent)> setScale)
-    : m_impl(std::make_unique<Impl>(runtime, config, slots, screen, sound, std::move(setScale))) {}
+                   bool atStart, std::function<void(int percent)> setScale)
+    : m_impl(std::make_unique<Impl>(runtime, config, slots, screen, sound, atStart, std::move(setScale))) {}
 GameMenu::~GameMenu() = default;
 void GameMenu::update(bool menuKey) { m_impl->update(menuKey); }
 bool GameMenu::visible() const { return m_impl->visible(); }

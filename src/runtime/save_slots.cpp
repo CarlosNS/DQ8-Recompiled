@@ -30,19 +30,23 @@ SlotPicture readPicture(const std::string &path) {
     std::ifstream file(path, std::ios::binary);
     std::string magic;
     int width = 0, height = 0, most = 0;
-    if (!(file >> magic >> width >> height >> most) || magic != "P6" || width != SlotPicture::kWidth ||
-        height != SlotPicture::kHeight || most != 255)
+    if (!(file >> magic >> width >> height >> most) || magic != "P6" || width < 1 || height < 1 ||
+        width > SlotPicture::kWidth || height > SlotPicture::kHeight || most != 255)
         return picture;
     file.get();
     std::vector<char> rgb(static_cast<size_t>(width) * height * 3u);
     if (!file.read(rgb.data(), static_cast<std::streamsize>(rgb.size())))
         return picture;
-    picture.rgba.reserve(static_cast<size_t>(width) * height * 4u);
-    for (size_t at = 0u; at < rgb.size(); at += 3u) {
-        picture.rgba.insert(picture.rgba.end(), rgb.begin() + static_cast<std::ptrdiff_t>(at),
-                            rgb.begin() + static_cast<std::ptrdiff_t>(at + 3u));
-        picture.rgba.push_back(0xFFu);
-    }
+    // Those of older versions are smaller.
+    picture.rgba.reserve(static_cast<size_t>(SlotPicture::kWidth) * SlotPicture::kHeight * 4u);
+    for (int y = 0; y < SlotPicture::kHeight; ++y)
+        for (int x = 0; x < SlotPicture::kWidth; ++x) {
+            const size_t row = static_cast<size_t>(y) * height / SlotPicture::kHeight;
+            const size_t from = (row * width + static_cast<size_t>(x) * width / SlotPicture::kWidth) * 3u;
+            for (size_t channel = 0u; channel < 3u; ++channel)
+                picture.rgba.push_back(static_cast<uint8_t>(rgb[from + channel]));
+            picture.rgba.push_back(0xFFu);
+        }
     return picture;
 }
 } // namespace
@@ -95,17 +99,17 @@ SlotPicture SlotPicture::from(const uint8_t *rgba, int width, int height) {
     return picture;
 }
 
-SaveSlots::SaveSlots(PS2Runtime &runtime, std::string folder, std::function<void(const std::string &)> restart)
+SaveSlots::SaveSlots(PS2Runtime &runtime, std::string folder, std::function<void(const Start &)> restart)
     : m_runtime(runtime), m_folder(std::move(folder)), m_restart(std::move(restart)) {}
 
 void SaveSlots::restartIfAsked() const {
-    std::string file;
+    std::optional<Start> start;
     {
         std::lock_guard lock(m_mutex);
-        file = m_restartFile;
+        start = m_start;
     }
-    if (!file.empty())
-        m_restart(file);
+    if (start)
+        m_restart(*start);
 }
 
 std::string SaveSlots::path(int slot, const char *extension) const {
@@ -130,6 +134,8 @@ SaveSlots::Slot SaveSlots::read(int slot) const {
     const auto seconds = static_cast<unsigned long long>(static_cast<double>(summary.vsync) / ps2x::videoFieldsPerSecond());
     std::snprintf(text, sizeof(text), "%llu:%02llu:%02llu", seconds / 3600u, seconds / 60u % 60u, seconds % 60u);
     result.played = text;
+    result.savedAt = static_cast<int64_t>(summary.unixTime);
+    result.seconds = seconds;
     result.picture = readPicture(path(slot, ".ppm"));
     return result;
 }
@@ -171,16 +177,33 @@ bool SaveSlots::load(int slot) {
     }
     {
         std::lock_guard lock(m_mutex);
-        m_restartFile = path(slot, ".sav");
+        m_start = Start{path(slot, ".sav"), false};
     }
     m_runtime.requestStop();
+    return true;
+}
+
+void SaveSlots::startOver(bool menu) {
+    {
+        std::lock_guard lock(m_mutex);
+        m_start = Start{{}, menu};
+    }
+    m_runtime.requestStop();
+}
+
+bool SaveSlots::erase(int slot) {
+    std::error_code error;
+    std::filesystem::remove(path(slot, ".sav"), error);
+    if (error)
+        return false;
+    std::filesystem::remove(path(slot, ".ppm"), error); // without the state nothing shows it
     return true;
 }
 
 void SaveSlots::renew() {
     {
         std::lock_guard lock(m_mutex);
-        if (m_saving || !m_restartFile.empty())
+        if (m_saving || m_start)
             return;
         m_saving = true;
         m_outcome.reset();
@@ -195,7 +218,7 @@ void SaveSlots::renew() {
         m_saving = false;
         if (!result.ok)
             return;
-        m_restartFile = file;
+        m_start = Start{file, false};
         m_runtime.requestStop();
     });
 }
