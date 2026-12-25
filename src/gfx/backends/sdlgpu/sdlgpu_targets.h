@@ -274,8 +274,9 @@ public:
     // a native-resolution copy, and keeps the detail a scaled target holds.
     // Not const: a surface whose local memory moved on underneath is brought up
     // to date here rather than being rejected, since a partial upload beats
-    // resolving it and rebuilding a texture from the result.
-    GsSurface *findSampleSource(uint32_t base, uint32_t psm, uint32_t bufferWidth);
+    // resolving it and rebuilding a texture from the result. Where it can be
+    // told apart, only its `wanted` pages: the rest stays noted as stale.
+    GsSurface *findSampleSource(uint32_t base, uint32_t psm, uint32_t bufferWidth, const GsPageSet &wanted);
 
     // The first surface findSampleSource would consider, without bringing it
     // up to date. With no CPU patches or pending upload, it is what that

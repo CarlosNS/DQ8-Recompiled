@@ -2387,6 +2387,73 @@ bool sharp2dCase(Harness &harness) {
     return true;
 }
 
+// A small copy of a target goes to the corner of a buffer that local memory
+// has the rest of, is drawn back from there under the name of all of it, and
+// then the buffer is wiped. The draw still sees what was around the corner:
+// the picture is that of the same steps with a readback after each.
+bool cornerCopyCase(Harness &harness) {
+    constexpr uint32_t kCornerPage = 200u;
+    for (const uint32_t percent : {100u, 50u}) {
+        std::vector<uint8_t> images[2];
+        for (const bool apart : {false, true}) {
+            harness.gpu->setResolutionPercent(percent);
+            harness.begin();
+            dq8::gfx::GsVram writer;
+            writer.attach(harness.gpuVram.data(), kVramBytes);
+            for (uint32_t y = 0u; y < kSurfaceHeight; ++y)
+                for (uint32_t x = 0u; x < kSurfaceWidth; ++x)
+                    writer.write(GS_PSM_CT32, kCornerPage << 5u, kFrameWidthBlocks, x, y,
+                                 rgba(uint8_t(x), uint8_t(y), 200u, 0x80u));
+            const auto draw = [&](const GSPrimitiveBatch &batch) {
+                harness.gpu->Submit(batch);
+                if (apart)
+                    harness.gpu->SnapshotVram(harness.snapshot);
+            };
+            for (uint32_t i = 0u; i < 8u; ++i)
+                draw(spriteBatch(baseState(), float(i * 16u), 0.0f, float(i * 16u + 16u), 64.0f,
+                                 rgba(uint8_t(10u + i * 20u), 90u, uint8_t(250u - i * 20u), 0x80u)));
+            // The buffer is a target already, for something small.
+            auto corner = baseState();
+            corner.context.frame.fbp = kCornerPage;
+            draw(spriteBatch(corner, 2.0f, 2.0f, 6.0f, 6.0f, rgba(1u, 2u, 3u, 0x80u)));
+            auto shrink = samplingState(kFramePage);
+            shrink.context.frame.fbp = kCornerPage;
+            shrink.context.tex0.tfx = 1u;
+            for (uint32_t i = 0u; i < 4u; ++i) { // half a pixel to the side, as DQ8 has it
+                const float left = float(i * 16u) - 0.5f;
+                auto strip = spriteBatch(shrink, left, -0.5f, left + 16.0f, 31.5f, rgba(0x80u, 0x80u, 0x80u, 0x80u));
+                strip.vertices[0].u = uint16_t(i * 32u * 16u);
+                strip.vertices[1].u = uint16_t((i + 1u) * 32u * 16u);
+                strip.vertices[1].v = 64u * 16u;
+                draw(strip);
+            }
+            auto back = samplingState(kCornerPage);
+            back.context.tex0.tfx = 1u;
+            auto drawn = spriteBatch(back, 20.0f, 10.0f, 100.0f, 50.0f, rgba(0x80u, 0x80u, 0x80u, 0x80u));
+            drawn.vertices[1].u = 80u * 16u; // past the corner
+            drawn.vertices[1].v = 40u * 16u;
+            draw(drawn);
+            draw(spriteBatch(corner, 0.0f, 0.0f, float(kSurfaceWidth), float(kSurfaceHeight), rgba(7u, 8u, 9u, 0x80u)));
+            harness.finish();
+            if (reportBackendError(harness, "corner copy"))
+                return false;
+            images[apart] = harness.snapshot;
+            // At 90,40 is what was around the corner, at 70,30.
+            const uint32_t seen = harness.gpuPixel(90u, 40u);
+            if (std::abs(int(seen & 0xffu) - 70) > 1 || std::abs(int((seen >> 8u) & 0xffu) - 30) > 1) {
+                std::fprintf(stderr, "FAIL: corner copy: %08x around the corner at %u %%\n", seen, percent);
+                return false;
+            }
+        }
+        harness.gpu->setResolutionPercent(100u);
+        if (images[0] != images[1]) {
+            std::fprintf(stderr, "FAIL: corner copy: not the picture of one step after another at %u %%\n", percent);
+            return false;
+        }
+    }
+    return true;
+}
+
 // Runs of triangles against the same ones each on its own: shaded strips, and
 // shadow volumes that add one and take one away in turns.
 bool triangleRunsCase(Harness &harness) {
@@ -2529,6 +2596,7 @@ int main(int argc, char **argv) {
         {"layerCopiesCase", [&] { return layerCopiesCase(harness); }},
         {"targetRowCase", [&] { return targetRowCase(harness); }},
         {"sharp2dCase", [&] { return sharp2dCase(harness); }},
+        {"cornerCopyCase", [&] { return cornerCopyCase(harness); }},
         {"triangleRunsCase", [&] { return triangleRunsCase(harness); }},
     };
     int failed = 0;

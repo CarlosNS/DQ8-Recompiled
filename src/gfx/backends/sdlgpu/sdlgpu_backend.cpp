@@ -388,14 +388,29 @@ bool overwritesPixels(const GSPrimitiveBatch &batch, const GsSurface &surface, c
            (!test.depthTestEnabled || test.depthTest == kDepthAlways);
 }
 
-// The whole pixels under a sprite that overwritesPixels().
-GsRegion replacedRegion(const GSPrimitiveBatch &batch) {
+// The whole pixels under a sprite that overwritesPixels(), in a target of this
+// scale.
+GsRegion replacedRegion(const GSPrimitiveBatch &batch, GsScale scale) {
     const auto &context = batch.state.context;
-    const auto span = [](double a, double b, uint32_t low, uint32_t high, uint32_t &first, uint32_t &end) {
+    const auto span = [scale](double a, double b, uint32_t low, uint32_t high, uint32_t &first, uint32_t &end) {
         if (!std::isfinite(a) || !std::isfinite(b))
             return false;
-        first = static_cast<uint32_t>(std::ceil(std::clamp(std::min(a, b), double(low), double(high))));
-        end = static_cast<uint32_t>(std::floor(std::clamp(std::max(a, b), double(low), double(high))));
+        double from = std::min(a, b), to = std::max(a, b);
+        if (scale.whole() == 1u) {
+            // The pixels of the target whose middle it covers, as drawnPixels()
+            // has them: DQ8 moves its copies of the screen half a pixel to the
+            // side. One that the GPU's rounding could leave out does not count.
+            constexpr double kNear = 1.0 / 16.0;
+            const auto covered = [scale](double edge, double near) {
+                const double pixel = (std::clamp(edge, -1.0, 4096.0) + 0.5) * scale.factor() - 0.5;
+                const double next = std::ceil(pixel == std::floor(pixel) ? pixel : pixel + near);
+                return double(scale.firstHeld(static_cast<uint32_t>(std::max(next, 0.0))));
+            };
+            from = covered(from, kNear);
+            to = covered(to, -kNear);
+        }
+        first = static_cast<uint32_t>(std::ceil(std::clamp(from, double(low), double(high))));
+        end = static_cast<uint32_t>(std::floor(std::clamp(to, double(low), double(high))));
         return first < end;
     };
     const double offsetX = context.xyoffset.ofx / 16.0, offsetY = context.xyoffset.ofy / 16.0;
@@ -1960,19 +1975,39 @@ struct SdlGpuBackend::Impl {
                 : targets->sampleCandidate(context.tex0.tbp0, context.tex0.psm, context.tex0.tbw);
             // Judged by the texels it samples: a texture's declared size often
             // reaches past the target into the next one, where DQ8 draws.
+            const auto pagesRead = [&](GsPageSet &pages) {
+                GsRegion taps;
+                if (!samplesFitSurface(batch, *candidate, &taps) || taps.empty())
+                    return false;
+                gsMarkPages(pages, candidate->base, candidate->bufferWidth, candidate->psm,
+                            taps.width(), taps.height(), taps.x0, taps.y0);
+                return true;
+            };
             const auto othersTouch = [&] {
                 if (!pendingDrawsTouchOthers(sourcePages, candidate))
                     return false;
-                GsRegion taps;
-                if (!samplesFitSurface(batch, *candidate, &taps) || taps.empty())
+                GsPageSet pages;
+                return !pagesRead(pages) || pendingDrawsTouchOthers(pages, candidate);
+            };
+            // Just as well by them: the small copy of the screen DQ8 makes in
+            // the corner of a buffer goes by the name of a whole screen.
+            GsPageSet stale;
+            const auto current = [&] {
+                if (candidate->currentIn(sourcePages))
                     return true;
                 GsPageSet pages;
-                gsMarkPages(pages, candidate->base, candidate->bufferWidth, candidate->psm,
-                            taps.width(), taps.height(), taps.x0, taps.y0);
-                return pendingDrawsTouchOthers(pages, candidate);
+                if (candidate == color || !candidate->cpuPatches.empty() || !candidate->pageWise() || !pagesRead(pages))
+                    return false;
+                stale = pages & candidate->stalePages & ~candidate->ownedPages;
+                return !targets->ownsAny(stale);
             };
-            const bool inOrder = candidate && candidate->currentIn(sourcePages) &&
-                                 !othersTouch();
+            const bool inOrder = candidate && current() && !othersTouch();
+            // Those nothing queued draws in can come from local memory now.
+            stale &= ~pendingPages;
+            if (inOrder && stale.any() && !targets->refresh(*candidate, error, &stale)) {
+                setError(std::move(error));
+                return;
+            }
             if (inOrder && candidate != color && samplesFitSurface(batch, *candidate)) {
                 sampled = candidate;
             } else if (inOrder && canSnapshotFeedback(batch, *candidate, feedbackPadding) &&
@@ -1983,10 +2018,15 @@ struct SdlGpuBackend::Impl {
                     return;
                 if (!gsIsIndexedPsm(context.tex0.psm)) {
                     sampled = targets->findSampleSource(context.tex0.tbp0, context.tex0.psm,
-                                                        context.tex0.tbw);
+                                                        context.tex0.tbw, sourcePages);
                 }
             }
             const bool directSample = sampled && sampled != color && samplesFitSurface(batch, *sampled);
+            // Only the pages of the texture are current so far.
+            if (sampled && !directSample && !sampled->needsUpload.empty() && !targets->refresh(*sampled, error)) {
+                setError(std::move(error));
+                return;
+            }
             // Current now, so the queue can take its snapshot as well.
             if (sampled && !directSample && sampled->cpuPatches.empty() && sampled->needsUpload.empty() &&
                 canSnapshotFeedback(batch, *sampled, feedbackPadding) &&
@@ -2209,7 +2249,7 @@ struct SdlGpuBackend::Impl {
         if (!alphaPass && !color->needsUpload.empty() && draw.source != color && draw.snapshotOf != color &&
             overwritesPixels(batch, *color, test)) {
             draw.overwrites = true;
-            draw.replaces(replacedRegion(batch));
+            draw.replaces(replacedRegion(batch, color->scale));
         }
 
         // Merge into the open batch when nothing about the state changed. The

@@ -425,7 +425,7 @@ GsSurface *GsTargetCache::sampleCandidate(uint32_t base, uint32_t psm, uint32_t 
 }
 
 GsSurface *GsTargetCache::findSampleSource(uint32_t base, uint32_t psm,
-                                           uint32_t bufferWidth) {
+                                           uint32_t bufferWidth, const GsPageSet &wanted) {
     for (const auto &candidate : m_surfaces) {
         GsSurface &surface = *candidate;
         if (!sampleCompatible(surface, base, psm, bufferWidth))
@@ -444,7 +444,7 @@ GsSurface *GsTargetCache::findSampleSource(uint32_t base, uint32_t psm,
                   surface.height % 32u == 0u))
                 continue;
             std::string refreshError;
-            if (!prepareColorView(surface, refreshError) || !refresh(surface, refreshError))
+            if (!prepareColorView(surface, refreshError) || !refresh(surface, refreshError, &wanted))
                 continue;
         }
         return &surface;
