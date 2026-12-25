@@ -35,3 +35,8 @@ export DQ8_GS_QUEUE_MB="${DQ8_GS_QUEUE_MB:-8}"
 export PS2X_CATCH_UP_FIELDS="${PS2X_CATCH_UP_FIELDS:-2}"
 # Memory for what goes up to the GPU, percent of the usual limit (112 MB).
 export DQ8_GFX_UPLOAD_LIMIT="${DQ8_GFX_UPLOAD_LIMIT:-40}"
+# Sound through PulseAudio or PipeWire: asked for 88 ms ahead instead of 25,
+# they wake up 47 times a second and not 188, a tenth of a core on the Smart
+# Pro. PipeWire works in blocks of the largest power of two within a quarter
+# of it: 85.4 ms is the least that gives 1024 samples.
+export PULSE_LATENCY_MSEC="${PULSE_LATENCY_MSEC:-88}"
