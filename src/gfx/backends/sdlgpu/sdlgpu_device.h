@@ -12,6 +12,9 @@
 
 #include <array>
 #include <cstdint>
+#include <thread>
+#include <atomic>
+#include <iosfwd>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -297,6 +300,7 @@ public:
     // Makes the pipelines earlier runs needed at this resolution
     // (DQ8_GFX_PIPELINE_DIR), so that none has to be made during the game.
     void prepareKnownPipelines(GsScale scale);
+    void preparePipelines(std::istream &list, GsScale scale);
 
     size_t pipelineCount() const { return m_pipelines.size() + (m_reinterpretPipeline ? 1u : 0u) + (m_displayPipeline ? 1u : 0u); }
     bool framebufferFetch() const { return m_framebufferFetch; }
@@ -320,7 +324,7 @@ private:
     uint64_t m_stagedBytes = 0u;
     uint64_t m_serial = 1u;
     uint64_t m_submissions = 0u;
-    UploadBuffers m_staging{4u * 1024u * 1024u, 32u * 1024u * 1024u, {}, 0u, 0u};
+    UploadBuffers m_staging{1u * 1024u * 1024u, 32u * 1024u * 1024u, {}, 0u, 0u};
     SDL_GPUTextureFormat m_depthFormat = SDL_GPU_TEXTUREFORMAT_D32_FLOAT;
     bool m_framebufferFetch = false;
     bool createIndex8(std::string &error);
@@ -361,6 +365,9 @@ private:
     std::unordered_map<GsPipelineKey, SDL_GPUGraphicsPipeline *, GsPipelineKeyHash> m_pipelines;
     void notePipeline(const GsPipelineKey &key);
     void savePipelineCache();
+    // Writes it: most of a second on a memory card, with the game going on.
+    std::jthread m_pipelineWriter;
+    std::atomic<bool> m_writingPipelines{false};
     std::string m_pipelineList;
     bool m_preparingPipelines = false;
     uint32_t m_framesToPipelineSave = 0u;

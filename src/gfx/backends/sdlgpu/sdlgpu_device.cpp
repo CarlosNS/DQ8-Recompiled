@@ -576,6 +576,10 @@ bool SdlGpuDevice::create(std::string &error) {
 }
 
 namespace {
+double millisecondsSince(std::chrono::steady_clock::time_point start) {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+}
+
 // The meaning of a variant's bits follows the shader, so a list written for
 // another one starts over.
 std::string pipelineListHeader() {
@@ -599,12 +603,31 @@ void SdlGpuDevice::prepareKnownPipelines(GsScale scale) {
         return;
     const size_t before = m_pipelines.size();
     const auto start = std::chrono::steady_clock::now();
-    std::ifstream list(m_pipelineList);
+    // First the list that came with the game, then what this copy has needed
+    // besides.
     std::string line;
-    if (!std::getline(list, line) || line != pipelineListHeader()) {
-        std::ofstream(m_pipelineList, std::ios::trunc) << pipelineListHeader() << '\n';
-        return;
+    const auto usable = [&line](std::istream &list) { return std::getline(list, line) && line == pipelineListHeader(); };
+    bool shipped = false;
+    if (const char *known = std::getenv("DQ8_GFX_KNOWN_PIPELINES")) {
+        std::ifstream list(known);
+        shipped = usable(list);
+        if (shipped)
+            preparePipelines(list, scale);
     }
+    std::ifstream list(m_pipelineList);
+    if (usable(list))
+        preparePipelines(list, scale);
+    else
+        std::ofstream(m_pipelineList, std::ios::trunc) << pipelineListHeader() << '\n';
+    if (m_pipelines.size() == before)
+        return;
+    savePipelineCache();
+    std::fprintf(stderr, "[gfx] %zu pipelines ready in %.0f ms%s\n", m_pipelines.size(), millisecondsSince(start),
+                 shipped ? "" : " (none came with the game)");
+}
+
+void SdlGpuDevice::preparePipelines(std::istream &list, GsScale scale) {
+    std::string line;
     m_preparingPipelines = true;
     while (std::getline(list, line)) {
         std::istringstream fields(line);
@@ -637,12 +660,6 @@ void SdlGpuDevice::prepareKnownPipelines(GsScale scale) {
             std::fprintf(stderr, "[gfx] pipeline from %s: %s\n", m_pipelineList.c_str(), error.c_str());
     }
     m_preparingPipelines = false;
-    if (m_pipelines.size() == before)
-        return;
-    savePipelineCache();
-    std::fprintf(stderr, "[gfx] %zu pipelines ready in %lld ms\n", m_pipelines.size(),
-                 static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(
-                     std::chrono::steady_clock::now() - start).count()));
 }
 
 void SdlGpuDevice::notePipeline(const GsPipelineKey &key) {
@@ -664,10 +681,20 @@ void SdlGpuDevice::keepPipelines() {
 }
 
 void SdlGpuDevice::savePipelineCache() {
-    m_framesToPipelineSave = 0u;
 #ifdef SDL_DQ8_GPU_EXTENSIONS
-    SDL_DQ8_SavePipelineCache(m_device);
+    if (m_writingPipelines.exchange(true)) {
+        m_framesToPipelineSave = 150u; // after the one before
+        return;
+    }
+    m_pipelineWriter = std::jthread([this] {
+        const auto start = std::chrono::steady_clock::now();
+        SDL_DQ8_SavePipelineCache(m_device);
+        if (!m_pipelineList.empty())
+            std::fprintf(stderr, "[gfx] pipelines written in %.1f ms\n", millisecondsSince(start));
+        m_writingPipelines = false;
+    });
 #endif
+    m_framesToPipelineSave = 0u;
 }
 
 void SdlGpuDevice::destroy() {
@@ -680,8 +707,13 @@ void SdlGpuDevice::destroy() {
     submitCommands();
     m_submitter.stop();
     m_work.releaseAll(m_device);
-    if (m_framesToPipelineSave != 0u)
+    if (m_pipelineWriter.joinable())
+        m_pipelineWriter.join();
+    if (m_framesToPipelineSave != 0u) {
         savePipelineCache();
+        if (m_pipelineWriter.joinable())
+            m_pipelineWriter.join();
+    }
     for (auto &[variant, shader] : m_variantShaders) {
         (void)variant;
         SDL_ReleaseGPUShader(m_device, shader);
@@ -1249,7 +1281,11 @@ SDL_GPUGraphicsPipeline *SdlGpuDevice::pipeline(const GsPipelineKey &key, std::s
     info.target_info.has_depth_stencil_target = key.hasDepth != 0u;
     info.target_info.depth_stencil_format = static_cast<SDL_GPUTextureFormat>(key.depthFormat);
 
+    const auto start = std::chrono::steady_clock::now();
     SDL_GPUGraphicsPipeline *pipeline = SDL_CreateGPUGraphicsPipeline(m_device, &info);
+    if (!m_pipelineList.empty() && !m_preparingPipelines)
+        std::fprintf(stderr, "[gfx] pipeline %zu made during the game in %.1f ms\n", m_pipelines.size() + 1u,
+                     millisecondsSince(start));
     if (!pipeline) {
         error = std::string("SDL_CreateGPUGraphicsPipeline: ") + SDL_GetError();
         return nullptr;

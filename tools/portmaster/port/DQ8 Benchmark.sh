@@ -195,6 +195,7 @@ SUMMARY=""
 # more than once to repeat a run; each gets its own folder.
 RUNINDEX=0
 EXTRANAMES=""
+if [ -f "$GAMEDIR/swap.sh" ]; then . "$GAMEDIR/swap.sh"; swap_on; fi
 for VARIANT in ${DQ8_BENCH_THREADS:-$DQ8_GS_THREADS}; do
   RUNINDEX=$((RUNINDEX + 1))
   THREADS="${VARIANT%%:*}"
@@ -347,7 +348,8 @@ skipped: no $STATES/$STATE.sav$NEEDS"
   fi
   # How long the CPU spent at each clock, before and after.
   cat /sys/devices/system/cpu/cpufreq/policy0/stats/time_in_state > "$RUN/clock-before.txt" 2>/dev/null
-  $BIN "$GAMEDIR/disc/SLES_539.74" --iso="$ISO" --cd-root="$GAMEDIR/disc" --mc-root="$WORK/mc0" --language=en $GSARG ${STATEARG:+--load-state="$STATEARG"} ${SAVEARG:+--save-state-at="$SAVEARG"} &
+  # DQ8_BENCH_PRELOAD: a library to look inside the game with.
+  env ${DQ8_BENCH_PRELOAD:+LD_PRELOAD="$DQ8_BENCH_PRELOAD"} $BIN "$GAMEDIR/disc/SLES_539.74" --iso="$ISO" --cd-root="$GAMEDIR/disc" --mc-root="$WORK/mc0" --language=en $GSARG ${STATEARG:+--load-state="$STATEARG"} ${SAVEARG:+--save-state-at="$SAVEARG"} &
   DQ8_PID=$!
   if [ -n "$DQ8_GFX_NATIVE_CAPTURE" ]; then
     ( while kill -0 "$DQ8_PID" 2>/dev/null; do sleep 8; touch "$DQ8_GFX_NATIVE_CAPTURE.trigger"; done ) &
@@ -359,11 +361,13 @@ skipped: no $STATES/$STATE.sav$NEEDS"
   echo 900 > "/proc/$DQ8_PID/oom_score_adj" 2>/dev/null
   (
     while kill -0 "$DQ8_PID" 2>/dev/null; do
-      AVAILABLE=$(awk '/^MemAvailable/ {print int($2 / 1024)}' /proc/meminfo)
+      # With a swap file (swap.sh), what is still free of it counts too.
+      SWAPPED=$(awk '/^SwapTotal/ {t = $2} /^SwapFree/ {print int((t - $2) / 1024)}' /proc/meminfo)
+      AVAILABLE=$(awk '/^(MemAvailable|SwapFree)/ {n += $2} END {print int(n / 1024)}' /proc/meminfo)
       RSS=$(awk '/^VmRSS/ {print int($2 / 1024)}' "/proc/$DQ8_PID/status" 2>/dev/null)
       # Then the clock, and how far each cooling measure of the system is on.
       echo "$(date +%T) available ${AVAILABLE} MB, game ${RSS} MB, $(cat /sys/class/thermal/thermal_zone0/temp 2>/dev/null)" \
-           "$(cat /sys/devices/system/cpu/cpufreq/policy0/scaling_cur_freq /sys/class/thermal/cooling_device*/cur_state 2>/dev/null | tr '\n' ' ')"
+           "$(cat /sys/devices/system/cpu/cpufreq/policy0/scaling_cur_freq /sys/class/thermal/cooling_device*/cur_state 2>/dev/null | tr '\n' ' ') swapped ${SWAPPED} MB"
       # DQ8_BENCH_SYNC=0: leave it to the system, to see what the card costs.
       [ "$OUT" != "$KEEP" ] || [ "${DQ8_BENCH_SYNC:-1}" = 0 ] || sync "$RUN/watch.txt" "$OUT/log.txt" 2>/dev/null || sync
       if [ "${AVAILABLE:-9999}" -lt "${DQ8_BENCH_MIN_MB:-120}" ]; then
@@ -373,6 +377,25 @@ skipped: no $STATES/$STATE.sav$NEEDS"
       sleep 1
     done
   ) > "$RUN/watch.txt" 2>&1 &
+  # Every 30 s, who holds the memory: the system's own count, the game's, by
+  # kind of mapping, its open files, and the graphics driver's where it tells
+  # (memory.txt).
+  (
+    while kill -0 "$DQ8_PID" 2>/dev/null; do
+      echo "== $(date +%T)"
+      grep -E '^(MemFree|MemAvailable|Buffers|Cached|AnonPages|Slab|SUnreclaim|SwapFree|CmaFree)' /proc/meminfo | tr -s ' \n' '  '; echo
+      grep -E '^(pswpin|pswpout|allocstall)' /proc/vmstat | tr '\n' ' '; echo
+      grep -E '^(VmSize|VmRSS|VmData|Threads)' "/proc/$DQ8_PID/status" 2>/dev/null | tr -s ' \t\n' '  '; echo
+      echo "open files: $(ls "/proc/$DQ8_PID/fd" 2>/dev/null | wc -l)"
+      awk '/^[0-9a-f]+-/ {name = $6 == "" ? "anonymous" : $6}
+           /^Rss:/ {rss[name] += $2; n[name]++}
+           END {for (k in rss) if (rss[k] > 500) print rss[k] " kB in " n[k] " " k}' "/proc/$DQ8_PID/smaps" 2>/dev/null | sort -rn | head -n 12
+      for f in /sys/kernel/debug/pvr/driver_stats /sys/kernel/debug/pvr/proc_stats/process_stats /proc/pvr/driver_stats /proc/pvr/proc_stats/process_stats; do
+        [ -r "$f" ] && echo "-- $f" && cat "$f"
+      done
+      sleep 30
+    done
+  ) > "$RUN/memory.txt" 2>&1 &
   # After 4 s and then every 30, per thread: CPU time, time spent waiting for
   # a CPU, and how often it slept by itself or was pushed off (sched.txt).
   (
@@ -418,4 +441,5 @@ if [ "$OUT" != "$KEEP" ]; then
 fi
 cp "$KEEP/resumen.txt" "$GAMEDIR/bench/resumen.txt"
 sync
+[ -n "$SWAP_FILE" ] && swap_off
 pm_finish

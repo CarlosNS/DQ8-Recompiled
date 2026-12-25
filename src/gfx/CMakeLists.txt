@@ -93,7 +93,7 @@ if(DQ8_GFX_SDL_TARGET)
         CreateGPUTransferBuffer ReleaseGPUTransferBuffer CreateGPUTexture ReleaseGPUTexture
         CreateGPUGraphicsPipeline UploadToGPUTexture DownloadFromGPUTexture CopyGPUTextureToTexture
         DrawGPUPrimitives DrawGPUIndexedPrimitives BlitGPUTexture WaitAndAcquireGPUSwapchainTexture
-        UploadToGPUBuffer CreateGPUBuffer)
+        UploadToGPUBuffer CreateGPUBuffer ReleaseGPUBuffer)
     foreach(call IN LISTS DQ8_GFX_TIMED_CALLS)
         target_link_options(dq8_gfx_sdlgpu INTERFACE "LINKER:--wrap=SDL_${call}")
     endforeach()
