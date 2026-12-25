@@ -194,6 +194,10 @@ void GsVram::settle(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x0, uint3
     m_held->land(m_data, m_size, psm, base, bw, x0, y0, x1, y1);
 }
 
+void GsVram::settleToRead(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1) {
+    m_held->landToRead(m_data, m_size, psm, base, bw, x0, y0, x1, y1);
+}
+
 void GsVram::settle(const GsPageSet &pages) {
     m_held->land(m_data, m_size, pages);
 }

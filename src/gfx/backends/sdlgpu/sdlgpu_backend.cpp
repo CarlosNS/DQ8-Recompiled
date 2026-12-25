@@ -1465,9 +1465,9 @@ struct SdlGpuBackend::Impl {
                 if (piece.owner)
                     continue;
                 wide.resize(piece.texels.width());
-                vram.settle(surface.psm, surface.base, surface.bufferWidth, scale.gsPixel(piece.texels.x0),
-                            scale.gsPixel(piece.texels.y0), scale.gsPixel(piece.texels.x1 - 1u) + 1u,
-                            scale.gsPixel(piece.texels.y1 - 1u) + 1u);
+                vram.settleToRead(surface.psm, surface.base, surface.bufferWidth, scale.gsPixel(piece.texels.x0),
+                                  scale.gsPixel(piece.texels.y0), scale.gsPixel(piece.texels.x1 - 1u) + 1u,
+                                  scale.gsPixel(piece.texels.y1 - 1u) + 1u);
                 for (uint32_t y = piece.texels.y0; y < piece.texels.y1; ++y) {
                     for (uint32_t x = piece.texels.x0; x < piece.texels.x1; ++x) {
                         uint32_t color = vram.read(surface.psm, surface.base, surface.bufferWidth,
@@ -5981,7 +5981,7 @@ SdlGpuStats SdlGpuBackend::stats() const {
     }
     const GsHeldWriteStats &uploads = m_impl->vram.held().stats();
     result.heldUploadBytes = uploads.heldBytes;
-    result.landedUploadBytes = uploads.landedBytes;
+    result.landedUploadBytes = uploads.landedBytes + uploads.partBytes;
     result.droppedUploadBytes = uploads.droppedBytes;
     result.pipelinesCreated = m_impl->device.pipelineCount();
     return result;

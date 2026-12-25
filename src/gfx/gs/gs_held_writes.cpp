@@ -3,6 +3,7 @@
 #include "runtime/gs/gs_upload.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 
 namespace dq8::gfx {
@@ -236,6 +237,132 @@ void GsHeldWrites::landAll(uint8_t *memory, uint32_t size) {
         landMarked(memory, size);
 }
 
+void GsHeldWrites::landToRead(uint8_t *memory, uint32_t size, uint32_t psm, uint32_t base, uint32_t bw,
+                              uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1) {
+    static const bool whole = std::getenv("DQ8_GFX_LAND_WHOLE") != nullptr; // the old way, to compare
+    if (whole || !gsBlockExtent(psm).valid()) {
+        land(memory, size, psm, base, bw, x0, y0, x1, y1);
+        return;
+    }
+    if (empty() || x0 >= x1 || y0 >= y1)
+        return;
+    GsPageSet pages;
+    gsMarkPages(pages, base, std::max<uint32_t>(bw, 1u), psm, x1 - x0, y1 - y0, x0, y0);
+    if (m_collecting && (pages & m_arrivingPages).any())
+        endCollecting(memory, size);
+    if ((pages & m_pages).none())
+        return;
+    // One newer write lies over each block, all of it unless it is a T8H one.
+    size_t parts = 0u;
+    uint32_t lastId = 0u;
+    Part *part = nullptr;
+    const std::vector<uint16_t> *blocks = nullptr;
+    eachBlock(psm, base, std::max<uint32_t>(bw, 1u), x0, y0, x1, y1, [&](uint32_t block) {
+        if (m_newest[block] != lastId) {
+            lastId = m_newest[block];
+            part = nullptr;
+            const Write *write = find(lastId);
+            if (!write)
+                return;
+            blocks = &footprint(write->command).blocks;
+            const auto known = std::find_if(m_parts.begin(), m_parts.begin() + parts,
+                                            [&](const Part &other) { return other.id == lastId; });
+            if (known != m_parts.begin() + parts) {
+                part = &*known;
+            } else {
+                if (parts == m_parts.size())
+                    m_parts.emplace_back();
+                part = &m_parts[parts++];
+                part->id = lastId;
+                part->places.clear();
+            }
+        }
+        if (!part)
+            return;
+        // Mostly the one after the last.
+        size_t place = part->places.empty() ? 0u : part->places.back() + 1u;
+        if (place >= blocks->size() || (*blocks)[place] != block)
+            place = size_t(std::find(blocks->begin(), blocks->end(), uint16_t(block)) - blocks->begin());
+        part->places.push_back(static_cast<uint32_t>(place));
+    });
+    if (parts == 0u)
+        return;
+    m_marked.assign(m_writes.size(), 0u);
+    bool any = false;
+    for (size_t i = 0u; i < parts; ++i) {
+        const Write &write = *find(m_parts[i].id);
+        // It needs what is under it.
+        if (write.command.bitbltbuf.dpsm == GS_PSM_T8H) {
+            m_marked[static_cast<size_t>(&write - m_writes.data())] = 1u;
+            any = true;
+        }
+    }
+    if (any)
+        landMarked(memory, size); // some of the others as well, if they are older
+    // In the order they were sent: a whole one goes over blocks of newer ones.
+    std::sort(m_parts.begin(), m_parts.begin() + parts, [](const Part &a, const Part &b) { return a.id < b.id; });
+    for (size_t i = 0u; i < parts; ++i) {
+        Write *const write = find(m_parts[i].id);
+        if (!write || write->inMemory)
+            continue;
+        write->readBlocks += static_cast<uint32_t>(m_parts[i].places.size());
+        if (write->readBlocks * 2u <= write->blocks) {
+            landPart(memory, size, *write, m_parts[i].places);
+            continue;
+        }
+        landWrite(memory, size, write->command, write->payload);
+        changed(write->pages);
+        write->inMemory = true;
+        write->readBlocks = 0u;
+    }
+}
+
+void GsHeldWrites::changed(const GsPageSet &pages) {
+    for (Write &write : m_writes)
+        if (write.inMemory && (write.pages & pages).any())
+            write.inMemory = false;
+}
+
+// Older writes that wait for these blocks may land on top one day: the newest
+// over them is still `write`, so whoever reads them then has it land again.
+void GsHeldWrites::landPart(uint8_t *memory, uint32_t size, const Write &write, std::vector<uint32_t> &places) {
+    const GSTransferCommand &command = write.command;
+    const uint32_t psm = command.bitbltbuf.dpsm, width = command.trxreg.rrw;
+    const GsPageExtent block = gsBlockExtent(psm);
+    const uint32_t across = (width + block.width - 1u) / block.width;
+    const size_t pitch = size_t(width) * gsBitsPerPixel(psm) / 8u;
+    std::sort(places.begin(), places.end());
+    // Blocks side by side go together.
+    for (size_t first = 0u, next = 0u; first < places.size(); first = next) {
+        next = first + 1u;
+        while (next < places.size() && places[next] <= places[next - 1u] + 1u && places[next] / across == places[first] / across)
+            ++next;
+        GSTransferCommand piece = command;
+        const uint32_t x = places[first] % across * block.width, y = places[first] / across * block.height;
+        piece.trxpos.dsax = static_cast<decltype(piece.trxpos.dsax)>(x);
+        piece.trxpos.dsay = static_cast<decltype(piece.trxpos.dsay)>(y);
+        const uint32_t wide = (places[next - 1u] - places[first] + 1u) * block.width;
+        piece.trxreg.rrw = static_cast<decltype(piece.trxreg.rrw)>(wide);
+        piece.trxreg.rrh = static_cast<decltype(piece.trxreg.rrh)>(block.height);
+        const size_t bytes = size_t(wide) * gsBitsPerPixel(psm) / 8u;
+        const uint8_t *from = write.payload.data() + y * pitch + size_t(x) * gsBitsPerPixel(psm) / 8u;
+        if (bytes != pitch) {
+            m_partBytes.resize(bytes * block.height);
+            for (uint32_t row = 0u; row < block.height; ++row)
+                std::memcpy(m_partBytes.data() + row * bytes, from + row * pitch, bytes);
+            from = m_partBytes.data();
+        }
+        GSTransferSnapshot state{};
+        state.direction = 0u;
+        state.x = x;
+        state.y = y;
+        state.totalPixels = wide * block.height;
+        gsUploadToMemory(memory, size, piece, state, from, static_cast<uint32_t>(bytes * block.height));
+        ++m_stats.parts;
+        m_stats.partBytes += bytes * block.height;
+    }
+}
+
 void GsHeldWrites::landMarked(uint8_t *memory, uint32_t size) {
     // What lies under one of them has to be there first, or it would later
     // land on top.
@@ -250,7 +377,10 @@ void GsHeldWrites::landMarked(uint8_t *memory, uint32_t size) {
         Write &write = m_writes[i];
         if (m_marked[i] == 0u || write.gone())
             continue;
-        landWrite(memory, size, write.command, write.payload);
+        if (!write.inMemory) {
+            landWrite(memory, size, write.command, write.payload);
+            changed(write.pages);
+        }
         remove(write);
     }
     compact();
@@ -334,6 +464,7 @@ bool GsHeldWrites::copy(const GSTransferCommand &command) {
     const size_t bytes = blt.dpsm == GS_PSM_CT32 ? 4u : 1u;
     const size_t fromPitch = from->command.trxreg.rrw * bytes, toPitch = to->command.trxreg.rrw * bytes;
     uint8_t *const texels = to->payload.own().data();
+    to->inMemory = false;
     for (uint32_t y = 0u; y < height; ++y)
         std::memcpy(texels + (dy + y) * toPitch + dx * bytes,
                     from->payload.data() + (sy + y) * fromPitch + sx * bytes, width * bytes);

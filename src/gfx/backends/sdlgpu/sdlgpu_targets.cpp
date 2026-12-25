@@ -1029,7 +1029,7 @@ bool GsTargetCache::refresh(GsSurface &surface, std::string &error, const GsPage
         return true;
     }
 
-    m_vram.settle(surface.psm, surface.base, surface.bufferWidth, region.x0, region.y0, region.x1, region.y1);
+    m_vram.settleToRead(surface.psm, surface.base, surface.bufferWidth, region.x0, region.y0, region.x1, region.y1);
     const uint32_t regionWidth = region.width();
     const uint32_t regionHeight = region.height();
     m_staging.resize(static_cast<size_t>(regionWidth) * regionHeight * 4u);
@@ -1416,7 +1416,7 @@ bool GsTargetCache::applyCpuPatches(GsSurface &surface, std::string &error) {
     std::vector<uint32_t> row, wide;
     for (const auto &region : surface.cpuPatches) {
         const uint32_t width = region.width();
-        m_vram.settle(GS_PSM_CT32, surface.base, surface.bufferWidth, region.x0, region.y0, region.x1, region.y1);
+        m_vram.settleToRead(GS_PSM_CT32, surface.base, surface.bufferWidth, region.x0, region.y0, region.x1, region.y1);
         if (scale.native() && surface.psm == GS_PSM_CT32) {
             for (uint32_t y = region.y0; y < region.y1; ++y)
                 GSMem::ReadRowCT32(m_vram.data(), surface.base, surface.bufferWidth, region.x0, y, width,

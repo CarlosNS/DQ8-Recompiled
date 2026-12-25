@@ -519,9 +519,17 @@ bool heldWritesCase() {
             }
         }
         const uint32_t x = pick(width), y = pick(height);
-        waitingVram.settle(psm, base, bw, x, y, width, height);
-        for (uint32_t row = y; row < height; ++row) {
-            for (uint32_t column = x; column < width; ++column) {
+        // Who only reads leaves the most waiting: often a corner is all it wants.
+        uint32_t right = width, bottom = height;
+        if (pick(4u) != 0u) {
+            if (pick(2u) == 0u)
+                right = x + 1u + pick(width - x), bottom = y + 1u + pick(height - y);
+            waitingVram.settleToRead(psm, base, bw, x, y, right, bottom);
+        } else {
+            waitingVram.settle(psm, base, bw, x, y, width, height);
+        }
+        for (uint32_t row = y; row < bottom; ++row) {
+            for (uint32_t column = x; column < right; ++column) {
                 if (directVram.read(psm, base, bw, column, row) == waitingVram.read(psm, base, bw, column, row))
                     continue;
                 std::fprintf(stderr, "FAIL: settled rectangle, step %u, psm %02x\n", step, psm);
@@ -530,7 +538,7 @@ bool heldWritesCase() {
         }
     }
     const GsHeldWriteStats &stats = waitingVram.held().stats();
-    if (stats.dropped == 0u || stats.landed == 0u || stats.copies == 0u ||
+    if (stats.dropped == 0u || stats.landed == 0u || stats.parts == 0u || stats.copies == 0u ||
         stats.readDirectly == 0u || !heldT4) {
         std::fprintf(stderr, "FAIL: the held writes were not exercised: dropped %llu, landed %llu, copies %llu, read %llu\n",
                      static_cast<unsigned long long>(stats.dropped), static_cast<unsigned long long>(stats.landed),
@@ -540,6 +548,88 @@ bool heldWritesCase() {
     waitingVram.settleAll();
     if (direct != waiting) {
         std::fprintf(stderr, "FAIL: local memory differs once everything has landed\n");
+        return false;
+    }
+    return true;
+}
+
+// The same in a few places, read far more often than they are written: what a
+// reader finds in local memory may be there already, or an older write may have
+// gone over it since.
+bool heldReadsCase() {
+    using namespace dq8::gfx;
+    std::mt19937 random(11u);
+    const auto pick = [&random](uint32_t count) { return static_cast<uint32_t>(random() % count); };
+    std::vector<uint8_t> direct = seedVram(4u), waiting = direct;
+    GsVram directVram, waitingVram;
+    directVram.attach(direct.data(), kVramBytes);
+    waitingVram.attach(waiting.data(), kVramBytes);
+    GsTransferEngine directEngine(directVram), waitingEngine(waitingVram);
+    waitingEngine.allowHolding(true);
+    constexpr uint32_t kPsms[] = {GS_PSM_CT32, GS_PSM_CT32, GS_PSM_T8, GS_PSM_T4, GS_PSM_T8H};
+    const auto send = [&](const GSTransferCommand &command) {
+        const uint32_t bits = gsBitsPerPixel(command.bitbltbuf.dpsm);
+        std::vector<uint8_t> payload(size_t(command.trxreg.rrw) * command.trxreg.rrh * bits / 8u);
+        for (uint8_t &byte : payload)
+            byte = static_cast<uint8_t>(random());
+        for (GsTransferEngine *engine : {&directEngine, &waitingEngine}) {
+            engine->begin(command);
+            engine->upload(payload.data(), static_cast<uint32_t>(payload.size()));
+        }
+    };
+    uint32_t step = 0u;
+    const auto sameToReader = [&](uint32_t psm, uint32_t base, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1) {
+        waitingVram.settleToRead(psm, base, 2u, x0, y0, x1, y1);
+        for (uint32_t y = y0; y < y1; ++y) {
+            for (uint32_t x = x0; x < x1; ++x) {
+                if (directVram.read(psm, base, 2u, x, y) == waitingVram.read(psm, base, 2u, x, y))
+                    continue;
+                std::fprintf(stderr, "FAIL: a reader finds something else, step %u, psm %02x\n", step, psm);
+                return false;
+            }
+        }
+        return true;
+    };
+    for (; step < 8000u; ++step) {
+        const uint32_t psm = kPsms[pick(std::size(kPsms))], base = pick(4u) * 32u, bw = 2u;
+        const uint32_t width = 64u << pick(2u), height = 32u << pick(3u);
+        const uint32_t action = pick(10u);
+        if (action < 3u) {
+            send(makeTransfer(0u, base, bw, static_cast<uint8_t>(psm), 0u, 0u, width, height));
+            continue;
+        }
+        if (action == 3u) {
+            GSTransferCommand copy = makeTransfer(2u, base, bw, pick(2u) == 0u ? GS_PSM_CT32 : GS_PSM_T8H, pick(16u),
+                                                  pick(16u), 1u + pick(40u), 1u + pick(16u));
+            copy.bitbltbuf.sbp = static_cast<uint16_t>(pick(4u) * 32u);
+            copy.bitbltbuf.sbw = static_cast<uint8_t>(bw);
+            copy.bitbltbuf.spsm = copy.bitbltbuf.dpsm;
+            // Often between two textures that wait whole, and the one it changes
+            // has just been read and is again.
+            const uint32_t copied = copy.bitbltbuf.dpsm;
+            const bool read = pick(2u) == 0u;
+            if (read && copy.bitbltbuf.sbp != base) {
+                for (const uint32_t place : {uint32_t(copy.bitbltbuf.sbp), base})
+                    send(makeTransfer(0u, place, 2u, static_cast<uint8_t>(copied), 0u, 0u, 64u, 32u));
+                copy.trxpos.ssax = copy.trxpos.ssay = 0u;
+            }
+            if (read && !sameToReader(copied, base, 0u, 0u, 64u, 32u))
+                return false;
+            directEngine.begin(copy);
+            waitingEngine.begin(copy);
+            if (read && !sameToReader(copied, base, 0u, 0u, 64u, 32u))
+                return false;
+            continue;
+        }
+        const uint32_t x = pick(2u) * pick(width), y = pick(2u) * pick(height);
+        const uint32_t right = pick(2u) == 0u ? width : x + 1u + pick(width - x);
+        const uint32_t bottom = pick(2u) == 0u ? height : y + 1u + pick(height - y);
+        if (!sameToReader(psm, base, x, y, right, bottom))
+            return false;
+    }
+    waitingVram.settleAll();
+    if (direct != waiting) {
+        std::fprintf(stderr, "FAIL: local memory differs after the readers, once everything has landed\n");
         return false;
     }
     return true;
@@ -748,7 +838,7 @@ bool rasterThreadsCase() {
 int main() {
     if (!hostToLocalCase() || !hostToLocalChunkedCase() || !hostToLocalOddWidthCase() || !payloadCarryCase() ||
         !ct24CarryCase() || !localToLocalCase() || !localToHostCase() ||
-        !heldWritesCase() || !rowReadsCase() || !pageMarkingCase() || !offsetPageMarkingCase() || !rasterThreadsCase())
+        !heldWritesCase() || !heldReadsCase() || !rowReadsCase() || !pageMarkingCase() || !offsetPageMarkingCase() || !rasterThreadsCase())
         return 1;
     std::printf("PASS: GS transfer engine matches the CPU oracle\n");
     return 0;

@@ -107,6 +107,8 @@ public:
 
     // Puts the held writes under a rectangle, or some pages, into memory.
     void settle(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1);
+    // The same for somebody who changes none of them.
+    void settleToRead(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1);
     void settle(const GsPageSet &pages);
     void settleAll();
     GsHeldWrites &held() { return *m_held; }

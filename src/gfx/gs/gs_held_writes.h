@@ -28,6 +28,7 @@ namespace dq8::gfx {
 struct GsHeldWriteStats {
     uint64_t held = 0u, heldBytes = 0u;
     uint64_t landed = 0u, landedBytes = 0u;
+    uint64_t parts = 0u, partBytes = 0u; // of writes that go on waiting
     uint64_t dropped = 0u, droppedBytes = 0u;
     uint64_t readDirectly = 0u;
     uint64_t copies = 0u;
@@ -62,6 +63,11 @@ public:
               uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1);
     void land(uint8_t *memory, uint32_t size, const GsPageSet &pages);
     void landAll(uint8_t *memory, uint32_t size);
+    // For somebody who only reads the rectangle: of a write it needs little of,
+    // just those blocks are put there. The write goes on waiting, most likely
+    // to be dropped, and so do those under it.
+    void landToRead(uint8_t *memory, uint32_t size, uint32_t psm, uint32_t base, uint32_t bw,
+                    uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1);
     void clear();
 
     // The rows of a texture that waits here, whole and as it was sent, or null.
@@ -99,6 +105,8 @@ private:
         Payload payload;
         GsPageSet pages;
         uint32_t blocks = 0u, owned = 0u; // of its own blocks, those with nothing newer over all of them
+        uint32_t readBlocks = 0u;         // put into memory for readers, again and again
+        bool inMemory = false;            // all of it is there, though it waits: older ones may yet land on top
         bool highByteCovered = false;     // a newer T8H write lies over part of it
 
         // Dropped or landed. Its place in the list goes later, with others: a
@@ -119,6 +127,8 @@ private:
     void landWrite(uint8_t *memory, uint32_t size, const GSTransferCommand &command,
                    const Payload &payload);
     void landMarked(uint8_t *memory, uint32_t size);
+    void changed(const GsPageSet &pages); // in memory, by one of the writes
+    void landPart(uint8_t *memory, uint32_t size, const Write &write, std::vector<uint32_t> &places);
     Write *find(uint32_t id);
     // The write that holds all of a rectangle, with nothing newer over it.
     Write *holding(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x1, uint32_t y1);
@@ -130,6 +140,13 @@ private:
     std::vector<Write> m_writes; // oldest first
     size_t m_gone = 0u;
     std::vector<uint8_t> m_marked; // one per write
+    // What landToRead() needs of each write: places in its footprint.
+    struct Part {
+        uint32_t id;
+        std::vector<uint32_t> places;
+    };
+    std::vector<Part> m_parts;
+    std::vector<uint8_t> m_partBytes;
     GsPageSet m_pages;             // of all of them
     std::array<uint16_t, kGsPageCount> m_pageWrites{}; // how many lie on each
     bool m_collecting = false;

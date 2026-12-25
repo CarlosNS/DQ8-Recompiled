@@ -650,7 +650,7 @@ void GsTextureCache::settleClut(const GsTextureKey &key) const {
         return;
     const uint32_t x = (key.texclut >> 8u) & 0xffu, y = (key.texclut >> 16u) & 0xffffu;
     const uint32_t rows = key.cpsm == GS_PSM_CT16 || key.cpsm == GS_PSM_CT16S ? 32u : 16u;
-    m_vram.settle(key.cpsm, key.cbp, std::max<uint32_t>(key.texclut & 0xffu, 1u), x, y, x + 16u, y + rows);
+    m_vram.settleToRead(key.cpsm, key.cbp, std::max<uint32_t>(key.texclut & 0xffu, 1u), x, y, x + 16u, y + rows);
 }
 
 // The palette as final RGBA, looked up once per texel.
@@ -713,7 +713,7 @@ uint64_t GsTextureCache::readTexels(const GsTextureKey &key, const GsRegion &reg
             }
             return partOf(key, hashBytes(hashShape(key.width, key.rows, key.psm), m_raw.data(), m_raw.size()));
         }
-        m_vram.settle(psm, key.tbp0, key.tbw, region.x0, region.y0, region.x1, region.y1);
+        m_vram.settleToRead(psm, key.tbp0, key.tbw, region.x0, region.y0, region.x1, region.y1);
     }
     for (uint32_t y = region.y0; y < region.y1; ++y) {
         switch (psm) {
@@ -771,7 +771,7 @@ std::optional<uint64_t> GsTextureCache::nameBlocks(const GsTextureKey &key) {
         // One that waits whole, in its texels' order, is read as it is.
         if (uploadedTexelBits(psm) != 0u && m_vram.held().texture(psm, key.tbp0, key.tbw, key.width, key.rows))
             return std::nullopt;
-        m_vram.settle(psm, key.tbp0, key.tbw, 0u, 0u, key.width, key.rows);
+        m_vram.settleToRead(psm, key.tbp0, key.tbw, 0u, 0u, key.width, key.rows);
     }
     constexpr uint32_t kBlockBytes = 256u;
     uint64_t hash = hashShape(key.width, key.rows, key.psm) ^ kHashB;

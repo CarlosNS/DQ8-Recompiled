@@ -58,8 +58,8 @@ GsPageSet GsTransferEngine::sourcePages() const {
 
 void GsTransferEngine::settleSource() {
     const uint32_t x = m_command.trxpos.ssax, y = m_command.trxpos.ssay;
-    m_vram.settle(m_command.bitbltbuf.spsm, m_command.bitbltbuf.sbp, m_command.bitbltbuf.sbw, x, y,
-                  x + m_command.trxreg.rrw, y + m_command.trxreg.rrh);
+    m_vram.settleToRead(m_command.bitbltbuf.spsm, m_command.bitbltbuf.sbp, m_command.bitbltbuf.sbw, x, y,
+                        x + m_command.trxreg.rrw, y + m_command.trxreg.rrh);
 }
 
 void GsTransferEngine::settleDestination() {
@@ -108,8 +108,10 @@ void GsTransferEngine::performLocalToLocal() {
             m_invalidate(destinationPages());
         return;
     }
-    settleSource();
+    // The source last: what lands for good may bring older writes along, over
+    // blocks that were only put there to be read.
     settleDestination();
+    settleSource();
 
     const uint32_t sbw = std::max<uint32_t>(m_command.bitbltbuf.sbw, 1u);
     const uint32_t dbw = std::max<uint32_t>(m_command.bitbltbuf.dbw, 1u);
