@@ -28,6 +28,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <numeric>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -3050,12 +3051,25 @@ struct SdlGpuBackend::Impl {
         return false;
     }
 
+    // Whether a target that holds these regions has room for one more. Not too
+    // near: a pixel of a reduced target is several of the GS's, and a copy that
+    // filters looks at the next one.
+    static bool fitsBeside(const std::vector<GsRegion> &held, const GsRegion &region) {
+        constexpr uint32_t kApart = 8u;
+        static const bool alone = std::getenv("DQ8_GFX_OWN_LAYERS") != nullptr; // the old way, to compare
+        return std::all_of(held.begin(), held.end(), [&](const GsRegion &other) {
+            return !alone && (region.x0 >= other.x1 + kApart || other.x0 >= region.x1 + kApart ||
+                              region.y0 >= other.y1 + kApart || other.y0 >= region.y1 + kApart);
+        });
+    }
+
     // Fewer passes through several targets at once. DQ8 draws each character
     // into one layer, copies it onto the picture and wipes the layer for the
     // next one: two passes each, eleven times over in the forest. The
     // characters test each other's depth but read nothing of the picture, so
-    // they are drawn first, three to a pass, each into the layer as ever and
-    // also into a target of its own; then all the copies, each from its own.
+    // they are drawn first, each into the layer as ever and also into one of
+    // three targets of the pass, which those share that spare each other's copy;
+    // then all the copies, each from its own.
     // The other case is a row of small targets drawn one after another.
     // DQ8_GFX_ONE_TARGET=1: none of this.
     bool gatherLayers() {
@@ -3094,19 +3108,25 @@ struct SdlGpuBackend::Impl {
             if (at + 3u < passes.size() && passes[at + 1u].color != first.color) {
                 GsSurface *const layer = first.color, *const picture = passes[at + 1u].color;
                 const GsSurface *depth = nullptr;
+                // Where the copies so far test the depth, or change it: the
+                // characters drawn before them must do neither.
+                std::vector<GsRegion> depthOfCopies;
                 for (size_t i = at; i + 1u < passes.size(); i += 2u) {
                     const PassPlan &draws = passes[i], &copies = passes[i + 1u];
                     if (draws.color != layer || copies.color != picture || !plain(draws) || !plain(copies) ||
                         reads(draws, layer) || reads(draws, picture) || reads(copies, picture) || !reads(copies, layer) ||
-                        (draws.depth && depth && draws.depth != depth))
+                        (draws.depth && depth && draws.depth != depth) || !fitsBeside(depthOfCopies, draws.area))
                         break;
                     if (draws.depth)
                         depth = draws.depth;
                     ++pairs;
-                    // The next characters may change the depth this tests, or
-                    // the copy reads more of the layer than was drawn anew.
+                    for (size_t b = copies.first; b < copies.end; ++b)
+                        if (batches[b].depth && batches[b].vertexCount != 0u)
+                            depthOfCopies.push_back(batches[b].written);
+                    // The copy reads more of the layer than was drawn anew, or
+                    // tests other depths than the characters.
                     const GsRegion wiped = wipedFirst(draws);
-                    if (copies.depth || !std::all_of(batches.begin() + copies.first, batches.begin() + copies.end,
+                    if ((copies.depth && copies.depth != depth) || !std::all_of(batches.begin() + copies.first, batches.begin() + copies.end,
                                                      [&](const DrawBatch &batch) {
                                                          return batch.source != layer || wiped.contains(batch.sourceReads);
                                                      }))
@@ -3115,26 +3135,55 @@ struct SdlGpuBackend::Impl {
             }
             if (pairs >= 2u) {
                 std::vector<SDL_GPUTexture *> own(pairs);
-                // The last one can be read where it was drawn.
-                for (size_t i = 0u; i + 1u < pairs; i += kOthers) {
+                // What the copies read, and whether nothing goes over it later
+                // on: then it can be read where it was drawn, as that of the
+                // last one always can.
+                std::vector<GsRegion> read(pairs), later;
+                std::vector<bool> stays(pairs);
+                for (size_t pair = pairs; pair-- > 0u;) {
+                    const PassPlan &copies = passes[at + 2u * pair + 1u];
+                    for (size_t b = copies.first; b < copies.end; ++b)
+                        if (batches[b].source == first.color)
+                            read[pair].merge(batches[b].sourceReads);
+                    stays[pair] = fitsBeside(later, read[pair]);
+                    later.push_back(passes[at + 2u * pair].area);
+                }
+                std::vector<size_t> left(pairs), next;
+                std::iota(left.begin(), left.end(), size_t{0u});
+                while (!left.empty()) {
                     PassPlan plan{ordered.size(), 0u, first.color, nullptr, {}};
-                    plan.keepsOthers = false;
-                    for (size_t k = 0u; k < kOthers; ++k) {
-                        plan.others[k] = spareTarget(first.color->scale.size(first.color->width),
-                                                     first.color->scale.size(first.color->height));
-                        if (!plan.others[k])
+                    for (SDL_GPUTexture *&other : plan.others) {
+                        other = spareTarget(first.color->scale.size(first.color->width),
+                                            first.color->scale.size(first.color->height));
+                        if (!other)
                             return setError(std::string("SDL_CreateGPUTexture(layer): ") + SDL_GetError());
-                        if (i + k + 1u < pairs)
-                            own[i + k] = plan.others[k];
                     }
-                    const size_t end = i + kOthers + 1u >= pairs ? pairs : i + kOthers;
-                    for (size_t pair = i; pair < end; ++pair) {
+                    // What will be read of each of the pass's own targets. DQ8
+                    // wipes far more than it copies, and every character finds
+                    // its part wiped: another may go over all but those.
+                    std::array<std::vector<GsRegion>, kOthers> held;
+                    // Those of a later pass, which nobody they touch overtakes.
+                    std::vector<GsRegion> waiting;
+                    next.clear();
+                    for (const size_t pair : left) {
                         const PassPlan &draws = passes[at + 2u * pair];
+                        size_t target = 0u;
+                        while (!stays[pair] && target < kOthers && !fitsBeside(held[target], draws.area))
+                            ++target;
+                        if (target == kOthers || !fitsBeside(waiting, draws.area)) {
+                            waiting.push_back(draws.area);
+                            next.push_back(pair);
+                            continue;
+                        }
+                        if (!stays[pair]) {
+                            held[target].push_back(read[pair]);
+                            own[pair] = plan.others[target];
+                        }
                         const size_t from = ordered.size();
                         take(draws);
                         for (size_t k = from; k < ordered.size(); ++k) {
                             ordered[k].pipeline.manyTargets = 1u;
-                            ordered[k].pipeline.secondTarget = own[pair] ? uint8_t(pair - i + 1u) : uint8_t(0u);
+                            ordered[k].pipeline.secondTarget = own[pair] ? uint8_t(target + 1u) : uint8_t(0u);
                         }
                         if (draws.depth)
                             plan.depth = draws.depth;
@@ -3142,6 +3191,7 @@ struct SdlGpuBackend::Impl {
                     }
                     plan.end = ordered.size();
                     plans.push_back(plan);
+                    left.swap(next);
                 }
                 PassPlan plan{ordered.size(), 0u, passes[at + 1u].color, nullptr, {}};
                 for (size_t pair = 0u; pair < pairs; ++pair) {

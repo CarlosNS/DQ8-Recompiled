@@ -2266,6 +2266,87 @@ bool layerCopiesCase(Harness &harness) {
     return true;
 }
 
+// The same with characters here and there: some apart, which may share a
+// target, some over others, wiping more than they copy, and some with a part
+// drawn straight onto the picture that tests the depth of all.
+bool scatteredLayersCase(Harness &harness) {
+    constexpr uint32_t kLayerPage = kFramePage + 32u;
+    uint32_t random = 0x2545f491u;
+    const auto below = [&random](uint32_t limit) {
+        random ^= random << 13u;
+        random ^= random >> 17u;
+        random ^= random << 5u;
+        return random % limit;
+    };
+    uint64_t passes = 0u, characters = 0u;
+    for (uint32_t scene = 0u; scene < 60u; ++scene) {
+        const uint32_t percent = scene % 3u == 0u ? 50u : 100u;
+        harness.gpu->setResolutionPercent(percent);
+        harness.begin();
+        auto layer = baseState();
+        layer.context.frame.fbp = kLayerPage;
+        auto body = layer;
+        body.context.test = kDepthGEqual;
+        body.context.zbuf.zmask = false;
+        auto direct = baseState();
+        direct.context.test = kDepthGEqual;
+        direct.context.zbuf.zmask = false;
+        auto copy = samplingState(kLayerPage);
+        copy.linearFilter = false;
+        copy.context.tex0.tfx = 1u;
+        copy.context.test = kDepthAlways | 1u | (6u << 1u); // alpha above zero
+        harness.submit(spriteBatch(baseState(), 0.0f, 0.0f, 128.0f, 64.0f, rgba(10u, 20u, 30u, 0x80u)));
+        harness.submit(spriteBatch(layer, 0.0f, 0.0f, 128.0f, 64.0f, rgba(1u, 2u, 3u, 4u)));
+        harness.gpu->Flush();
+        const uint64_t before = harness.gpu->stats().renderPasses;
+        const uint32_t count = 2u + below(14u);
+        for (uint32_t i = 0u; i < count; ++i) {
+            const float width = float(8u + 4u * below(8u)), height = float(8u + 4u * below(6u));
+            const float x = float(4u * below(uint32_t(128.0f - width) / 4u + 1u));
+            const float y = float(4u * below(uint32_t(64.0f - height) / 4u + 1u));
+            const uint32_t colour = rgba(uint8_t(below(256u)), uint8_t(below(256u)), uint8_t(below(256u)), 0x80u);
+            harness.submit(spriteBatch(layer, x, y, x + width, y + height, 0u));
+            harness.submit(spriteBatch(body, x + 2.0f, y + 2.0f, x + width - 2.0f, y + height - 2.0f, colour, 1u + below(20u)));
+            const float border = below(2u) != 0u ? 0.0f : 2.0f;
+            auto batch = spriteBatch(copy, x + border, y + border, x + width - border, y + height - border,
+                                     rgba(0x80u, 0x80u, 0x80u, 0x80u));
+            batch.vertices[0].u = uint16_t((x + border) * 16.0f + 8.0f);
+            batch.vertices[0].v = uint16_t((y + border) * 16.0f + 8.0f);
+            batch.vertices[1].u = uint16_t((x + width - border) * 16.0f + 8.0f);
+            batch.vertices[1].v = uint16_t((y + height - border) * 16.0f + 8.0f);
+            harness.submit(batch);
+            if (below(4u) == 0u)
+                harness.submit(spriteBatch(direct, x, y, x + 8.0f, y + 8.0f, ~colour | 0x80000000u, 1u + below(20u)));
+        }
+        harness.gpu->Flush();
+        passes += harness.gpu->stats().renderPasses - before;
+        characters += count;
+        harness.finish();
+        if (reportBackendError(harness, "scattered layers"))
+            return false;
+        for (uint32_t page : {kFramePage, kLayerPage}) {
+            for (uint32_t y = 0u; y < kSurfaceHeight; ++y) {
+                for (uint32_t x = 0u; x < kSurfaceWidth; ++x) {
+                    const uint32_t got = harness.reader.read(GS_PSM_CT32, page << 5u, kFrameWidthBlocks, x, y);
+                    const uint32_t want = harness.cpuReader.read(GS_PSM_CT32, page << 5u, kFrameWidthBlocks, x, y);
+                    if (got != want) {
+                        std::fprintf(stderr, "FAIL: scattered layers: scene %u scale=%u%% page %u (%u,%u) got %08x want %08x\n",
+                                     scene, percent, page, x, y, got, want);
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    harness.gpu->setResolutionPercent(100u);
+    if (gathersPasses() && passes * 2u > characters) {
+        std::fprintf(stderr, "FAIL: scattered layers: %llu passes for %llu characters\n",
+                     static_cast<unsigned long long>(passes), static_cast<unsigned long long>(characters));
+        return false;
+    }
+    return true;
+}
+
 // Small targets drawn one after another share a pass; each keeps its own.
 bool targetRowCase(Harness &harness) {
     harness.begin();
@@ -2594,6 +2675,7 @@ int main(int argc, char **argv) {
         {"opaqueSpriteRefreshCase", [&] { return opaqueSpriteRefreshCase(harness); }},
         {"blurLayersCase", [&] { return blurLayersCase(harness); }},
         {"layerCopiesCase", [&] { return layerCopiesCase(harness); }},
+        {"scatteredLayersCase", [&] { return scatteredLayersCase(harness); }},
         {"targetRowCase", [&] { return targetRowCase(harness); }},
         {"sharp2dCase", [&] { return sharp2dCase(harness); }},
         {"cornerCopyCase", [&] { return cornerCopyCase(harness); }},
