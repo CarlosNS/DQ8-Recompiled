@@ -196,8 +196,8 @@ struct DrawBatch {
                            replacedLast.height(), replacedLast.x0, replacedLast.y0);
     }
 
-    uint32_t firstVertex = 0u;
-    uint32_t vertexCount = 0u;
+    uint32_t firstIndex = 0u; // into `indices`
+    uint32_t indexCount = 0u;
     // A live target sampled directly. Its texture is bound when the batch is
     // flushed, after any queued draws into it.
     GsSurface *source = nullptr;
@@ -676,9 +676,21 @@ struct SdlGpuBackend::Impl {
     std::unique_ptr<GsTargetCache> targets;
     std::unique_ptr<GsTextureCache> textures;
 
+    // Each vertex once, however many triangles share it: nearly all of the 3D
+    // comes in strips, and what is written here is copied once more on its way.
     GsGpuVertices vertices;
+    GsGpuIndices indices; // three for each triangle
+
+    // A batch's vertices in the order they are drawn, from one of them on.
+    struct Corners {
+        const GsGpuVertex *vertices;
+        const uint32_t *indices;
+        const GsGpuVertex &operator[](uint32_t corner) const { return vertices[indices[corner]]; }
+        Corners from(uint32_t index) const { return {vertices, indices + index}; }
+    };
+    Corners corners() const { return {vertices.data(), indices.data()}; }
     // Those of the flush under way, once uploadVertices() has let go of them.
-    const GsGpuVertex *sentVertices = nullptr;
+    Corners sent{};
     std::vector<DrawBatch> batches;
     // The pages the queued batches write, in total and per target: every
     // primitive asks whether queued draws touch what it reads or writes, and
@@ -725,6 +737,8 @@ struct SdlGpuBackend::Impl {
     uint32_t vertexBufferCapacity = 0u;
     // Each flush appends its vertices after the last one's.
     uint32_t vertexBufferUsed = 0u;
+    uint32_t indicesAfter = 0u; // bytes from the first vertex to the first index
+    bool shortIndices = false;
     SDL_GPUTexture *dummyTexture = nullptr;
     // Snapshot textures, one per size. Copies into them cycle, so each draw
     // keeps the snapshot it sampled while later ones are taken.
@@ -1166,16 +1180,15 @@ struct SdlGpuBackend::Impl {
         b.x = x1; b.y = y0; b.s = s1; b.t = t0;
         c.x = x1; c.y = y1; c.s = s1; c.t = t1;
         d.x = x0; d.y = y1; d.s = s0; d.t = t1;
-        const size_t at = vertices.size();
-        vertices.resize(at + 6u);
-        const GsGpuVertex *const corners[] = {&a, &b, &c, &a, &c, &d};
-        for (size_t i = 0u; i < 6u; ++i)
-            vertices[at + i] = *corners[i];
+        appendQuad(a, b, c, d);
     }
 
     void appendQuad(const GsGpuVertex &a, const GsGpuVertex &b, const GsGpuVertex &c, const GsGpuVertex &d) {
-        for (const GsGpuVertex *vertex : {&a, &b, &c, &a, &c, &d})
+        const uint32_t at = static_cast<uint32_t>(vertices.size());
+        for (const GsGpuVertex *vertex : {&a, &b, &c, &d})
             vertices.push_back(*vertex);
+        for (const uint32_t corner : {0u, 1u, 2u, 0u, 2u, 3u})
+            indices.push_back(at + corner);
     }
 
     void appendLine(const GsGpuVertex &v0, const GsGpuVertex &v1, float thickness) {
@@ -1247,9 +1260,10 @@ struct SdlGpuBackend::Impl {
         case GS_PRIM_TRIANGLE:
         case GS_PRIM_TRISTRIP:
         case GS_PRIM_TRIFAN:
-            vertices.push_back(convert(batch.vertices[0]));
-            vertices.push_back(convert(batch.vertices[1]));
-            vertices.push_back(convert(batch.vertices[2]));
+            for (uint32_t corner = 0u; corner < 3u; ++corner) {
+                indices.push_back(static_cast<uint32_t>(vertices.size()));
+                vertices.push_back(convert(batch.vertices[corner]));
+            }
             break;
         case GS_PRIM_SPRITE:
             appendSprite(convert(batch.vertices[0]), convert(batch.vertices[1]));
@@ -1717,7 +1731,7 @@ struct SdlGpuBackend::Impl {
             draw.vertexUniforms.adjust[2] = kClipYDirection;
             draw.scissor = {0, 0, static_cast<int>(color.scale.size(color.width)),
                             static_cast<int>(color.scale.size(color.height))};
-            draw.firstVertex = static_cast<uint32_t>(vertices.size());
+            draw.firstIndex = static_cast<uint32_t>(indices.size());
             const float factor = static_cast<float>(color.scale.factor());
             for (; i < pageCopies.size() && pageCopies[i].source == source; ++i) {
                 const GsPageCopy &copy = pageCopies[i];
@@ -1729,16 +1743,15 @@ struct SdlGpuBackend::Impl {
                     vertex.y = static_cast<float>(bottom ? to.y1 : to.y0);
                     vertex.s = static_cast<float>(right ? from.x1 : from.x0) * factor;
                     vertex.t = static_cast<float>(bottom ? from.y1 : from.y0) * factor;
-                    vertices.push_back(vertex);
+                    return vertex;
                 };
-                corner(false, false), corner(true, false), corner(true, true);
-                corner(false, false), corner(true, true), corner(false, true);
+                appendQuad(corner(false, false), corner(true, false), corner(true, true), corner(false, true));
                 draw.written.merge(to);
                 draw.sourceReads.merge(from);
                 gsMarkPages(draw.writtenPages, color.base, color.bufferWidth, color.psm, to.width(), to.height(),
                             to.x0, to.y0);
             }
-            draw.vertexCount = static_cast<uint32_t>(vertices.size()) - draw.firstVertex;
+            draw.indexCount = static_cast<uint32_t>(indices.size()) - draw.firstIndex;
             // Of the source just the pages it reads: they are the same ones.
             pendingSurfacePages |= color.pages | draw.writtenPages;
             notePending(&color, draw.writtenPages);
@@ -2200,17 +2213,18 @@ struct SdlGpuBackend::Impl {
         const float depthScale =
             1.0f / static_cast<float>(depthMaximumForPsm(context.zbuf.psm));
 
-        const uint32_t firstVertex = static_cast<uint32_t>(vertices.size());
+        const size_t verticesBefore = vertices.size();
+        const uint32_t firstIndex = static_cast<uint32_t>(indices.size());
         appendPrimitive(batch, offsetX, offsetY, depthScale,
                         thicknessAt(color->scale));
-        const uint32_t addedVertices = static_cast<uint32_t>(vertices.size()) - firstVertex;
-        if (addedVertices == 0u)
+        const uint32_t added = static_cast<uint32_t>(indices.size()) - firstIndex;
+        if (added == 0u)
             return;
-        for (size_t i = firstVertex; i < vertices.size(); ++i)
+        for (size_t i = verticesBefore; i < vertices.size(); ++i)
             draw.vertexAlpha.merge({vertices[i].a, vertices[i].a});
 
         ++stats.primitivesDrawn;
-        stats.trianglesDrawn += addedVertices / 3u;
+        stats.trianglesDrawn += added / 3u;
 
         // The alpha half of a source-alpha blend: the same primitives with
         // blending off, writing exact alpha only, where the colour pass wrote.
@@ -2261,7 +2275,7 @@ struct SdlGpuBackend::Impl {
         if (alphaPass && open >= 2u && batches[open - 2u].sameStateAs(draw) &&
             batches[open - 1u].sameStateAs(alphaDraw)) {
             for (size_t index = open - 2u; index < open; ++index) {
-                batches[index].vertexCount += addedVertices;
+                batches[index].indexCount += added;
                 batches[index].vertexAlpha.merge(draw.vertexAlpha);
                 batches[index].written.merge(draw.written);
                 batches[index].sourceReads.merge(draw.sourceReads);
@@ -2269,7 +2283,7 @@ struct SdlGpuBackend::Impl {
             }
             notePending(draw.color, draw.writtenPages);
         } else if (!alphaPass && open >= 1u && batches.back().sameStateAs(draw)) {
-            batches.back().vertexCount += addedVertices;
+            batches.back().indexCount += added;
             batches.back().vertexAlpha.merge(draw.vertexAlpha);
             batches.back().written.merge(draw.written);
             batches.back().sourceReads.merge(draw.sourceReads);
@@ -2279,13 +2293,13 @@ struct SdlGpuBackend::Impl {
             notePending(draw.color, draw.writtenPages);
         } else {
             notePending(draw.color, draw.writtenPages);
-            draw.firstVertex = firstVertex;
-            draw.vertexCount = addedVertices;
+            draw.firstIndex = firstIndex;
+            draw.indexCount = added;
             batches.push_back(draw);
             ++stats.batches;
             if (alphaPass) {
-                alphaDraw.firstVertex = firstVertex;
-                alphaDraw.vertexCount = addedVertices;
+                alphaDraw.firstIndex = firstIndex;
+                alphaDraw.indexCount = added;
                 batches.push_back(alphaDraw);
                 ++stats.batches;
             }
@@ -2312,10 +2326,14 @@ struct SdlGpuBackend::Impl {
     // triangles with the same state follow, and none of the few answers that
     // depend on their vertices changes, they go straight into the same batch.
     // Whatever else this backend is asked to do ends it.
+    static constexpr uint32_t kNotKept = ~0u;
     struct Repeat {
         bool valid = false;
         bool pair = false; // colour and alpha batches, see alphaPass
-        bool converted = false; // the last triangle went this way and is the end of `vertices`
+        // Where the second and third vertex of the last triangle are in
+        // `vertices`, if they are: a strip goes on with them.
+        uint32_t kept[2] = {kNotKept, kNotKept};
+        void forgetKept() { kept[0] = kept[1] = kNotKept; }
         GSDrawState state{};
         GsPageSet sourcePages{};
         uint32_t neededWidth = 0u, neededHeight = 0u;
@@ -2365,7 +2383,7 @@ struct SdlGpuBackend::Impl {
         if (repeat.pending == pendingTargets.size())
             return;
         repeat.pair = pair;
-        repeat.converted = false;
+        repeat.forgetKept();
         std::memcpy(&repeat.state, &state, sizeof(state));
         repeat.neededWidth = neededWidth;
         repeat.neededHeight = neededHeight;
@@ -2406,7 +2424,8 @@ struct SdlGpuBackend::Impl {
         if (written.empty()) {
             ++stats.primitivesSubmitted;
             ++primitivesSubmitted;
-            repeat.converted = false;
+            repeat.kept[0] = goesOn ? repeat.kept[1] : kNotKept;
+            repeat.kept[1] = kNotKept;
             return true;
         }
         if (neededEnd(context.scissor.x1 + 1u, written.x1) != repeat.neededWidth ||
@@ -2437,27 +2456,25 @@ struct SdlGpuBackend::Impl {
         } else if (repeat.corners == 2u) {
             appendSprite(convert(triangle.vertices[0]), convert(triangle.vertices[1]));
         } else {
-            const size_t at = vertices.size();
-            vertices.resize(at + 3u);
-            GsGpuVertex *const out = vertices.data() + at;
-            if (goesOn && repeat.converted) {
-                out[0] = out[-2];
-                out[1] = out[-1];
-            } else {
-                out[0] = convert(triangle.vertices[0]);
-                out[1] = convert(triangle.vertices[1]);
+            if (!goesOn)
+                repeat.forgetKept();
+            const uint32_t corner[3] = {repeat.kept[0], repeat.kept[1], kNotKept};
+            for (uint32_t i = 0u; i < 3u; ++i) {
+                indices.push_back(corner[i] != kNotKept ? corner[i] : static_cast<uint32_t>(vertices.size()));
+                if (corner[i] == kNotKept)
+                    vertices.push_back(convert(triangle.vertices[i]));
             }
-            out[2] = convert(triangle.vertices[2]);
-            repeat.converted = true;
+            repeat.kept[0] = indices[indices.size() - 2u];
+            repeat.kept[1] = indices.back();
         }
 
         DrawBatch &last = batches.back();
         DrawBatch *const first = repeat.pair ? &last - 1 : nullptr;
-        last.vertexCount += added;
+        last.indexCount += added;
         last.vertexAlpha.merge(alpha);
         last.written.merge(written);
         if (first) {
-            first->vertexCount += added;
+            first->indexCount += added;
             first->vertexAlpha.merge(alpha);
             first->written.merge(written);
         }
@@ -2491,7 +2508,7 @@ struct SdlGpuBackend::Impl {
     // countsInto): each change would be a primitive on the long way and a batch
     // of its own, a thousand times in a picture of the first town. While
     // `open`, the last two batches are theirs, each with room for kMaxRun
-    // vertices, and `repeat` is that of `kinds[current]`.
+    // indices, and `repeat` is that of `kinds[current]`.
     struct CountPair {
         bool known = false;
         bool open = false;
@@ -2505,28 +2522,28 @@ struct SdlGpuBackend::Impl {
     void openCounts() {
         closeCounts();
         for (DrawBatch &kind : counts.kinds) {
-            kind.firstVertex = static_cast<uint32_t>(vertices.size());
-            vertices.resize(vertices.size() + kMaxRun);
+            kind.firstIndex = static_cast<uint32_t>(indices.size());
+            indices.resize(indices.size() + kMaxRun);
             batches.push_back(kind);
             ++stats.batches;
         }
         counts.open = true;
-        repeat.converted = false;
+        repeat.forgetKept();
     }
 
-    // Leaves no empty batch, and the vertices of the last one at the end:
+    // Leaves no empty batch, and the indices of the last one at the end:
     // the next primitive may go on with it.
     void closeCounts() {
         if (!std::exchange(counts.open, false))
             return;
         const DrawBatch second = batches.back();
         batches.pop_back();
-        if (batches.back().vertexCount == 0u)
+        if (batches.back().indexCount == 0u)
             batches.pop_back();
-        if (second.vertexCount != 0u)
+        if (second.indexCount != 0u)
             batches.push_back(second);
         // At least the two batches that made them known are still before them.
-        vertices.resize(batches.back().firstVertex + batches.back().vertexCount);
+        indices.resize(batches.back().firstIndex + batches.back().indexCount);
     }
 
     // Whether the state is that of the other kind; from here on it is `repeat`'s.
@@ -2535,7 +2552,7 @@ struct SdlGpuBackend::Impl {
             return false;
         std::swap(repeat, counts.other);
         counts.current ^= 1u;
-        repeat.converted = false;
+        repeat.forgetKept();
         if (!counts.open)
             openCounts();
         return true;
@@ -2569,13 +2586,23 @@ struct SdlGpuBackend::Impl {
             return;
         counts.kinds[1] = batches.back();
         for (DrawBatch &kind : counts.kinds) {
-            kind.vertexCount = 0u;
+            kind.indexCount = 0u;
             kind.written.clear();
             kind.writtenPages.reset();
             kind.vertexAlpha = {255u, 0u};
         }
         counts.current = 1u;
         counts.known = true;
+    }
+
+    static bool sameVertex(const GSVertex &one, const GSVertex &other) {
+        static_assert(offsetof(GSVertex, y) == offsetof(GSVertex, x) + 4u);
+        constexpr size_t kFrom = offsetof(GSVertex, z), kBytes = offsetof(GSVertex, fog) + sizeof(GSVertex::fog) - kFrom;
+        uint64_t place, otherPlace;
+        std::memcpy(&place, &one.x, sizeof(place));
+        std::memcpy(&otherPlace, &other.x, sizeof(otherPlace));
+        return place == otherPlace && std::memcmp(reinterpret_cast<const char *>(&one) + kFrom,
+                                                  reinterpret_cast<const char *>(&other) + kFrom, kBytes) == 0;
     }
 
     // submitRepeat() for the triangles of a run from `i` on, with all that is
@@ -2604,12 +2631,14 @@ struct SdlGpuBackend::Impl {
         GsAlphaRange alpha{255u, 0u};
         // Pages, end included, that the triangle before marked.
         uint32_t markedX0 = 1u, markedX1 = 0u, markedY0 = 1u, markedY1 = 0u;
-        size_t used = counts.open ? last.firstVertex + last.vertexCount : vertices.size();
+        size_t used = counts.open ? last.firstIndex + last.indexCount : indices.size();
+        size_t end = vertices.size(); // of those made
         const size_t before = used, start = i;
         // As many as can come, to look at the size once.
         if (!counts.open)
-            vertices.resize(used + (primitives.count - i) * 3u);
-        const size_t room = counts.open ? last.firstVertex + size_t(kMaxRun) : vertices.size();
+            indices.resize(used + (primitives.count - i) * 3u);
+        vertices.resize(end + (primitives.count - i) * 3u);
+        const size_t room = counts.open ? last.firstIndex + size_t(kMaxRun) : indices.size();
 
         const auto convert = [&](const GSVertex &vertex) {
             return makeVertex(vertex, state, offsetX, offsetY, repeat.depthScale);
@@ -2625,7 +2654,15 @@ struct SdlGpuBackend::Impl {
         const auto pixel = [](float value, float low, float high) {
             return static_cast<uint32_t>(std::min(std::max(value, low), high));
         };
-        bool placed = false, converted = repeat.converted;
+        bool placed = false;
+        uint32_t kept[2] = {repeat.kept[0], repeat.kept[1]};
+        // Of one that draws nothing the next can still use the second vertex.
+        uint32_t beforeAt = kNotKept; // the first vertex of the one before, if it is drawn
+        const auto leaveOut = [&](bool goesOn) {
+            beforeAt = kNotKept;
+            kept[0] = goesOn ? kept[1] : kNotKept;
+            kept[1] = kNotKept;
+        };
         for (; i < primitives.count && repeat.valid && used != room; ++i) {
             const uint32_t first = primitives.firsts[i];
             const GSVertex *const v = all + first;
@@ -2644,7 +2681,7 @@ struct SdlGpuBackend::Impl {
             place(2u, v[2]);
             placed = true;
             if (skipsMissed && missesPixels(sampleX, sampleY)) {
-                converted = false;
+                leaveOut(goesOn);
                 continue;
             }
             // Something is not a number: as seldom as that.
@@ -2656,7 +2693,7 @@ struct SdlGpuBackend::Impl {
                                   pixel(std::ceil(std::max(std::max(x[0], x[1]), x[2])) + 1.0f, lowX, highX),
                                   pixel(std::ceil(std::max(std::max(y[0], y[1]), y[2])) + 1.0f, lowY, highY)};
             if (bounds.empty()) {
-                converted = false;
+                leaveOut(goesOn);
                 continue;
             }
             const RunPrimitive triangle{{v, 3u}, 3u};
@@ -2665,16 +2702,27 @@ struct SdlGpuBackend::Impl {
                 (checksRows && samplesFirstRows(triangle, state, wrap, repeat.rowsSent) != repeat.rowsSuffice))
                 break;
 
-            GsGpuVertex *const out = vertices.data() + used;
-            if (goesOn && converted) {
-                out[0] = out[-2];
-                out[1] = out[-1];
-            } else {
-                out[0] = convert(v[0]);
-                out[1] = convert(v[1]);
+            uint32_t *const out = indices.data() + used;
+            out[0] = goesOn ? kept[0] : kNotKept;
+            out[1] = goesOn ? kept[1] : kNotKept;
+            out[2] = kNotKept;
+            // Loose ones, as VU1 clips them, repeat two of the one before.
+            if (!goesOn && beforeAt != kNotKept)
+                for (uint32_t corner = 0u; corner < 3u; ++corner)
+                    for (uint32_t other = 0u; other < 3u; ++other)
+                        if (sameVertex(v[corner], all[beforeAt + other])) {
+                            out[corner] = out[int(other) - 3];
+                            break;
+                        }
+            beforeAt = first;
+            for (uint32_t corner = 0u; corner < 3u; ++corner) {
+                if (out[corner] != kNotKept)
+                    continue;
+                vertices[end] = convert(v[corner]);
+                out[corner] = static_cast<uint32_t>(end++);
             }
-            out[2] = convert(v[2]);
-            converted = true;
+            kept[0] = out[1];
+            kept[1] = out[2];
             used += 3u;
             for (uint32_t corner = 0u; corner < 3u; ++corner)
                 alpha.merge({v[corner].a, v[corner].a});
@@ -2691,8 +2739,10 @@ struct SdlGpuBackend::Impl {
             markedY1 = pageY1;
         }
         if (!counts.open)
-            vertices.resize(used);
-        repeat.converted = converted;
+            indices.resize(used);
+        vertices.resize(end);
+        repeat.kept[0] = kept[0];
+        repeat.kept[1] = kept[1];
 
         const uint32_t added = static_cast<uint32_t>(used - before), triangles = added / 3u;
         stats.primitivesSubmitted += i - start;
@@ -2706,7 +2756,7 @@ struct SdlGpuBackend::Impl {
         for (DrawBatch *batch : {&last, pair}) {
             if (!batch || added == 0u)
                 continue;
-            batch->vertexCount += added;
+            batch->indexCount += added;
             batch->vertexAlpha.merge(alpha);
             batch->written.merge(written);
         }
@@ -2714,7 +2764,7 @@ struct SdlGpuBackend::Impl {
     }
 
     bool countsFull() const {
-        return counts.open && batches[batches.size() - 2u + counts.current].vertexCount == kMaxRun;
+        return counts.open && batches[batches.size() - 2u + counts.current].indexCount == kMaxRun;
     }
 
     // DQ8_GFX_ONE_BY_ONE=1: every triangle on its own, to compare.
@@ -2760,17 +2810,27 @@ struct SdlGpuBackend::Impl {
     // Submission
     // -----------------------------------------------------------------
 
-    // Puts the queued vertices in the vertex buffer and says where they start.
+    void clearVertices() {
+        vertices.clear();
+        indices.clear();
+    }
+
+    // Puts the queued vertices in the vertex buffer, the indices after them,
+    // and says where the vertices start.
     bool uploadVertices(uint32_t &firstByte) {
-        const uint32_t bytes = static_cast<uint32_t>(vertices.size() * sizeof(GsGpuVertex));
-        sentVertices = vertices.data();
+        const uint32_t vertexBytes = static_cast<uint32_t>(vertices.size() * sizeof(GsGpuVertex));
+        const uint32_t indexBytes = static_cast<uint32_t>(indices.size() * gsIndexSize(vertices.size()));
+        const uint32_t bytes = vertexBytes + indexBytes;
+        indicesAfter = vertexBytes;
+        shortIndices = gsIndexSize(vertices.size()) == sizeof(uint16_t);
+        sent = corners();
         if (verticesFromStaging()) {
             SdlGpuDevice::Staging staging;
             if (!device.reserve(vertexUploads, bytes, sizeof(GsGpuVertex), staging))
                 return setError(std::string("SDL_MapGPUTransferBuffer(vertices): ") + SDL_GetError());
             // Vulkan keeps the buffer mapped, and it is not used again before
             // the GPU has finished with this work.
-            device.copyVertices(vertices, staging.data);
+            device.copyVertices(vertices, indices, staging.data);
             device.endStaging(staging);
             vertexStaging = staging.buffer;
             firstByte = staging.offset;
@@ -2781,7 +2841,7 @@ struct SdlGpuBackend::Impl {
         if (vertexBufferUsed + bytes > vertexBufferCapacity) {
             releaseVertexBuffer();
             SDL_GPUBufferCreateInfo info{};
-            info.usage = SDL_GPU_BUFFERUSAGE_VERTEX;
+            info.usage = SDL_GPU_BUFFERUSAGE_VERTEX | SDL_GPU_BUFFERUSAGE_INDEX;
             info.size = std::max<uint32_t>(bytes, 2u * 1024u * 1024u);
             vertexBuffer = SDL_CreateGPUBuffer(device.handle(), &info);
             if (!vertexBuffer)
@@ -2795,7 +2855,8 @@ struct SdlGpuBackend::Impl {
         SdlGpuDevice::Staging staging;
         if (!device.beginStaging(bytes, staging))
             return setError(std::string("upload staging(vertices): ") + SDL_GetError());
-        std::memcpy(staging.data, vertices.data(), bytes);
+        std::memcpy(staging.data, vertices.data(), vertexBytes);
+        gsWriteIndices(staging.data + vertexBytes, indices, vertices.size());
         device.endStaging(staging);
         GpuCommands *copy = device.earlyUploads();
         const SDL_GPUTransferBufferLocation source{staging.buffer, staging.offset};
@@ -2809,7 +2870,7 @@ struct SdlGpuBackend::Impl {
     // a vertex buffer is one more job for the GPU, and on a handheld both are
     // the same memory. DQ8_GFX_COPY_VERTICES=1: with the copy.
     bool verticesFromStaging() const {
-#if defined(SDL_DQ8_GPU_EXTENSIONS) && SDL_DQ8_GPU_EXTENSIONS >= 3
+#if defined(SDL_DQ8_GPU_EXTENSIONS) && SDL_DQ8_GPU_EXTENSIONS >= 4
         static const bool off = std::getenv("DQ8_GFX_COPY_VERTICES") != nullptr;
         return !off && device.driverName() == "vulkan";
 #else
@@ -2888,7 +2949,7 @@ struct SdlGpuBackend::Impl {
         const DrawBatch &batch = batches[plan.first];
         static const bool off = std::getenv("DQ8_GFX_COPY_PAGES") != nullptr;
         return !off && batch.blur != 0u && batch.snapshot && batch.snapshotOf == plan.color && batch.snapshotPadding.empty() &&
-               plan.end == plan.first + 1u && !plan.others[0] && !plan.depth && batch.vertexCount == 6u &&
+               plan.end == plan.first + 1u && !plan.others[0] && !plan.depth && batch.indexCount == 6u &&
                batch.pipeline.blendEnabled == 0u && batch.pipeline.colorWriteMask == 0xfu &&
                batch.written.contains(plan.color->wholeRegion()) && batch.scissor.x == 0 && batch.scissor.y == 0 &&
                batch.scissor.w >= int(plan.color->scale.size(plan.color->width)) &&
@@ -2933,8 +2994,8 @@ struct SdlGpuBackend::Impl {
             (key.hasDepth != 0u && key.depthCompare != SDL_GPU_COMPAREOP_ALWAYS))
             return {};
         double x0 = 0.0, y0 = 0.0, x1 = 0.0, y1 = 0.0;
-        for (uint32_t i = 0u; i + 6u <= batch.vertexCount; i += 6u) {
-            const GsGpuVertex *v = &vertices[batch.firstVertex + i];
+        for (uint32_t i = 0u; i + 6u <= batch.indexCount; i += 6u) {
+            const Corners v = corners().from(batch.firstIndex + i);
             // As quad() lays out a sprite.
             if (v[1].x != v[2].x || v[1].y != v[0].y || v[5].x != v[0].x || v[5].y != v[2].y)
                 break;
@@ -2957,10 +3018,10 @@ struct SdlGpuBackend::Impl {
     // Whether the sprites of a batch leave none of the region out, be it with
     // one or with several that meet where they like: DQ8 scrolls a texture
     // through a small target as two or four of them. For a few only.
-    static bool coversAll(const DrawBatch &batch, const GsGpuVertex *all, const GsRegion &region) {
+    static bool coversAll(const DrawBatch &batch, const Corners &all, const GsRegion &region) {
         constexpr uint32_t kMost = 6u;
-        const uint32_t count = batch.vertexCount / 6u;
-        if (count == 0u || count > kMost || batch.vertexCount % 6u != 0u || region.empty())
+        const uint32_t count = batch.indexCount / 6u;
+        if (count == 0u || count > kMost || batch.indexCount % 6u != 0u || region.empty())
             return false;
         struct Box {
             double x0, y0, x1, y1;
@@ -2978,7 +3039,7 @@ struct SdlGpuBackend::Impl {
         edge(whole.x0, whole.y0);
         edge(whole.x1, whole.y1);
         for (uint32_t i = 0u; i < count; ++i) {
-            const GsGpuVertex *v = all + batch.firstVertex + i * 6u;
+            const Corners v = all.from(batch.firstIndex + i * 6u);
             // As quad() lays out a sprite.
             if (v[1].x != v[2].x || v[1].y != v[0].y || v[5].x != v[0].x || v[5].y != v[2].y)
                 return false;
@@ -3015,20 +3076,20 @@ struct SdlGpuBackend::Impl {
         for (size_t index = plan.first; index < plan.end && !plan.others[0]; ++index) {
             const DrawBatch &batch = batches[index];
             const GsPipelineKey &key = batch.pipeline;
-            if (batch.vertexCount == 0u)
+            if (batch.indexCount == 0u)
                 continue;
             if (batch.blur != 0u || (batch.fragmentUniforms.control[0] & kFragFlagAte) != 0u || key.blendEnabled != 0u ||
                 key.colorWriteMask != 0xfu || (batch.depth && key.depthCompare != SDL_GPU_COMPAREOP_ALWAYS))
                 return false;
             depthToo = depthToo && batch.depth && key.depthWrite != 0u;
-            if (index == plan.first && coversAll(batch, sentVertices, whole)) {
+            if (index == plan.first && coversAll(batch, sent, whole)) {
                 depthToo = depthToo && plan.depth->width == plan.color->width && plan.depth->height == plan.color->height;
                 return true;
             }
             const double factor = plan.color->scale.factor();
             const SDL_Rect &clip = batch.scissor;
-            for (uint32_t i = 0u; i + 6u <= batch.vertexCount; i += 6u) {
-                const GsGpuVertex *v = sentVertices + batch.firstVertex + i;
+            for (uint32_t i = 0u; i + 6u <= batch.indexCount; i += 6u) {
+                const Corners v = sent.from(batch.firstIndex + i);
                 // As quad() lays out a sprite.
                 if (v[1].x != v[2].x || v[1].y != v[0].y || v[5].x != v[0].x || v[5].y != v[2].y)
                     return false;
@@ -3121,7 +3182,7 @@ struct SdlGpuBackend::Impl {
                         depth = draws.depth;
                     ++pairs;
                     for (size_t b = copies.first; b < copies.end; ++b)
-                        if (batches[b].depth && batches[b].vertexCount != 0u)
+                        if (batches[b].depth && batches[b].indexCount != 0u)
                             depthOfCopies.push_back(batches[b].written);
                     // The copy reads more of the layer than was drawn anew, or
                     // tests other depths than the characters.
@@ -3292,7 +3353,7 @@ struct SdlGpuBackend::Impl {
             plan.area.clear();
             for (size_t i = plan.first; i < plan.end; ++i) {
                 if (batches[i].pageCopy && wiped.contains(batches[i].written))
-                    batches[i].vertexCount = 0u;
+                    batches[i].indexCount = 0u;
                 else
                     plan.area.merge(batches[i].written);
             }
@@ -3345,11 +3406,11 @@ struct SdlGpuBackend::Impl {
             };
             for (; end < batches.size() && countsInto(batches[end]) && sameAlpha(batches[end]); ++end) {
                 const int kind = kindOf(batches[end]);
-                if (kind < 0 || vertexCounts[kind] + batches[end].vertexCount > kMaxRun)
+                if (kind < 0 || vertexCounts[kind] + batches[end].indexCount > kMaxRun)
                     break;
                 if (!kinds[kind])
                     kinds[kind] = &batches[end];
-                vertexCounts[kind] += batches[end].vertexCount;
+                vertexCounts[kind] += batches[end].indexCount;
             }
             if (end - i <= 2u) {
                 const size_t keep = std::max(end, i + 1u);
@@ -3361,20 +3422,20 @@ struct SdlGpuBackend::Impl {
             DrawBatch gathered[2];
             for (int kind = 0; kind < 2 && kinds[kind]; ++kind) {
                 gathered[kind] = *kinds[kind];
-                gathered[kind].firstVertex = static_cast<uint32_t>(vertices.size());
-                gathered[kind].vertexCount = 0u;
+                gathered[kind].firstIndex = static_cast<uint32_t>(indices.size());
+                gathered[kind].indexCount = 0u;
                 gathered[kind].writtenPages.reset();
                 gathered[kind].written.clear();
                 for (size_t k = i; k < end; ++k) {
                     if (!kinds[kind]->sameStateAs(batches[k]))
                         continue;
-                    // Cold by now, in pieces of a few vertices: ask for the next ones.
+                    // Cold by now, in pieces of a few triangles: ask for the next ones.
                     if (k + 2u < end)
-                        prefetch(&vertices[batches[k + 2u].firstVertex]);
-                    const size_t to = vertices.size();
-                    vertices.resize(to + batches[k].vertexCount);
-                    std::copy_n(vertices.data() + batches[k].firstVertex, batches[k].vertexCount, vertices.data() + to);
-                    gathered[kind].vertexCount += batches[k].vertexCount;
+                        prefetch(&indices[batches[k + 2u].firstIndex]);
+                    const size_t to = indices.size();
+                    indices.resize(to + batches[k].indexCount);
+                    std::copy_n(indices.data() + batches[k].firstIndex, batches[k].indexCount, indices.data() + to);
+                    gathered[kind].indexCount += batches[k].indexCount;
                     gathered[kind].written.merge(batches[k].written);
                     gathered[kind].writtenPages |= batches[k].writtenPages;
                 }
@@ -3430,17 +3491,18 @@ struct SdlGpuBackend::Impl {
             key.blendOperation != SDL_GPU_BLENDOP_ADD || key.destinationFactor != SDL_GPU_BLENDFACTOR_ONE ||
             (key.sourceFactor != SDL_GPU_BLENDFACTOR_ONE && key.sourceFactor != SDL_GPU_BLENDFACTOR_CONSTANT_COLOR) ||
             (control[0] & 127u) != kFlags || control[2] != kTexModulate || batch.fragmentUniforms.misc[2] != 0.0f ||
-            batch.vertexCount == 0u || batch.vertexCount % 6u != 0u)
+            batch.indexCount == 0u || batch.indexCount % 6u != 0u)
             return false;
         const float dim = (batch.usesBlendConstant ? batch.blendConstant : 1.0f) / 128.0f;
         const size_t before = layers.size();
         BlurLayer open = layers.empty() ? BlurLayer{} : layers.back();
-        for (uint32_t i = 0u; i < batch.vertexCount; i += 6u) {
-            const GsGpuVertex &a = vertices[batch.firstVertex + i], &b = vertices[batch.firstVertex + i + 2u];
+        for (uint32_t i = 0u; i < batch.indexCount; i += 6u) {
+            const Corners v = corners().from(batch.firstIndex + i);
+            const GsGpuVertex &a = v[0], &b = v[2];
             const BlurLayer sprite{a.x, a.y, b.x, b.y, a.s, a.t, b.s, b.t,
                                    {b.r * dim, b.g * dim, b.b * dim, b.a / 128.0f}, batch.scissor};
             // A triangle pair of something else has its corners elsewhere.
-            if (vertices[batch.firstVertex + i + 1u].x != b.x || vertices[batch.firstVertex + i + 1u].y != a.y ||
+            if (v[1].x != b.x || v[1].y != a.y ||
                 !(b.x - a.x >= 1.0f) || !(b.y - a.y >= 1.0f)) {
                 layers.resize(before);
                 if (before != 0u)
@@ -3524,15 +3586,15 @@ struct SdlGpuBackend::Impl {
                     (merged.color->scale.shaderCode() << GsShaderVariant::kSourceScaleShift);
                 merged.usesBlendConstant = false;
                 merged.sampler = device.filteringSampler(false, false);
-                merged.firstVertex = static_cast<uint32_t>(vertices.size());
-                merged.vertexCount = 6u;
-                const float corners[6][2] = {{x0, y0}, {x1, y0}, {x1, y1}, {x0, y0}, {x1, y1}, {x0, y1}};
-                for (const auto &corner : corners) {
+                merged.firstIndex = static_cast<uint32_t>(indices.size());
+                merged.indexCount = 6u;
+                const auto corner = [](float x, float y) {
                     GsGpuVertex vertex{};
-                    vertex.x = vertex.s = corner[0];
-                    vertex.y = vertex.t = corner[1];
-                    vertices.push_back(vertex);
-                }
+                    vertex.x = vertex.s = x;
+                    vertex.y = vertex.t = y;
+                    return vertex;
+                };
+                appendQuad(corner(x0, y0), corner(x1, y0), corner(x1, y1), corner(x0, y1));
                 batches[out++] = merged;
             }
             i = end;
@@ -3588,7 +3650,7 @@ struct SdlGpuBackend::Impl {
         constexpr uint32_t kNeeded = kFragFlagTme | kFragFlagLinear;
         const float format = batch.fragmentUniforms.misc[2];
         if (!read || batch.blur != 0u || batch.pageCopy || (control[0] & (kNeeded | kFragFlagNativeGrid)) != kNeeded ||
-            format > 1.0f || read->scale.factor() > 1.0 || batch.color->scale.factor() > 1.0 || batch.vertexCount == 0u ||
+            format > 1.0f || read->scale.factor() > 1.0 || batch.color->scale.factor() > 1.0 || batch.indexCount == 0u ||
             float(read->scale.shaderCode()) != batch.fragmentUniforms.misc[1])
             return;
         const double from = read->scale.factor(), to = batch.color->scale.factor();
@@ -3618,11 +3680,11 @@ struct SdlGpuBackend::Impl {
         constexpr double kNear = 1.0 / 64.0;
         const int clipStart[2] = {batch.scissor.x, batch.scissor.y};
         const int clipEnd[2] = {batch.scissor.x + batch.scissor.w, batch.scissor.y + batch.scissor.h};
-        const bool sprites = (control[0] & kFragFlagFst) != 0u && batch.vertexCount % 6u == 0u;
+        const bool sprites = (control[0] & kFragFlagFst) != 0u && batch.indexCount % 6u == 0u;
         // What lies between the corners of a triangle is read from between
         // theirs, with Q too as long as it is positive.
-        for (uint32_t i = 0u; !sprites && !anywhere && i < batch.vertexCount; ++i) {
-            const GsGpuVertex &v = vertices[batch.firstVertex + i];
+        for (uint32_t i = 0u; !sprites && !anywhere && i < batch.indexCount; ++i) {
+            const GsGpuVertex &v = corners()[batch.firstIndex + i];
             const bool divided = (control[0] & kFragFlagFst) == 0u;
             if (divided && !(v.q > 1.0e-8f))
                 return;
@@ -3633,8 +3695,8 @@ struct SdlGpuBackend::Impl {
                     return;
         }
         bool aligned = sprites;
-        for (uint32_t i = 0u; sprites && i < batch.vertexCount; i += 6u) {
-            const GsGpuVertex *const v = &vertices[batch.firstVertex + i];
+        for (uint32_t i = 0u; sprites && i < batch.indexCount; i += 6u) {
+            const Corners v = corners().from(batch.firstIndex + i);
             // As quad() lays out a sprite.
             if (v[1].x != v[2].x || v[1].y != v[0].y || v[5].x != v[0].x || v[5].y != v[2].y || v[1].s != v[2].s ||
                 v[1].t != v[0].t || v[5].s != v[0].s || v[5].t != v[2].t) {
@@ -3746,7 +3808,7 @@ struct SdlGpuBackend::Impl {
         counts.known = false;
         ++flushes;
         if (batches.empty()) {
-            vertices.clear();
+            clearVertices();
             return fillPicture();
         }
         if (!device.valid())
@@ -3766,7 +3828,7 @@ struct SdlGpuBackend::Impl {
             // The first queued primitive can replace every pixel an upload would supply.
             if (batch.color && (batch.overwritten.contains(batch.color->needsUpload) ||
                                 (batch.overwrites && !batch.color->needsUpload.empty() &&
-                                 coversAll(batch, vertices.data(), batch.color->needsUpload))))
+                                 coversAll(batch, corners(), batch.color->needsUpload))))
                 batch.color->nothingStale();
             else if (batch.color && batch.color->pageWise())
                 batch.color->stalePages &= ~batch.replacedPages;
@@ -3898,11 +3960,13 @@ struct SdlGpuBackend::Impl {
                 const SDL_GPUBufferBinding binding{
                     vertexStaging ? reinterpret_cast<SDL_GPUBuffer *>(vertexStaging) : vertexBuffer, firstVertexByte};
                 gpu::BindVertexBuffers(pass, 0u, &binding, 1u);
+                gpu::BindIndexBuffer(pass, {binding.buffer, firstVertexByte + indicesAfter},
+                                     shortIndices ? SDL_GPU_INDEXELEMENTSIZE_16BIT : SDL_GPU_INDEXELEMENTSIZE_32BIT);
             }
             SDL_GPUTexture *sampledTexture = batch.snapshotOf ? snapshotTexture
                 : batch.sourceCopy ? batch.sourceCopy
                 : batch.source ? batch.source->texture : batch.texture;
-            if (batch.vertexCount == 0u)
+            if (batch.indexCount == 0u)
                 continue;
             if (batch.plainRead) {
                 const GsSurface &read = batch.snapshotOf ? *batch.snapshotOf : *batch.source;
@@ -3957,7 +4021,7 @@ struct SdlGpuBackend::Impl {
                                                    sizeof(batch.fragmentUniforms));
                 set.fragmentUniforms = &batch;
             }
-            gpu::DrawPrimitives(pass, batch.vertexCount, 1u, batch.firstVertex, 0u);
+            gpu::DrawIndexedPrimitives(pass, batch.indexCount, 1u, batch.firstIndex, 0, 0u);
             ++stats.drawCalls;
 
             if (batchTraceEnabled()) {
@@ -3967,7 +4031,7 @@ struct SdlGpuBackend::Impl {
                     "ate=%d atst=%u aref=%.0f tfx=%u blend=%d src=%u dst=%u op=%u "
                     "mask=%x zcmp=%u zwrite=%d scissor=(%d,%d %dx%d) shader=%08x from=%s\n",
                     batch.color->base, batch.color->psm, batch.color->width,
-                    batch.color->height, batch.depth ? "yes" : "no", batch.vertexCount,
+                    batch.color->height, batch.depth ? "yes" : "no", batch.indexCount,
                     (batch.fragmentUniforms.control[0] & kFragFlagTme) != 0u,
                     (batch.fragmentUniforms.control[0] & kFragFlagAte) != 0u,
                     batch.fragmentUniforms.control[1],
@@ -3993,7 +4057,7 @@ struct SdlGpuBackend::Impl {
         if (!device.finishCommands(static_cast<uint32_t>(batches.size())))
             return setError(std::string("SDL_SubmitGPUCommandBuffer(draw): ") + SDL_GetError());
         clearBatches();
-        vertices.clear();
+        clearVertices();
 
         // Drawing into a render target changes what a texture built from that
         // region should contain. Without this the cache keeps serving the copy
@@ -5414,7 +5478,7 @@ void SdlGpuBackend::Reset() {
     std::lock_guard lock(m_impl->mutex);
     m_impl->repeat.valid = false;
     m_impl->clearBatches();
-    m_impl->vertices.clear();
+    m_impl->clearVertices();
     m_impl->transferCommand = {};
     m_impl->patchingHostWrite = false;
     m_impl->blockWrite = false;

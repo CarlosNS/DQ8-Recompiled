@@ -175,7 +175,9 @@ public:
     // submits SDL command buffers of its own.
     GpuCommands *commands() { return &m_work.main; }
     // Into an upload buffer from reserve(), by the time this work is submitted.
-    void copyVertices(GsGpuVertices &vertices, void *to) { m_work.copyVertices(vertices, to); }
+    void copyVertices(GsGpuVertices &vertices, GsGpuIndices &indices, uint8_t *to) {
+        m_work.copyVertices(vertices, indices, to);
+    }
     // A copy pass whose uploads all happen before anything in commands(), for
     // data the work recorded so far does not use. It needs no gap between
     // render passes.

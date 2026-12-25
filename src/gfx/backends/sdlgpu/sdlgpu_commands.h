@@ -41,7 +41,7 @@ public:
     enum class Op : uint32_t {
         BeginRenderPass, EndRenderPass, BeginCopyPass, EndCopyPass, BindPipeline, SetViewport, SetScissor,
         SetBlendConstants, BindVertexBuffers, BindFragmentSamplers, PushVertexUniforms, PushFragmentUniforms,
-        Draw, UploadToTexture, UploadToBuffer, CopyTexture, DownloadFromTexture, Blit, LimitArea
+        BindIndexBuffer, Draw, DrawIndexed, UploadToTexture, UploadToBuffer, CopyTexture, DownloadFromTexture, Blit, LimitArea
     };
 
     // One operation: `head`, then `count` elements of `list`.
@@ -82,6 +82,15 @@ struct RenderPassHead {
 };
 struct ListHead {
     uint32_t slot, count;
+};
+struct IndexBufferHead {
+    SDL_GPUBufferBinding binding;
+    SDL_GPUIndexElementSize size;
+};
+struct DrawIndexedHead {
+    uint32_t indices, instances, firstIndex;
+    int32_t vertexOffset;
+    uint32_t firstInstance;
 };
 struct DrawHead {
     uint32_t vertices, instances, firstVertex, firstInstance;
@@ -150,6 +159,14 @@ inline void PushFragmentUniformData(GpuCommands *commands, uint32_t slot, const 
 inline void DrawPrimitives(GpuCommands *pass, uint32_t vertices, uint32_t instances, uint32_t firstVertex,
                            uint32_t firstInstance) {
     pass->note(GpuCommands::Op::Draw, DrawHead{vertices, instances, firstVertex, firstInstance});
+}
+inline void BindIndexBuffer(GpuCommands *pass, const SDL_GPUBufferBinding &binding, SDL_GPUIndexElementSize size) {
+    pass->note(GpuCommands::Op::BindIndexBuffer, IndexBufferHead{binding, size});
+}
+inline void DrawIndexedPrimitives(GpuCommands *pass, uint32_t indices, uint32_t instances, uint32_t firstIndex,
+                                  int32_t vertexOffset, uint32_t firstInstance) {
+    pass->note(GpuCommands::Op::DrawIndexed,
+               DrawIndexedHead{indices, instances, firstIndex, vertexOffset, firstInstance});
 }
 inline void UploadToTexture(GpuCommands *pass, const SDL_GPUTextureTransferInfo *source,
                             const SDL_GPUTextureRegion *destination, bool cycle) {

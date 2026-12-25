@@ -1,6 +1,8 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <new>
 #include <type_traits>
@@ -42,5 +44,21 @@ struct UnclearedAllocator : std::allocator<T> {
 };
 // What resize() adds holds anything until it is written.
 using GsGpuVertices = std::vector<GsGpuVertex, UnclearedAllocator<GsGpuVertex>>;
+using GsGpuIndices = std::vector<uint32_t, UnclearedAllocator<uint32_t>>;
+
+// The indices are sent in 16 bits if there are few enough vertices, as there
+// nearly always are. 0xffff itself can mean something else to a GPU.
+inline size_t gsIndexSize(size_t vertices) { return vertices < 0xffffu ? sizeof(uint16_t) : sizeof(uint32_t); }
+inline void gsWriteIndices(uint8_t *to, const GsGpuIndices &indices, size_t vertices) {
+    if (gsIndexSize(vertices) == sizeof(uint32_t)) {
+        if (!indices.empty())
+            std::memcpy(to, indices.data(), indices.size() * sizeof(uint32_t));
+        return;
+    }
+    // After whole vertices, so it is aligned.
+    uint16_t *const out = reinterpret_cast<uint16_t *>(to);
+    for (size_t i = 0u; i < indices.size(); ++i)
+        out[i] = static_cast<uint16_t>(indices[i]);
+}
 
 } // namespace dq8::gfx

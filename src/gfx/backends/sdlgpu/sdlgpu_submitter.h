@@ -73,12 +73,14 @@ struct GpuWork {
     // Vertices still to be put in the upload buffer the draws read them from:
     // copying them there is left to the thread that submits.
     struct VertexCopy {
-        GsGpuVertices from;
-        void *to = nullptr;
+        GsGpuVertices vertices;
+        GsGpuIndices indices;
+        uint8_t *to = nullptr;
+        void make() const;
     };
-    // Takes `vertices` and leaves an empty one there, with memory of its own
-    // from an earlier turn.
-    void copyVertices(GsGpuVertices &vertices, void *to);
+    // Takes both lists, the indices to go after the vertices, and leaves empty
+    // ones there with memory of their own from an earlier turn.
+    void copyVertices(GsGpuVertices &vertices, GsGpuIndices &indices, uint8_t *to);
     void makeCopies();
 
     bool empty() const { return early.empty() && main.empty(); }

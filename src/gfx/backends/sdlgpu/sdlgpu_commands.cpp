@@ -75,6 +75,17 @@ bool GpuCommands::replay(SDL_GPUCommandBuffer *commands) const {
                                             bind.count);
                 break;
             }
+            case Op::BindIndexBuffer: {
+                const auto &bind = DQ8_HEAD(IndexBufferHead);
+                SDL_BindGPUIndexBuffer(render, &bind.binding, bind.size);
+                break;
+            }
+            case Op::DrawIndexed: {
+                const auto &draw = DQ8_HEAD(DrawIndexedHead);
+                SDL_DrawGPUIndexedPrimitives(render, draw.indices, draw.instances, draw.firstIndex, draw.vertexOffset,
+                                             draw.firstInstance);
+                break;
+            }
             case Op::Draw: {
                 const auto &draw = DQ8_HEAD(DrawHead);
                 SDL_DrawGPUPrimitives(render, draw.vertices, draw.instances, draw.firstVertex, draw.firstInstance);

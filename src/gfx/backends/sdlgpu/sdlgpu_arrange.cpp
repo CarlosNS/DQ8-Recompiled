@@ -152,6 +152,8 @@ private:
                     const auto *bindings = list<ListHead, SDL_GPUBufferBinding>(at);
                     for (uint32_t index = 0u; index < head<ListHead>(at).count; ++index)
                         add(node.reads, bindings[index].buffer);
+                } else if (op == Op::BindIndexBuffer) {
+                    add(node.reads, head<IndexBufferHead>(at).binding.buffer);
                 } else if (op == Op::BindFragmentSamplers) {
                     const auto *bindings = list<ListHead, SDL_GPUTextureSamplerBinding>(at);
                     for (uint32_t index = 0u; index < head<ListHead>(at).count; ++index)

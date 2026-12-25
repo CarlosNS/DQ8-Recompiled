@@ -111,34 +111,44 @@ GpuSubmissionTimes &gpuSubmissionTimes() {
 
 namespace {
 
-// Empty vertex lists with memory of their own, for whoever fills the next one.
-// Kept in one place: each work with its own kept the longest list of a battle
-// many times over, well over 100 MB in all.
+// Empty lists with memory of their own, for whoever fills the next ones. Kept
+// in one place: each work with its own kept the longest lists of a battle many
+// times over, well over 100 MB in all.
 class VertexMemory {
 public:
-    GsGpuVertices take() {
+    void take(GsGpuVertices &vertices, GsGpuIndices &indices) {
+        vertices = {};
+        indices = {};
         std::lock_guard lock(m_mutex);
         if (m_free.empty())
-            return {};
-        GsGpuVertices list = std::move(m_free.back());
-        m_free.pop_back();
-        m_bytes -= bytesOf(list);
-        return list;
-    }
-    void give(GsGpuVertices &&list) {
-        list.clear();
-        std::lock_guard lock(m_mutex);
-        if (m_bytes + bytesOf(list) > kMostBytes)
             return;
-        m_bytes += bytesOf(list);
-        m_free.push_back(std::move(list));
+        vertices = std::move(m_free.back().vertices);
+        indices = std::move(m_free.back().indices);
+        m_free.pop_back();
+        m_bytes -= bytesOf(vertices, indices);
+    }
+    void give(GsGpuVertices &&vertices, GsGpuIndices &&indices) {
+        vertices.clear();
+        indices.clear();
+        const size_t bytes = bytesOf(vertices, indices);
+        std::lock_guard lock(m_mutex);
+        if (m_bytes + bytes > kMostBytes)
+            return;
+        m_bytes += bytes;
+        m_free.push_back({std::move(vertices), std::move(indices)});
     }
 
 private:
+    struct Lists {
+        GsGpuVertices vertices;
+        GsGpuIndices indices;
+    };
     static constexpr size_t kMostBytes = 12u << 20u;
-    static size_t bytesOf(const GsGpuVertices &list) { return list.capacity() * sizeof(GsGpuVertex); }
+    static size_t bytesOf(const GsGpuVertices &vertices, const GsGpuIndices &indices) {
+        return vertices.capacity() * sizeof(GsGpuVertex) + indices.capacity() * sizeof(uint32_t);
+    }
     std::mutex m_mutex;
-    std::vector<GsGpuVertices> m_free;
+    std::vector<Lists> m_free;
     size_t m_bytes = 0u;
 };
 
@@ -149,24 +159,37 @@ constexpr size_t kShortCopy = 32u * 1024u;
 
 } // namespace
 
-void GpuWork::copyVertices(GsGpuVertices &vertices, void *to) {
-    const size_t bytes = vertices.size() * sizeof(GsGpuVertex);
-    if (bytes <= kShortCopy) {
-        std::memcpy(to, vertices.data(), bytes);
+void GpuWork::VertexCopy::make() const {
+    const size_t vertexBytes = vertices.size() * sizeof(GsGpuVertex);
+    std::memcpy(to, vertices.data(), vertexBytes);
+    gsWriteIndices(to + vertexBytes, indices, vertices.size());
+}
+
+void GpuWork::copyVertices(GsGpuVertices &vertices, GsGpuIndices &indices, uint8_t *to) {
+    if (vertices.empty())
+        return;
+    const size_t held = vertices.size(), heldIndices = indices.size();
+    VertexCopy copy{std::move(vertices), std::move(indices), to};
+    if (held * sizeof(GsGpuVertex) + heldIndices * sizeof(uint32_t) <= kShortCopy) {
+        copy.make();
+        vertices = std::move(copy.vertices);
+        indices = std::move(copy.indices);
         vertices.clear();
+        indices.clear();
         return;
     }
-    GsGpuVertices next = g_vertexMemory.take();
-    if (next.capacity() < vertices.size())
-        next.reserve(vertices.size() + vertices.size() / 4u);
-    m_copies.push_back({std::move(vertices), to});
-    vertices = std::move(next);
+    g_vertexMemory.take(vertices, indices);
+    if (vertices.capacity() < held)
+        vertices.reserve(held + held / 4u);
+    if (indices.capacity() < heldIndices)
+        indices.reserve(heldIndices + heldIndices / 4u);
+    m_copies.push_back(std::move(copy));
 }
 
 void GpuWork::makeCopies() {
     for (VertexCopy &copy : m_copies) {
-        std::memcpy(copy.to, copy.from.data(), copy.from.size() * sizeof(GsGpuVertex));
-        g_vertexMemory.give(std::move(copy.from));
+        copy.make();
+        g_vertexMemory.give(std::move(copy.vertices), std::move(copy.indices));
     }
     m_copies.clear();
 }

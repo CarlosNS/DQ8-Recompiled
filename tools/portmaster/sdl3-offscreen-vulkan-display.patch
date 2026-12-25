@@ -10,8 +10,8 @@ index b3e9a89..3238dee 100644
 + * command buffer may also be submitted by another thread than the one that
 + * acquired and recorded it, while that one goes on with other buffers. Since
 + * version 3 a transfer buffer, cast to SDL_GPUBuffer, can be bound as a vertex
-+ * buffer. */
-+#define SDL_DQ8_GPU_EXTENSIONS 3
++ * buffer, and since version 4 as an index buffer. */
++#define SDL_DQ8_GPU_EXTENSIONS 4
 +
 +/* Limits the next render pass of a command buffer to an area of its targets:
 +   a tile-based GPU loads and stores only the tiles it covers. Pixels outside
@@ -138,7 +138,7 @@ index f4da635..6ecd8e0 100644
  
 +    // DQ8 port patch: drawing straight from an upload buffer.
 +    if (type == VULKAN_BUFFER_TYPE_TRANSFER) {
-+        vulkanUsageFlags |= VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
++        vulkanUsageFlags |= VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
 +    }
 +
      buffer = SDL_calloc(1, sizeof(VulkanBuffer));
