@@ -69,6 +69,8 @@ struct GpuWork {
     std::vector<SDL_GPUBuffer *> releasedBuffers;
     std::vector<SDL_GPUTransferBuffer *> releasedTransferBuffers;
     uint64_t serial = 0u;
+    // Targets whose contents nobody needs after this work.
+    std::vector<SDL_GPUTexture *> passing;
 
     // Vertices still to be put in the upload buffer the draws read them from:
     // copying them there is left to the thread that submits.

@@ -379,6 +379,70 @@ private:
 
 } // namespace
 
+void GpuCommands::dropStores(const std::vector<SDL_GPUTexture *> &passing) {
+    const auto header = [&](size_t at) { return *reinterpret_cast<const Header *>(m_bytes.data() + at); };
+    const auto body = [&](size_t at) { return m_bytes.data() + at + sizeof(Header); };
+    std::vector<size_t> operations;
+    for (size_t at = 0u; at < m_bytes.size(); at += header(at).size)
+        operations.push_back(at);
+
+    // From the last one back: whose contents somebody still wants.
+    std::vector<std::pair<const SDL_GPUTexture *, bool>> known;
+    for (const SDL_GPUTexture *texture : passing)
+        known.emplace_back(texture, false);
+    const auto wanted = [&](const SDL_GPUTexture *texture) -> bool & {
+        for (auto &[one, wants] : known)
+            if (one == texture)
+                return wants;
+        return known.emplace_back(texture, true).second;
+    };
+    // What a pass samples is seen before its beginning.
+    std::vector<const SDL_GPUTexture *> sampled;
+    for (size_t index = operations.size(); index-- > 0u;) {
+        const size_t at = operations[index];
+        switch (header(at).op) {
+        case Op::BindFragmentSamplers: {
+            const auto *bindings = reinterpret_cast<const SDL_GPUTextureSamplerBinding *>(body(at) + padded(sizeof(ListHead)));
+            for (uint32_t i = 0u; i < reinterpret_cast<const ListHead *>(body(at))->count; ++i)
+                sampled.push_back(bindings[i].texture);
+            break;
+        }
+        case Op::BeginRenderPass: {
+            auto &pass = *reinterpret_cast<RenderPassHead *>(body(at));
+            auto *colors = reinterpret_cast<SDL_GPUColorTargetInfo *>(body(at) + padded(sizeof(RenderPassHead)));
+            const bool limited = index > 0u && header(operations[index - 1u]).op == Op::LimitArea;
+            const auto drop = [&](SDL_GPUTexture *texture, SDL_GPULoadOp load, SDL_GPUStoreOp &store) {
+                bool &wants = wanted(texture);
+                if (!wants && store == SDL_GPU_STOREOP_STORE)
+                    store = SDL_GPU_STOREOP_DONT_CARE;
+                // Who does not care about the pixels does not about those
+                // outside the area either; a clear leaves them.
+                wants = load == SDL_GPU_LOADOP_LOAD || (load == SDL_GPU_LOADOP_CLEAR && limited && wants);
+            };
+            for (uint32_t i = 0u; i < pass.colors; ++i)
+                drop(colors[i].texture, colors[i].load_op, colors[i].store_op);
+            if (pass.hasDepth)
+                drop(pass.depth.texture, pass.depth.load_op, pass.depth.store_op);
+            for (const SDL_GPUTexture *texture : sampled)
+                wanted(texture) = true;
+            sampled.clear();
+            break;
+        }
+        case Op::CopyTexture:
+            wanted(reinterpret_cast<const CopyTextureHead *>(body(at))->source.texture) = true;
+            break;
+        case Op::DownloadFromTexture:
+            wanted(reinterpret_cast<const DownloadTextureHead *>(body(at))->source.texture) = true;
+            break;
+        case Op::Blit:
+            wanted(reinterpret_cast<const SDL_GPUBlitInfo *>(body(at))->source.texture) = true;
+            break;
+        default:
+            break;
+        }
+    }
+}
+
 bool GpuCommands::arrangeInto(GpuCommands &to) const {
     to.clear();
     return Arranger(m_bytes, to).run();

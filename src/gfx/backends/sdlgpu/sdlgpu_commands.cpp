@@ -1,11 +1,51 @@
 #include "gfx/backends/sdlgpu/sdlgpu_commands.h"
 
+#include <cstdlib>
+#include <cstring>
+
 namespace dq8::gfx {
+
+namespace {
+
+// DQ8_GFX_DROPPED=marked: what a pass does not store is wiped in a colour, and
+// a depth, that show if somebody reads it after all. Most desktop drivers keep
+// it, and a mistake would only be seen on a tile-based GPU.
+bool marksDropped() {
+    static const bool marks = [] {
+        const char *value = std::getenv("DQ8_GFX_DROPPED");
+        return value && std::strcmp(value, "marked") == 0;
+    }();
+    return marks;
+}
+
+void markDropped(SDL_GPUCommandBuffer *commands, const SDL_GPUColorTargetInfo *colors, uint32_t count,
+                 const SDL_GPUDepthStencilTargetInfo *depth) {
+    for (uint32_t index = 0u; index < count; ++index) {
+        SDL_GPUColorTargetInfo info = colors[index];
+        if (info.store_op != SDL_GPU_STOREOP_DONT_CARE)
+            continue;
+        info.load_op = SDL_GPU_LOADOP_CLEAR;
+        info.store_op = SDL_GPU_STOREOP_STORE;
+        info.clear_color = {1.0f, 0.0f, 1.0f, 1.0f};
+        SDL_EndGPURenderPass(SDL_BeginGPURenderPass(commands, &info, 1u, nullptr));
+    }
+    if (depth && depth->store_op == SDL_GPU_STOREOP_DONT_CARE) {
+        SDL_GPUDepthStencilTargetInfo info = *depth;
+        info.load_op = SDL_GPU_LOADOP_CLEAR;
+        info.store_op = SDL_GPU_STOREOP_STORE;
+        info.clear_depth = 1.0f; // in front of everything
+        SDL_EndGPURenderPass(SDL_BeginGPURenderPass(commands, nullptr, 0u, &info));
+    }
+}
+
+} // namespace
 
 bool GpuCommands::replay(SDL_GPUCommandBuffer *commands) const {
     using namespace gpu;
     SDL_GPURenderPass *render = nullptr;
     SDL_GPUCopyPass *copy = nullptr;
+    const RenderPassHead *begun = nullptr; // the pass being told
+    const SDL_GPUColorTargetInfo *colors = nullptr;
     bool complete = true;
     const uint8_t *at = m_bytes.data();
     const uint8_t *const end = at + m_bytes.size();
@@ -23,7 +63,9 @@ bool GpuCommands::replay(SDL_GPUCommandBuffer *commands) const {
         switch (op) {
         case Op::BeginRenderPass: {
             const auto &pass = DQ8_HEAD(RenderPassHead);
-            render = SDL_BeginGPURenderPass(commands, DQ8_LIST(RenderPassHead, SDL_GPUColorTargetInfo), pass.colors,
+            begun = &pass;
+            colors = DQ8_LIST(RenderPassHead, SDL_GPUColorTargetInfo);
+            render = SDL_BeginGPURenderPass(commands, colors, pass.colors,
                                             pass.hasDepth ? &pass.depth : nullptr);
             complete = complete && render;
             continue;
@@ -59,6 +101,8 @@ bool GpuCommands::replay(SDL_GPUCommandBuffer *commands) const {
             case Op::EndRenderPass:
                 SDL_EndGPURenderPass(render);
                 render = nullptr;
+                if (marksDropped())
+                    markDropped(commands, colors, begun->colors, begun->hasDepth ? &begun->depth : nullptr);
                 break;
             case Op::BindPipeline: SDL_BindGPUGraphicsPipeline(render, DQ8_HEAD(PipelineHead).pipeline); break;
             case Op::SetViewport: SDL_SetGPUViewport(render, &DQ8_HEAD(SDL_GPUViewport)); break;

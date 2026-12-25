@@ -201,6 +201,9 @@ public:
     // rectangle of its targets (physical pixels), so a tile-based GPU need not
     // load and store the rest. Without the project's SDL it covers them all.
     void limitNextPass(uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1);
+    // Targets whose contents nobody needs after the work noted so far. Holds
+    // until the next call, or until that is submitted.
+    std::vector<SDL_GPUTexture *> &passingTargets() { return m_work.passing; }
     // Ends one operation in commands(). Submits when much is already queued,
     // or always with DQ8_GFX_SUBMIT_EACH=1.
     // `work`: how much was recorded, in draws or anything of that size.

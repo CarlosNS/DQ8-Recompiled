@@ -33,6 +33,10 @@ public:
     // The same work with fewer render passes (sdlgpu_arrange.cpp). False: `to`
     // is not to be used.
     bool arrangeInto(GpuCommands &to) const;
+    // Has no pass write back to memory what nobody reads: a tile-based GPU
+    // sends every target it stores over the memory bus. That is what a later
+    // pass starts without, and the last contents of the `passing` textures.
+    void dropStores(const std::vector<SDL_GPUTexture *> &passing);
     // Whole operations of another list.
     void append(const uint8_t *operations, size_t bytes) {
         m_bytes.insert(m_bytes.end(), operations, operations + bytes);

@@ -56,6 +56,12 @@ bool arrangesPasses() {
     return arranges;
 }
 
+// DQ8_GFX_STORE_ALL=1: every pass keeps all its targets, to compare.
+bool dropsStores() {
+    static const bool drops = std::getenv("DQ8_GFX_STORE_ALL") == nullptr;
+    return drops;
+}
+
 // Adds the time it lives to a total.
 class Timed {
 public:
@@ -270,7 +276,10 @@ bool GpuSubmitter::perform(Job &job) {
             work.makeCopies();
             submitted = work.early.replay(commands);
             const bool arranged = arrangesPasses() && work.main.arrangeInto(m_arranged);
-            submitted = (arranged ? m_arranged : work.main).replay(commands) && submitted;
+            GpuCommands &main = arranged ? m_arranged : work.main;
+            if (dropsStores())
+                main.dropStores(work.passing);
+            submitted = main.replay(commands) && submitted;
         }
         {
             Timed timed(gpuSubmissionTimes().gpu);
@@ -284,6 +293,7 @@ bool GpuSubmitter::perform(Job &job) {
     const uint64_t serial = work.serial;
     work.early.clear();
     work.main.clear();
+    work.passing.clear();
     if (fence) {
         std::lock_guard lock(m_runningMutex);
         m_running.push_back({fence, serial});

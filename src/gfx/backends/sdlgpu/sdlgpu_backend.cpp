@@ -3846,6 +3846,8 @@ struct SdlGpuBackend::Impl {
         if (!device.valid())
             return setError("SDL GPU device is not available");
 
+        // The spare ones are taken again.
+        device.passingTargets().clear();
         simplifyBlends();
         // Every target must agree with local memory before it is drawn into.
         std::string error;
@@ -4087,6 +4089,8 @@ struct SdlGpuBackend::Impl {
         }
 
         endPass();
+        for (const SpareTarget &spare : spareTargets)
+            device.passingTargets().push_back(spare.texture);
         device.noteUse(vertexUploads);
         if (!device.finishCommands(static_cast<uint32_t>(batches.size())))
             return setError(std::string("SDL_SubmitGPUCommandBuffer(draw): ") + SDL_GetError());
