@@ -235,7 +235,16 @@ private:
         uint64_t ownFrame = 0u;
         // `own` is a colour target too, so it can be built on the GPU.
         bool renderable = false;
+        // share() found nothing for what is dirty: the next update need not ask.
+        bool shareTried = false;
     };
+    // Textures that queued or noted draws may still read, see renewOwn.
+    struct Retired {
+        SDL_GPUTexture *texture;
+        uint32_t width, height;
+        uint64_t serial, queue, frame;
+    };
+    std::vector<Retired> m_retired;
 
     // A texture-shaped rectangle of local memory that has held one host write,
     // and nothing else, since `pages` were last invalidated.
@@ -268,6 +277,7 @@ private:
     SDL_GPUTexture *createTexture(const GsTextureKey &key, SDL_GPUTextureUsageFlags usage, std::string &error);
     void setContent(Entry &entry, Content *content);
     bool findDirty(const GsTextureKey &key, Entry &entry, std::string &error);
+    bool renewOwn(const GsTextureKey &key, Entry &entry);
     bool share(const GsTextureKey &key, Entry &entry, bool &settled, std::string &error);
     // Brings the entry up to date: from a texture that already shows the same,
     // else re-expanding and re-uploading only `entry.dirty`.

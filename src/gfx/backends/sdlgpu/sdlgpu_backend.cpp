@@ -708,8 +708,15 @@ struct SdlGpuBackend::Impl {
     std::vector<PendingTarget> pendingTargets;
     // Every page of every surface the queued batches draw into, test depth
     // against or sample: while a write to local memory stays clear of them,
-    // the queue can wait.
-    GsPageSet pendingSurfacePages{};
+    // the queue can wait. pendingHighPages: those of the surfaces that have
+    // the fourth byte of each word, which is where the game keeps textures
+    // under its depth buffer.
+    GsPageSet pendingSurfacePages{}, pendingHighPages{};
+    void noteSurfacePages(const GsSurface &surface, const GsPageSet &pages) {
+        pendingSurfacePages |= pages;
+        if ((gsByteLanes(surface.psm) & kGsHighByte) != 0u)
+            pendingHighPages |= pages;
+    }
     // Changes when the queue empties, for the texture cache to know which
     // textures the queued batches hold.
     uint64_t queueSerial = 1u;
@@ -730,6 +737,7 @@ struct SdlGpuBackend::Impl {
         pendingPages.reset();
         pendingTargets.clear();
         pendingSurfacePages.reset();
+        pendingHighPages.reset();
         ++queueSerial;
     }
 
@@ -925,7 +933,7 @@ struct SdlGpuBackend::Impl {
     // draws had not happened yet, and the draws would then be applied on top.
     // `psm` is the format local memory is accessed through.
     bool settleFor(const GsPageSet &pages, uint32_t psm, bool hostWrite = false, const GsPageSet &covered = {}) {
-        if (!flushDrawsUsing(pages))
+        if (!flushDrawsUsing(pages, gsByteLanes(psm)))
             return false;
         std::string error;
         if (!(hostWrite ? targets->resolveForHostWrite(pages, error, covered, psm)
@@ -936,7 +944,11 @@ struct SdlGpuBackend::Impl {
 
     // Flushes when the queue involves any surface over these pages. Each flush
     // ends a render pass, and DQ8 sends textures between the draws of a frame.
-    bool flushDrawsUsing(const GsPageSet &pages) {
+    // `lanes`: the bytes of each word that change (gsByteLanes).
+    bool flushDrawsUsing(const GsPageSet &pages, uint32_t lanes = kGsAllBytes) {
+        static const bool anyByte = std::getenv("DQ8_GFX_FLUSH_ANY_BYTE") != nullptr;
+        if (lanes == kGsHighByte && !anyByte && (pendingHighPages & pages).none())
+            return true;
         return (pendingSurfacePages & pages).none() || flushDraws();
     }
 
@@ -1758,7 +1770,7 @@ struct SdlGpuBackend::Impl {
             }
             draw.indexCount = static_cast<uint32_t>(indices.size()) - draw.firstIndex;
             // Of the source just the pages it reads: they are the same ones.
-            pendingSurfacePages |= color.pages | draw.writtenPages;
+            noteSurfacePages(color, color.pages | draw.writtenPages);
             notePending(&color, draw.writtenPages);
             batches.push_back(draw);
         }
@@ -2258,13 +2270,13 @@ struct SdlGpuBackend::Impl {
             alphaDraw.snapshot = false;
         }
 
-        pendingSurfacePages |= color->pages;
+        noteSurfacePages(*color, color->pages);
         if (depth)
-            pendingSurfacePages |= depth->pages;
+            noteSurfacePages(*depth, depth->pages);
         if (draw.source)
-            pendingSurfacePages |= draw.source->pages;
+            noteSurfacePages(*draw.source, draw.source->pages);
         if (draw.snapshotOf)
-            pendingSurfacePages |= draw.snapshotOf->pages | tailPages;
+            noteSurfacePages(*draw.snapshotOf, draw.snapshotOf->pages | tailPages);
 
         if (!alphaPass && !color->needsUpload.empty() && draw.source != color && draw.snapshotOf != color &&
             overwritesPixels(batch, *color, test)) {
@@ -5554,7 +5566,8 @@ void SdlGpuBackend::BeginTransfer(const GSTransferCommand &command) {
                     command.trxpos.dsax, command.trxpos.dsay);
         if ((m_impl->pendingSurfacePages & pages).any())
             ++m_impl->stats.transferFlushes;
-        if (!m_impl->flushDrawsUsing(pages)) return;
+        if (!m_impl->flushDrawsUsing(pages, command.direction == 0u ? gsByteLanes(command.bitbltbuf.dpsm)
+                                                                    : kGsAllBytes)) return;
         m_impl->blockWrite = command.direction == 0u &&
             m_impl->targets->canPatchHostBlocks(pages, command.bitbltbuf.dpsm, command.bitbltbuf.dbp,
                                                 command.bitbltbuf.dbw, Impl::writtenRegion(command));

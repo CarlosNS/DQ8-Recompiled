@@ -275,7 +275,10 @@ void GsTextureCache::reset() {
             (void)key;
             m_device.release(content.texture);
         }
+        for (const Retired &old : m_retired)
+            m_device.release(old.texture);
     }
+    m_retired.clear();
     m_entries.clear();
     m_contents.clear();
     m_names.clear();
@@ -296,6 +299,12 @@ void GsTextureCache::endFrame() {
             entry.renderable = false;
         }
     }
+    std::erase_if(m_retired, [&](const Retired &old) {
+        if (!stale(old.frame))
+            return false;
+        m_device.release(old.texture);
+        return true;
+    });
     // DQ8 leaves its addresses behind from one scene to the next. After a while
     // the cache was full of them, and cleared itself in the middle of a frame.
     if (m_entries.size() > kManyEntries) {
@@ -568,9 +577,49 @@ bool GsTextureCache::changeAffectsQueue(const GSDrawState &state, uint64_t queue
     const auto found = m_entries.find(key);
     if (found == m_entries.end() || found->second.ownQueue != queue)
         return false;
+    Entry &entry = found->second;
+    if (!findDirty(key, entry, error))
+        return true;
     // Another shared texture in its place leaves the one the queue holds alone.
     bool settled = false;
-    return !findDirty(key, found->second, error) || !share(key, found->second, settled, error) || !settled;
+    if (!share(key, entry, settled, error))
+        return true;
+    static const bool wait = std::getenv("DQ8_GFX_FLUSH_FOR_TEXTURES") != nullptr;
+    if (settled || wait)
+        return !settled;
+    // So does a new one of its own.
+    if (!renewOwn(key, entry))
+        return true;
+    entry.shareTried = true;
+    return false;
+}
+
+// Leaves the entry's texture to the draws that have it and gives the entry
+// another, to be filled whole: changing the old one would have to wait for
+// them, and would keep what is drawn before and after in separate passes.
+// Not if a render target holds the texels: it is dearer to read all of them.
+bool GsTextureCache::renewOwn(const GsTextureKey &key, Entry &entry) {
+    if (!entry.own || entry.renderable)
+        return false;
+    GsPageSet pages;
+    markTexelPages(key, pages);
+    if (m_targets.ownsAny(pages, gsByteLanes(key.psm)))
+        return false;
+    m_retired.push_back({entry.own, key.width, key.height, entry.ownSerial, entry.ownQueue, m_frame});
+    entry.own = nullptr;
+    for (size_t i = 0u; i < m_retired.size(); ++i) {
+        const Retired &old = m_retired[i];
+        if (old.width != key.width || old.height != key.height || old.serial == m_device.serial() ||
+            old.queue == entry.ownQueue || old.frame == m_frame)
+            continue;
+        entry.own = old.texture;
+        m_retired[i] = m_retired.back();
+        m_retired.pop_back();
+        break;
+    }
+    entry.ownSerial = 0u;
+    entry.dirty = {0u, 0u, key.width, key.rows};
+    return true;
 }
 
 // Turns the pages written since the last use into the texels to refresh.
@@ -1200,10 +1249,15 @@ bool GsTextureCache::update(const GsTextureKey &key, Entry &entry, std::string &
     m_stats.texelsUpdated += static_cast<uint64_t>(entry.dirty.width()) * entry.dirty.height();
 
     bool settled = false;
-    if (!share(key, entry, settled, error))
+    m_rawWhole = false;
+    if (!std::exchange(entry.shareTried, false) && !share(key, entry, settled, error))
         return false;
     if (settled)
         return true;
+    // Small ones only: a movie's is patched.
+    static const bool inPlace = std::getenv("DQ8_GFX_FLUSH_FOR_TEXTURES") != nullptr;
+    if (!inPlace && !entry.content && entry.ownSerial == m_device.serial() && key.width * key.height <= 256u * 256u)
+        renewOwn(key, entry);
     if (!expandFromTarget(key, entry, entry.dirty, settled, error))
         return false;
     if (settled) {
