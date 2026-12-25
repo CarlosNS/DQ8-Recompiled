@@ -12,6 +12,7 @@
 #include <cstring>
 #include <future>
 #include <mutex>
+#include <random>
 #include <stdexcept>
 #include <thread>
 
@@ -617,22 +618,48 @@ void primitiveRuns()
                 probe.runs[3] == 1, "runs are not grouped by state and rounding");
 }
 
+// Takes every primitive whole.
+struct WholeProbe final : Probe
+{
+    using Probe::Probe;
+    void Submit(const GSPrimitiveBatch &batch) override { all.push_back(batch); }
+    std::vector<GSPrimitiveBatch> all;
+};
+
+void requireSame(const std::vector<GSPrimitiveBatch> &sent, const std::vector<GSPrimitiveBatch> &expected)
+{
+    // A triangle of a strip or a fan may come as one on its own; so may a line.
+    const auto kind = [](const GSPrimitiveBatch &batch) {
+        const GSPrimType type = batch.state.prim.type;
+        return type == GS_PRIM_TRISTRIP || type == GS_PRIM_TRIFAN ? GS_PRIM_TRIANGLE
+               : type == GS_PRIM_LINESTRIP                        ? GS_PRIM_LINE
+                                                                  : type;
+    };
+    require(sent.size() == expected.size(), "the frontend's short way lost primitives");
+    for (size_t i = 0u; i < sent.size(); ++i) {
+        const GSPrimitiveBatch &a = sent[i], &b = expected[i];
+        require(a.vertexCount == b.vertexCount && kind(a) == kind(b) && a.state.prim.iip == b.state.prim.iip &&
+                    a.state.prim.tme == b.state.prim.tme && a.state.context.alpha == b.state.context.alpha,
+                "the frontend's short way changed the state");
+        for (uint32_t v = 0u; v < a.vertexCount; ++v) {
+            const GSVertex &p = a.vertices[v], &q = b.vertices[v];
+            require(p.x == q.x && p.y == q.y && p.z == q.z && p.r == q.r && p.g == q.g && p.b == q.b && p.a == q.a &&
+                        p.q == q.q && p.s == q.s && p.t == q.t && p.u == q.u && p.v == q.v && p.fog == q.fog,
+                    "the frontend's short way changed the vertices");
+        }
+    }
+}
+
 // What the frontend sends without its state again is what it sends whole.
 void frontendStrips()
 {
-    struct Whole final : Probe
-    {
-        using Probe::Probe;
-        void Submit(const GSPrimitiveBatch &batch) override { all.push_back(batch); }
-        std::vector<GSPrimitiveBatch> all;
-    };
     Record record, wholeRecord;
     Gate gate;
     record.drawGate = &gate;
     auto target = std::make_unique<RunProbe>(record);
     RunProbe &probe = *target;
-    auto whole = std::make_unique<Whole>(wholeRecord);
-    Whole &expected = *whole;
+    auto whole = std::make_unique<WholeProbe>(wholeRecord);
+    WholeProbe &expected = *whole;
     std::vector<uint8_t> vram(4u * 1024u * 1024u);
     GSRegisters registers{};
     GS shared, plain;
@@ -667,20 +694,74 @@ void frontendStrips()
     vertices(5000u); // more than one lot
     gate.release();
     write(GS_REG_FINISH, 0u);
-    require(probe.all.size() == expected.all.size(), "the frontend's short way lost primitives");
-    for (size_t i = 0u; i < probe.all.size(); ++i) {
-        const GSPrimitiveBatch &a = probe.all[i], &b = expected.all[i];
-        require(a.vertexCount == b.vertexCount && a.state.prim.type == b.state.prim.type &&
-                    a.state.context.alpha == b.state.context.alpha,
-                "the frontend's short way changed the state");
-        for (uint32_t v = 0u; v < a.vertexCount; ++v) {
-            const GSVertex &p = a.vertices[v], &q = b.vertices[v];
-            require(p.x == q.x && p.y == q.y && p.z == q.z && p.r == q.r && p.g == q.g && p.b == q.b && p.a == q.a &&
-                        p.u == q.u && p.v == q.v,
-                    "the frontend's short way changed the vertices");
-        }
-    }
+    requireSame(probe.all, expected.all);
     require(probe.kept * 2u < probe.copies, "the triangles of a strip do not share vertices");
+}
+
+// The vertices of a PACKED tag are taken together: the same primitives as
+// from one register after another, whatever comes before and after them.
+void packedVertices()
+{
+    Record record, wholeRecord;
+    auto target = std::make_unique<RunProbe>(record);
+    RunProbe &probe = *target;
+    auto whole = std::make_unique<WholeProbe>(wholeRecord);
+    WholeProbe &expected = *whole;
+    std::vector<uint8_t> vram(4u * 1024u * 1024u);
+    GSRegisters registers{};
+    GS packed, plain;
+    packed.init(vram.data(), static_cast<uint32_t>(vram.size()), &registers);
+    plain.init(vram.data(), static_cast<uint32_t>(vram.size()), &registers);
+    packed.setDebugHistoryPaused(true);
+    plain.setDebugHistoryPaused(false); // one register after another
+    packed.setRasterBackend(std::make_unique<GSThreadedBackend>(std::move(target)));
+    plain.setRasterBackend(std::move(whole));
+
+    std::mt19937 random(7u);
+    const auto upTo = [&](uint32_t most) { return static_cast<uint32_t>(random() % (most + 1u)); };
+    constexpr uint64_t kLayouts[] = {0x412u, 0x512u, 0x51u, 0x5u, 0x513u, 0x4u, 0x5512u, 0xE412u};
+    for (uint32_t tag = 0u; tag < 4000u; ++tag) {
+        std::vector<uint64_t> packet;
+        const uint64_t layout = kLayouts[upTo(7u)];
+        const uint32_t registersEach = layout > 0xFFFu ? 4u : layout > 0xFFu ? 3u : layout > 0xFu ? 2u : 1u;
+        const uint32_t loops = tag % 100u == 0u ? 400u : upTo(12u);
+        // Now and then a new primitive, of another type or just another start.
+        const bool begins = upTo(2u) != 0u;
+        const uint64_t prim = upTo(6u) | (upTo(9u) == 0u ? 8u : 0u) | 16u;
+        packet.push_back(loops | (begins ? (1ull << 46u) | (prim << 47u) : 0ull) | (uint64_t(registersEach) << 60u));
+        packet.push_back(layout);
+        for (uint32_t i = 0u; i < loops * registersEach; ++i) {
+            const uint32_t reg = (layout >> (4u * (i % registersEach))) & 15u;
+            uint64_t lo = random() | (uint64_t(random()) << 32u), hi = random() | (uint64_t(random()) << 32u);
+            if (reg == 2u) {
+                const float s = float(upTo(1000u)) / 7.0f, t = float(upTo(1000u)) / 9.0f, q = float(upTo(3u));
+                uint32_t bits[3];
+                std::memcpy(&bits[0], &s, 4u);
+                std::memcpy(&bits[1], &t, 4u);
+                std::memcpy(&bits[2], &q, 4u);
+                lo = bits[0] | (uint64_t(bits[1]) << 32u);
+                hi = bits[2];
+            } else if (reg == 4u || reg == 5u) {
+                hi &= ~(1ull << 47u);
+                if (upTo(5u) == 0u)
+                    hi |= 1ull << 47u; // draws nothing
+            } else if (reg == 14u) { // another register: the blend
+                lo = upTo(1u) ? 0x42u : 0x48u;
+                hi = GS_REG_ALPHA_1;
+            }
+            packet.push_back(lo);
+            packet.push_back(hi);
+        }
+        const auto *const bytes = reinterpret_cast<const uint8_t *>(packet.data());
+        // A few end too soon.
+        const uint32_t size = static_cast<uint32_t>(packet.size() * 8u) - (loops > 1u && upTo(30u) == 0u ? 16u : 0u);
+        packed.processGIFPacket(bytes, size);
+        plain.processGIFPacket(bytes, size);
+    }
+    packed.writeRegister(GS_REG_FINISH, 0u);
+    plain.writeRegister(GS_REG_FINISH, 0u);
+    require(expected.all.size() > 5000u, "the packed vertices draw next to nothing");
+    requireSame(probe.all, expected.all);
 }
 
 int main()
@@ -693,6 +774,7 @@ int main()
     boundedQueue();
         primitiveRuns();
         frontendStrips();
+        packedVertices();
         presentationBarrier();
         shutdownAndFailure();
         orderedPresentationTicket();

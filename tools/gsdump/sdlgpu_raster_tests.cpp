@@ -34,6 +34,7 @@
 #include <utility>
 #include <cstdlib>
 #include <cstring>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -2386,6 +2387,86 @@ bool sharp2dCase(Harness &harness) {
     return true;
 }
 
+// Runs of triangles against the same ones each on its own: shaded strips, and
+// shadow volumes that add one and take one away in turns.
+bool triangleRunsCase(Harness &harness) {
+    struct Run {
+        GSDrawState state;
+        std::vector<GSVertex> vertices;
+        std::vector<uint32_t> firsts;
+    };
+    // In 15100 the state goes back to that of the open batch after a run that
+    // draws nothing, and in 8050 much later.
+    for (const uint32_t seed : {100u, 50u, 15100u, 8050u}) {
+        const uint32_t percent = seed % 1000u;
+        std::mt19937 random(seed);
+        const auto upTo = [&](uint32_t most) { return static_cast<uint32_t>(random() % (most + 1u)); };
+        std::vector<Run> runs;
+        for (uint32_t i = 0u; i < 200u; ++i) {
+            Run run;
+            run.state = baseState();
+            run.state.prim.type = GS_PRIM_TRIANGLE;
+            run.state.prim.iip = true;
+            // Now and then shaded triangles, or a wider change of state.
+            const bool counts = upTo(40u) != 0u;
+            if (counts) {
+                run.state.prim.abe = true;
+                run.state.context.alpha = i & 1u ? 0x42u : 0x48u;
+                run.state.context.zbuf.zmask = true;
+            }
+            if (upTo(60u) == 0u)
+                run.state.context.scissor.x1 = 90u;
+            const uint32_t triangles = i == 60u || i == 61u ? 60u : 1u + upTo(3u);
+            const float size = i % 3u == 0u ? 6.0f : 60.0f;
+            const float left = float(upTo(100u)), top = float(upTo(40u));
+            for (uint32_t v = 0u; v < triangles + 2u; ++v) {
+                const uint32_t color = counts ? rgba(1u, 1u, 1u, 0x80u) : rgba(uint8_t(100u + upTo(40u)), 120u, 130u, 0x80u);
+                run.vertices.push_back(vertex(left + size * float(upTo(255u)) / 256.0f,
+                                              top + size * float(upTo(255u)) / 256.0f, 1u + upTo(1000u), color));
+                // Some of a strip are left out.
+                if (v < triangles && (v == 0u || upTo(7u) != 0u))
+                    run.firsts.push_back(v);
+            }
+            runs.push_back(std::move(run));
+        }
+        std::vector<uint8_t> images[2];
+        uint64_t batches[2] = {};
+        for (int together = 0; together < 2; ++together) {
+            harness.gpu->setResolutionPercent(percent);
+            harness.begin(0x80u);
+            for (const Run &run : runs) {
+                if (together) {
+                    harness.gpu->SubmitRun(run.state, {run.vertices.data(), run.firsts.data(), run.firsts.size(), 3u});
+                    continue;
+                }
+                GSPrimitiveBatch batch{};
+                batch.state = run.state;
+                batch.vertexCount = 3u;
+                for (const uint32_t first : run.firsts) {
+                    std::copy_n(run.vertices.begin() + first, 3u, batch.vertices.begin());
+                    harness.gpu->Submit(batch);
+                }
+            }
+            harness.finish();
+            if (reportBackendError(harness, "triangle runs"))
+                return false;
+            images[together] = harness.snapshot;
+            batches[together] = harness.gpu->stats().batches;
+        }
+        harness.gpu->setResolutionPercent(100u);
+        if (images[0] != images[1]) {
+            std::fprintf(stderr, "FAIL: triangle runs: not the picture of one after another at %u %%\n", percent);
+            return false;
+        }
+        if (images[0] == std::vector<uint8_t>(kVramBytes, 0x80u) || batches[1] * 2u > batches[0]) {
+            std::fprintf(stderr, "FAIL: triangle runs: %llu batches, %llu one after another\n",
+                         static_cast<unsigned long long>(batches[1]), static_cast<unsigned long long>(batches[0]));
+            return false;
+        }
+    }
+    return true;
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -2448,6 +2529,7 @@ int main(int argc, char **argv) {
         {"layerCopiesCase", [&] { return layerCopiesCase(harness); }},
         {"targetRowCase", [&] { return targetRowCase(harness); }},
         {"sharp2dCase", [&] { return sharp2dCase(harness); }},
+        {"triangleRunsCase", [&] { return triangleRunsCase(harness); }},
     };
     int failed = 0;
     for (const auto &[name, run] : cases) {

@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -289,18 +290,13 @@ GsRegion primitiveBounds(const Primitive &batch, const GSContext &context) {
 // of triangles, and each took a place in the vertex buffer and a turn of the
 // GPU for nothing. `offset` and `scale` turn a GS position into one where the
 // centres of the target's pixels are whole numbers.
-template <typename Primitive>
-bool missesPixels(const Primitive &triangle, float offsetX, float offsetY, float scale) {
+// The three corners are given in that way, see samplePosition().
+inline bool missesPixels(const float (&x)[3], const float (&y)[3]) {
     // The GPU rounds positions to 1/16 of a pixel or finer. Whatever comes this
     // near to a centre is left to it.
     constexpr float kNear = 0.035f;
     // More pixels to look at than this, and it hardly ever misses them all.
     constexpr float kMostSpan = 3.0f;
-    float x[3], y[3];
-    for (uint32_t i = 0u; i < 3u; ++i) {
-        x[i] = (triangle.vertices[i].x - offsetX + 0.5f) * scale - 0.5f;
-        y[i] = (triangle.vertices[i].y - offsetY + 0.5f) * scale - 0.5f;
-    }
     const float left = std::min(std::min(x[0], x[1]), x[2]) - kNear, right = std::max(std::max(x[0], x[1]), x[2]) + kNear;
     const float top = std::min(std::min(y[0], y[1]), y[2]) - kNear, bottom = std::max(std::max(y[0], y[1]), y[2]) + kNear;
     // Also where one of them is not a number.
@@ -326,6 +322,20 @@ bool missesPixels(const Primitive &triangle, float offsetX, float offsetY, float
         }
     }
     return true;
+}
+
+inline float samplePosition(float position, float offset, float scale) {
+    return (position - offset + 0.5f) * scale - 0.5f;
+}
+
+template <typename Primitive>
+bool missesPixels(const Primitive &triangle, float offsetX, float offsetY, float scale) {
+    float x[3], y[3];
+    for (uint32_t i = 0u; i < 3u; ++i) {
+        x[i] = samplePosition(triangle.vertices[i].x, offsetX, scale);
+        y[i] = samplePosition(triangle.vertices[i].y, offsetY, scale);
+    }
+    return missesPixels(x, y);
 }
 
 GsRegion primitiveBounds(const GSPrimitiveBatch &batch) {
@@ -682,6 +692,7 @@ struct SdlGpuBackend::Impl {
     }
     void clearBatches() {
         batches.clear();
+        counts.open = counts.known = false;
         blurLayers.clear();
         pendingPages.reset();
         pendingTargets.clear();
@@ -1628,7 +1639,11 @@ struct SdlGpuBackend::Impl {
     // `rows` rows.
     template <typename Primitive>
     static bool samplesFirstRows(const Primitive &batch, const GSDrawState &state, uint32_t rows) {
-        const GsClampState wrap = gsDecodeClamp(state.context.clamp);
+        return samplesFirstRows(batch, state, gsDecodeClamp(state.context.clamp), rows);
+    }
+
+    template <typename Primitive>
+    static bool samplesFirstRows(const Primitive &batch, const GSDrawState &state, const GsClampState &wrap, uint32_t rows) {
         if (wrap.wrapV > kWrapClamp)
             return wrap.wrapV == kWrapRegionClamp && wrap.maxV < rows;
         for (uint8_t i = 0u; i < batch.vertexCount; ++i) {
@@ -1717,6 +1732,8 @@ struct SdlGpuBackend::Impl {
 
     void submitWhole(const GSPrimitiveBatch &batch) {
         repeat.valid = false;
+        closeCounts();
+        counts.known = false;
         ++stats.primitivesSubmitted;
         ++primitivesSubmitted;
         noteTransferInterrupted();
@@ -2338,7 +2355,7 @@ struct SdlGpuBackend::Impl {
     // the last two of the primitive before.
     template <typename Primitive>
     bool submitRepeat(const Primitive &triangle, bool goesOn = false) {
-        if (!repeat.valid || triangle.vertexCount != repeat.corners)
+        if (!repeat.valid || triangle.vertexCount != repeat.corners || counts.open)
             return false;
         const GSContext &context = repeat.state.context;
         static const bool all = std::getenv("DQ8_GFX_ALL_TRIANGLES") != nullptr;
@@ -2403,11 +2420,17 @@ struct SdlGpuBackend::Impl {
             first->vertexAlpha.merge(alpha);
             first->written.merge(written);
         }
-        // As gsMarkPages does, but nearly always they are marked already.
-        const uint32_t lastRow = (written.y1 - 1u) / repeat.page.height;
-        const uint32_t lastColumn = (written.x1 - 1u) / repeat.page.width;
-        for (uint32_t row = written.y0 / repeat.page.height; row <= lastRow; ++row) {
-            for (uint32_t column = written.x0 / repeat.page.width; column <= lastColumn; ++column) {
+        markDrawnPages(last, first, written.x0 / repeat.page.width, (written.x1 - 1u) / repeat.page.width,
+                       written.y0 / repeat.page.height, (written.y1 - 1u) / repeat.page.height);
+        return true;
+    }
+
+    // As gsMarkPages does, but nearly always they are marked already. Columns
+    // and rows of pages of the target, the last ones included.
+    void markDrawnPages(DrawBatch &last, DrawBatch *first, uint32_t firstColumn, uint32_t lastColumn,
+                        uint32_t firstRow, uint32_t lastRow) {
+        for (uint32_t row = firstRow; row <= lastRow; ++row) {
+            for (uint32_t column = firstColumn; column <= lastColumn; ++column) {
                 const uint32_t page = (repeat.firstPage + row * repeat.pagesPerRow + column) % kGsPageCount;
                 if (last.writtenPages.test(page))
                     continue;
@@ -2421,15 +2444,260 @@ struct SdlGpuBackend::Impl {
                     repeat.valid = false;
             }
         }
+    }
+
+    // The two states a shadow volume goes back and forth between (see
+    // countsInto): each change would be a primitive on the long way and a batch
+    // of its own, a thousand times in a picture of the first town. While
+    // `open`, the last two batches are theirs, each with room for kMaxRun
+    // vertices, and `repeat` is that of `kinds[current]`.
+    struct CountPair {
+        bool known = false;
+        bool open = false;
+        uint32_t current = 0u;
+        Repeat other;
+        DrawBatch kinds[2];
+    };
+    CountPair counts;
+    uint64_t flushes = 0u;
+
+    void openCounts() {
+        closeCounts();
+        for (DrawBatch &kind : counts.kinds) {
+            kind.firstVertex = static_cast<uint32_t>(vertices.size());
+            vertices.resize(vertices.size() + kMaxRun);
+            batches.push_back(kind);
+            ++stats.batches;
+        }
+        counts.open = true;
+        repeat.converted = false;
+    }
+
+    // Leaves no empty batch, and the vertices of the last one at the end:
+    // the next primitive may go on with it.
+    void closeCounts() {
+        if (!std::exchange(counts.open, false))
+            return;
+        const DrawBatch second = batches.back();
+        batches.pop_back();
+        if (batches.back().vertexCount == 0u)
+            batches.pop_back();
+        if (second.vertexCount != 0u)
+            batches.push_back(second);
+        // At least the two batches that made them known are still before them.
+        vertices.resize(batches.back().firstVertex + batches.back().vertexCount);
+    }
+
+    // Whether the state is that of the other kind; from here on it is `repeat`'s.
+    bool swapCounts(const GSDrawState &state) {
+        if (!counts.known || !repeat.valid || std::memcmp(&counts.other.state, &state, sizeof(state)) != 0)
+            return false;
+        std::swap(repeat, counts.other);
+        counts.current ^= 1u;
+        repeat.converted = false;
+        if (!counts.open)
+            openCounts();
         return true;
     }
 
+    // The long way for a triangle that may turn out to be of the other kind
+    // than those before it.
+    void submitOtherCount(const GSPrimitiveBatch &batch) {
+        const auto counting = [&] {
+            const DrawBatch &last = batches.back();
+            return repeat.valid && !repeat.pair && repeat.corners == 3u && countsInto(last) && !last.overwrites &&
+                   last.overwritten.empty() && last.replacedLast.empty();
+        };
+        // The same but for the blend.
+        const GSDrawState &before = repeat.state;
+        const size_t alphaAt = offsetof(GSDrawState, context) + offsetof(GSContext, alpha);
+        const size_t alphaEnd = alphaAt + sizeof(before.context.alpha);
+        const auto bytes = [](const GSDrawState &state) { return reinterpret_cast<const char *>(&state); };
+        if (counts.open || !counting() || std::memcmp(bytes(before), bytes(batch.state), alphaAt) != 0 ||
+            std::memcmp(bytes(before) + alphaEnd, bytes(batch.state) + alphaEnd, sizeof(before) - alphaEnd) != 0) {
+            submitWhole(batch);
+            return;
+        }
+        counts.other = repeat;
+        counts.kinds[0] = batches.back();
+        const size_t batchesBefore = batches.size();
+        const uint64_t flushesBefore = flushes;
+        submitWhole(batch);
+        if (flushes != flushesBefore || batches.size() != batchesBefore + 1u || !counting() ||
+            batches.back().color != counts.kinds[0].color || batches.back().depth != counts.kinds[0].depth)
+            return;
+        counts.kinds[1] = batches.back();
+        for (DrawBatch &kind : counts.kinds) {
+            kind.vertexCount = 0u;
+            kind.written.clear();
+            kind.writtenPages.reset();
+            kind.vertexAlpha = {255u, 0u};
+        }
+        counts.current = 1u;
+        counts.known = true;
+    }
+
+    // submitRepeat() for the triangles of a run from `i` on, with all that is
+    // the same for each of them worked out once and what a strip's triangles
+    // share kept. Returns the first one that has to go the long way, that
+    // comes after the repeats ended, or that found the room of openCounts()
+    // taken.
+    size_t submitTriangles(const GSRunPrimitives &primitives, size_t i) {
+        static const bool everyTriangle = std::getenv("DQ8_GFX_ALL_TRIANGLES") != nullptr;
+        const GSDrawState &state = repeat.state;
+        const GSContext &context = state.context;
+        const GSVertex *const all = primitives.vertices;
+        const float offsetX = repeat.offsetX, offsetY = repeat.offsetY, sampleScale = repeat.sampleScale;
+        const bool skipsMissed = sampleScale != 0.0f && !everyTriangle;
+        const uint32_t endX = context.scissor.x1 + 1u, endY = context.scissor.y1 + 1u;
+        const float lowX = static_cast<float>(context.scissor.x0), highX = static_cast<float>(endX);
+        const float lowY = static_cast<float>(context.scissor.y0), highY = static_cast<float>(endY);
+        const bool checksAlpha = repeat.fixedAlpha != kAlphaUnused, checksRows = repeat.rowsSent != 0u;
+        const GsClampState wrap = gsDecodeClamp(context.clamp);
+        // The sizes of a page are powers of two.
+        const int pageShiftX = std::countr_zero(repeat.page.width), pageShiftY = std::countr_zero(repeat.page.height);
+
+        DrawBatch &last = counts.open ? batches[batches.size() - 2u + counts.current] : batches.back();
+        DrawBatch *const pair = repeat.pair ? &last - 1 : nullptr;
+        GsRegion written; // of all these triangles
+        GsAlphaRange alpha{255u, 0u};
+        // Pages, end included, that the triangle before marked.
+        uint32_t markedX0 = 1u, markedX1 = 0u, markedY0 = 1u, markedY1 = 0u;
+        size_t used = counts.open ? last.firstVertex + last.vertexCount : vertices.size();
+        const size_t before = used, start = i;
+        // As many as can come, to look at the size once.
+        if (!counts.open)
+            vertices.resize(used + (primitives.count - i) * 3u);
+        const size_t room = counts.open ? last.firstVertex + size_t(kMaxRun) : vertices.size();
+
+        const auto convert = [&](const GSVertex &vertex) {
+            return makeVertex(vertex, state, offsetX, offsetY, repeat.depthScale);
+        };
+        // Of the corners, in GS pixels of the target and as missesPixels() wants them.
+        float x[3], y[3], sampleX[3], sampleY[3];
+        const auto place = [&](uint32_t corner, const GSVertex &vertex) {
+            x[corner] = vertex.x - offsetX;
+            y[corner] = vertex.y - offsetY;
+            sampleX[corner] = (x[corner] + 0.5f) * sampleScale - 0.5f;
+            sampleY[corner] = (y[corner] + 0.5f) * sampleScale - 0.5f;
+        };
+        const auto pixel = [](float value, float low, float high) {
+            return static_cast<uint32_t>(std::min(std::max(value, low), high));
+        };
+        bool placed = false, converted = repeat.converted;
+        for (; i < primitives.count && repeat.valid && used != room; ++i) {
+            const uint32_t first = primitives.firsts[i];
+            const GSVertex *const v = all + first;
+            const bool goesOn = i != 0u && first == primitives.firsts[i - 1u] + 1u;
+            if (goesOn && placed) {
+                for (uint32_t corner = 0u; corner < 2u; ++corner) {
+                    x[corner] = x[corner + 1u];
+                    y[corner] = y[corner + 1u];
+                    sampleX[corner] = sampleX[corner + 1u];
+                    sampleY[corner] = sampleY[corner + 1u];
+                }
+            } else {
+                place(0u, v[0]);
+                place(1u, v[1]);
+            }
+            place(2u, v[2]);
+            placed = true;
+            if (skipsMissed && missesPixels(sampleX, sampleY)) {
+                converted = false;
+                continue;
+            }
+            // Something is not a number: as seldom as that.
+            if (!std::isfinite(x[0] + x[1] + x[2] + y[0] + y[1] + y[2]))
+                break;
+            // See primitiveBounds().
+            const GsRegion bounds{pixel(std::floor(std::min(std::min(x[0], x[1]), x[2])) - 1.0f, lowX, highX),
+                                  pixel(std::floor(std::min(std::min(y[0], y[1]), y[2])) - 1.0f, lowY, highY),
+                                  pixel(std::ceil(std::max(std::max(x[0], x[1]), x[2])) + 1.0f, lowX, highX),
+                                  pixel(std::ceil(std::max(std::max(y[0], y[1]), y[2])) + 1.0f, lowY, highY)};
+            if (bounds.empty()) {
+                converted = false;
+                continue;
+            }
+            const RunPrimitive triangle{{v, 3u}, 3u};
+            if (neededEnd(endX, bounds.x1) != repeat.neededWidth || neededEnd(endY, bounds.y1) != repeat.neededHeight ||
+                (checksAlpha && constantAlpha(triangle, state.prim) != repeat.fixedAlpha) ||
+                (checksRows && samplesFirstRows(triangle, state, wrap, repeat.rowsSent) != repeat.rowsSuffice))
+                break;
+
+            GsGpuVertex *const out = vertices.data() + used;
+            if (goesOn && converted) {
+                out[0] = out[-2];
+                out[1] = out[-1];
+            } else {
+                out[0] = convert(v[0]);
+                out[1] = convert(v[1]);
+            }
+            out[2] = convert(v[2]);
+            converted = true;
+            used += 3u;
+            for (uint32_t corner = 0u; corner < 3u; ++corner)
+                alpha.merge({v[corner].a, v[corner].a});
+            written.merge(bounds);
+
+            const uint32_t pageX0 = bounds.x0 >> pageShiftX, pageX1 = (bounds.x1 - 1u) >> pageShiftX;
+            const uint32_t pageY0 = bounds.y0 >> pageShiftY, pageY1 = (bounds.y1 - 1u) >> pageShiftY;
+            if (pageX0 >= markedX0 && pageX1 <= markedX1 && pageY0 >= markedY0 && pageY1 <= markedY1)
+                continue;
+            markDrawnPages(last, pair, pageX0, pageX1, pageY0, pageY1);
+            markedX0 = pageX0;
+            markedX1 = pageX1;
+            markedY0 = pageY0;
+            markedY1 = pageY1;
+        }
+        if (!counts.open)
+            vertices.resize(used);
+        repeat.converted = converted;
+
+        const uint32_t added = static_cast<uint32_t>(used - before), triangles = added / 3u;
+        stats.primitivesSubmitted += i - start;
+        primitivesSubmitted += i - start;
+        stats.primitivesDrawn += triangles;
+        stats.trianglesDrawn += triangles;
+        if (state.prim.tme)
+            stats.texturedPrimitives += triangles;
+        if (repeat.pieceOf2d)
+            frameNow.pieces += triangles;
+        for (DrawBatch *batch : {&last, pair}) {
+            if (!batch || added == 0u)
+                continue;
+            batch->vertexCount += added;
+            batch->vertexAlpha.merge(alpha);
+            batch->written.merge(written);
+        }
+        return i;
+    }
+
+    bool countsFull() const {
+        return counts.open && batches[batches.size() - 2u + counts.current].vertexCount == kMaxRun;
+    }
+
+    // DQ8_GFX_ONE_BY_ONE=1: every triangle on its own, to compare.
+    static bool triangleRuns() {
+        static const bool off = std::getenv("DQ8_GFX_ONE_BY_ONE") != nullptr;
+        return !off;
+    }
+
     void submitRun(const GSDrawState &state, const GSRunPrimitives &primitives) {
-        bool known = repeats(state);
-        bool copied = false;
         const GSVertex *const all = primitives.vertices;
         const uint32_t corners = primitives.corners;
+        const bool triangles = corners == 3u && triangleRuns();
+        bool known = repeats(state) || (triangles && swapCounts(state));
+        bool copied = false;
         for (size_t i = 0u; i < primitives.count; ++i) {
+            if (triangles && known && repeat.valid && repeat.corners == 3u) {
+                i = submitTriangles(primitives, i);
+                while (i < primitives.count && repeat.valid && countsFull()) {
+                    openCounts();
+                    i = submitTriangles(primitives, i);
+                }
+                if (i == primitives.count)
+                    break;
+            }
             const uint32_t first = primitives.firsts[i];
             const bool goesOn = i != 0u && corners == 3u && first == primitives.firsts[i - 1u] + 1u;
             if (known && submitRepeat(RunPrimitive{{all + first, corners}, static_cast<uint8_t>(corners)}, goesOn))
@@ -2438,7 +2706,10 @@ struct SdlGpuBackend::Impl {
             runBatch.vertexCount = static_cast<uint8_t>(corners);
             if (!std::exchange(copied, true))
                 std::memcpy(&runBatch.state, &state, sizeof(state));
-            submitWhole(runBatch);
+            if (triangles && !known)
+                submitOtherCount(runBatch);
+            else
+                submitWhole(runBatch);
             known = repeat.valid;
         }
     }
@@ -2943,7 +3214,8 @@ struct SdlGpuBackend::Impl {
     // the other changes but the count itself, so runs of them are gathered into
     // one draw of each. A 0..255 count that starts mid-range could only come
     // out different by reaching an end of the range, so a run adds or takes no
-    // more than kMaxRun at a time.
+    // more than kMaxRun at a time. Most come gathered already, see CountPair.
+    static constexpr uint32_t kMaxRun = 64u * 3u;
     static bool countsInto(const DrawBatch &batch) {
         const GsPipelineKey &key = batch.pipeline;
         return key.blendEnabled != 0u && key.depthWrite == 0u && !batch.source && !batch.snapshotOf &&
@@ -2962,7 +3234,6 @@ struct SdlGpuBackend::Impl {
     }
 
     void gatherCounts() {
-        constexpr uint32_t kMaxRun = 64u * 3u;
         size_t out = 0u;
         for (size_t i = 0u; i < batches.size();) {
             // A run: batches of exactly two states, nothing else between them.
@@ -3381,6 +3652,9 @@ struct SdlGpuBackend::Impl {
 
     bool flushDraws() {
         repeat.valid = false;
+        closeCounts();
+        counts.known = false;
+        ++flushes;
         if (batches.empty()) {
             vertices.clear();
             return fillPicture();
