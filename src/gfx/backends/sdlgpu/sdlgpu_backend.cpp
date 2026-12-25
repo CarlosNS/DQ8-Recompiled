@@ -605,8 +605,13 @@ bool canSnapshotFeedback(const GSPrimitiveBatch &batch, const GsSurface &surface
     if (samplesFitSurface(batch, surface)) return true;
     GsRegion taps;
     samplesFitSurface(batch, surface, &taps, &padding.bottomWeight);
+    // The glow of a lamp, moved and shrunk a little each time it is drawn over
+    // itself, reads up to four rows past the bottom of the screen.
+    // DQ8_GFX_ONE_TAIL_ROW=1 reads the whole target back for those, as before.
+    static const uint32_t rows = std::getenv("DQ8_GFX_ONE_TAIL_ROW") ? 1u : 8u;
+    const uint32_t mostRows = surface.psm == GS_PSM_CT32 ? rows : 1u;
     if (taps.empty() || taps.x1 > surface.width + 1u ||
-        taps.y1 > surface.height + 1u) return false;
+        taps.y1 > surface.height + mostRows) return false;
     const bool rightColumn = taps.x1 > surface.width;
     const bool bottomRow = taps.y1 > surface.height;
     if (rightColumn) {
@@ -621,7 +626,7 @@ bool canSnapshotFeedback(const GSPrimitiveBatch &batch, const GsSurface &surface
     }
     if (bottomRow)
         padding.uploads[1] = {0u, surface.height, surface.width + uint32_t(rightColumn),
-                             surface.height + 1u};
+                             taps.y1 > surface.height + 1u ? surface.height + mostRows : taps.y1};
     GsPageSet tailPages;
     for (const auto &region : padding.uploads)
         gsMarkPages(tailPages, surface.base, surface.bufferWidth, surface.psm,

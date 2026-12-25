@@ -1396,13 +1396,13 @@ bool feedbackEdgeSamplesCase(Harness &harness) {
         std::fprintf(stderr, "FAIL: feedback must preserve the first and last filter samples\n");
         return false;
     }
-    // More than one outside row exceeds the bounded padding path.
-    copy.vertices[1].v += 32u;
+    // More than eight outside rows exceed the bounded padding path.
+    copy.vertices[1].v += 10u * 16u;
     harness.submit(copy);
     harness.gpu->Flush();
     if (reportBackendError(harness, "feedback edge samples") ||
         harness.gpu->stats().feedbackCopies != 1u) {
-        std::fprintf(stderr, "FAIL: taps beyond the padded row must use local memory\n");
+        std::fprintf(stderr, "FAIL: taps beyond the padded rows must use local memory\n");
         return false;
     }
     return true;
@@ -1498,6 +1498,64 @@ bool feedbackTailRowCase(Harness &harness) {
             const uint32_t want = psm == GS_PSM_CT32 ? rgba(62,0,186,128) : 0xdc07u;
             if (reportBackendError(harness, "feedback tail row") || got != want) {
                 std::fprintf(stderr, "FAIL: feedback tail psm=%u got=%08x want=%08x\n", psm, got, want);
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+// A draw that reads several rows past the last one of its own target, as DQ8's
+// lamp glows do at the bottom of the screen: each comes from local memory or
+// from the target that holds it, and nothing is read back.
+bool feedbackTailRowsCase(Harness &harness) {
+    const auto rowColor = [](uint32_t row) { return rgba(uint8_t(row * 24u), 200u, uint8_t(240u - row * 24u), 128); };
+    for (const bool gpuTail : {false, true}) {
+        harness.begin();
+        auto state = baseState();
+        dq8::gfx::GsVram writer;
+        writer.attach(harness.gpuVram.data(), kVramBytes);
+        for (uint32_t row = 0; row < 8u; ++row)
+            for (uint32_t x = 0; x < kSurfaceWidth; ++x)
+                writer.write(GS_PSM_CT32, kFramePage << 5u, kFrameWidthBlocks, x, kSurfaceHeight + row,
+                             gpuTail ? rgba(1, 2, 3, 128) : rowColor(row));
+        harness.submit(spriteBatch(state, 0, 0, kSurfaceWidth, kSurfaceHeight, rgba(248,0,0,128)));
+        if (gpuTail) {
+            auto neighbor = state;
+            neighbor.context.frame.fbp += 4u;
+            harness.submit(spriteBatch(neighbor, 0, 0, kSurfaceWidth, kSurfaceHeight, rgba(9,9,9,128)));
+            for (uint32_t row = 0; row < 8u; ++row)
+                harness.submit(spriteBatch(neighbor, 0, float(row), kSurfaceWidth, float(row + 1u), rowColor(row)));
+        }
+        state.prim.tme = state.prim.fst = true;
+        state.linearFilter = true;
+        state.textureWidth = state.textureHeight = 128;
+        state.context.tex0.tbp0 = kFramePage << 5u;
+        state.context.tex0.tbw = kFrameWidthBlocks;
+        state.context.tex0.psm = GS_PSM_CT32;
+        state.context.tex0.tfx = state.context.tex0.tcc = 1;
+        state.context.clamp = 5u;
+        // Rows 62 to 67 onto 16 to 21, texel on pixel.
+        auto copy = spriteBatch(state, 0, 16, 16, 22, 0x80808080);
+        copy.vertices[0].u = 8;
+        copy.vertices[1].u = 16 * 16 + 8;
+        copy.vertices[0].v = 62 * 16 + 8;
+        copy.vertices[1].v = 68 * 16 + 8;
+        harness.submit(copy);
+        harness.gpu->Flush();
+        const auto &stats = harness.gpu->stats();
+        if (stats.feedbackCopies != 1u || stats.colorResolves != 0u) {
+            std::fprintf(stderr, "FAIL: feedback tail rows must not read the source back (gpuTail=%u copies=%llu resolves=%llu)\n",
+                         gpuTail, static_cast<unsigned long long>(stats.feedbackCopies),
+                         static_cast<unsigned long long>(stats.colorResolves));
+            return false;
+        }
+        harness.finish();
+        for (uint32_t row = 0; row < 6u; ++row) {
+            const uint32_t got = harness.gpuPixel(8, 16 + row);
+            const uint32_t want = row < 2u ? rgba(248,0,0,128) : rowColor(row - 2u);
+            if (reportBackendError(harness, "feedback tail rows") || got != want) {
+                std::fprintf(stderr, "FAIL: feedback tail rows gpuTail=%u row=%u got=%08x want=%08x\n", gpuTail, row, got, want);
                 return false;
             }
         }
@@ -2662,6 +2720,7 @@ int main(int argc, char **argv) {
         {"inactiveDepthAttachmentCase", [&] { return inactiveDepthAttachmentCase(harness); }},
         {"undersizedLiveTargetCase", [&] { return undersizedLiveTargetCase(harness); }},
         {"feedbackTailRowCase", [&] { return feedbackTailRowCase(harness); }},
+        {"feedbackTailRowsCase", [&] { return feedbackTailRowsCase(harness); }},
         {"feedbackRightColumnCase", [&] { return feedbackRightColumnCase(harness); }},
         {"reinterpretedColorTargetsCase", [&] { return reinterpretedColorTargetsCase(harness); }},
         {"hostPatchOwnershipCase", [&] { return hostPatchOwnershipCase(harness); }},
