@@ -171,7 +171,14 @@ if [ -x ./vkprobe ]; then
   } > "$OUT/vkprobe.txt"
 fi
 
-$GPTOKEYB "dq8" &
+# The buttons that end the game, as in its launcher.
+QUIT_PID=""
+if [ -x "$GAMEDIR/dq8-quit" ]; then
+  "$GAMEDIR/dq8-quit" dq8 dq8-gpu &
+  QUIT_PID=$!
+else
+  $GPTOKEYB "dq8" &
+fi
 pm_platform_helper "$GAMEDIR/dq8"
 SUMMARY=""
 # Each DQ8_BENCH_THREADS entry is a raster thread count, optionally followed
@@ -442,4 +449,5 @@ fi
 cp "$KEEP/resumen.txt" "$GAMEDIR/bench/resumen.txt"
 sync
 [ -n "$SWAP_FILE" ] && swap_off
+[ -n "$QUIT_PID" ] && kill "$QUIT_PID" 2>/dev/null
 pm_finish

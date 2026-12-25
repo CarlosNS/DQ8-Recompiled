@@ -16,6 +16,8 @@ rm -rf "$OUT/ports"
 mkdir -p "$OUT/ports"
 cp -r "$SRC/tools/portmaster/port/." "$OUT/ports/"
 llvm-strip -o "$OUT/ports/dq8/dq8" "$BUILD/src/runtime/dq8"
+# ninja dq8-quit: the buttons that end the game (without it, PortMaster's gptokeyb).
+[ -f "$BUILD/src/gfx/dq8-quit" ] && llvm-strip -o "$OUT/ports/dq8/dq8-quit" "$BUILD/src/gfx/dq8-quit"
 printf 'language=%s\n' "$LANGUAGE" > "$OUT/ports/dq8/dq8.conf"
 BUILD_ID=$(readelf -n "$BUILD/src/runtime/dq8" 2>/dev/null | sed -n 's/.*Build ID: *//p' | cut -c1-16)
 COMMIT=$(git -C "$SRC" rev-parse --short HEAD 2>/dev/null || echo unknown)

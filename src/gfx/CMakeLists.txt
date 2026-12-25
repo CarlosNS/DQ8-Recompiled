@@ -79,12 +79,22 @@ if(DQ8_GFX_SDL_TARGET)
         backends/sdlgpu/sdlgpu_submitter.cpp
         backends/sdlgpu/sdlgpu_display.cpp
         backends/sdlgpu/sdlgpu_input.cpp
+        backends/sdlgpu/sdlgpu_pad_mapping.cpp
         backends/sdlgpu/sdlgpu_targets.cpp
         backends/sdlgpu/sdlgpu_textures.cpp
         backends/sdlgpu/sdlgpu_timing.cpp
         backends/sdlgpu/sdlgpu_window_icon.cpp
     )
     target_link_libraries(dq8_gfx_sdlgpu PUBLIC dq8_gfx_gs ${DQ8_GFX_SDL_TARGET})
+
+    # dq8-quit: ends the game on a handheld's buttons (tools/portmaster).
+    if(UNIX AND NOT APPLE)
+        add_executable(dq8-quit EXCLUDE_FROM_ALL
+            "${DQ8_GFX_ROOT}/tools/portmaster/dq8_quit.cpp"
+            backends/sdlgpu/sdlgpu_pad_mapping.cpp)
+        target_include_directories(dq8-quit PRIVATE "${CMAKE_CURRENT_LIST_DIR}/..")
+        target_link_libraries(dq8-quit PRIVATE ${DQ8_GFX_SDL_TARGET})
+    endif()
     # DQ8_GFX_TIMING=1 times every SDL GPU call the renderer makes
     # (sdlgpu_timing.cpp); the calls are redirected at link time.
     set(DQ8_GFX_TIMED_CALLS AcquireGPUCommandBuffer SubmitGPUCommandBuffer

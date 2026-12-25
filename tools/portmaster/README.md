@@ -68,6 +68,7 @@ Any of these can be changed there, or for one test in `bench/env.sh` (`env=NAME=
 | `PS2X_DEPTH_PROBES=0` | the game waits for the GPU when it asks whether something hides the sun, instead of getting the answer of a picture or two before |
 | `DQ8_GFX_ALL_TRIANGLES=1` | also sends the triangles that lie between the pixels of the reduced picture, to compare |
 | `PS2X_CATCH_UP_FIELDS` | fields (20 ms) the game may fall behind and still make up for |
+| `HOTKEY` | the button that ends the game together with Start: `guide`, `back` or `l3`; both of the first two when PortMaster does not say (`dq8-quit`, or gptokeyb without it) |
 | `PS2X_LIST_THREAD` | `0` copies the lists of 3D commands on the game's thread, as before |
 
 ### Saving anywhere

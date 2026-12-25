@@ -40,6 +40,7 @@ fi
 
 # Copies over the network or from Windows can drop the executable bit.
 chmod +x "$GAMEDIR/dq8"
+[ -f "$GAMEDIR/dq8-quit" ] && chmod +x "$GAMEDIR/dq8-quit"
 [ -f "$GAMEDIR/dq8-gpu" ] && chmod +x "$GAMEDIR/dq8-gpu" && export DQ8_GPU_BUILD=1
 
 # The runtime reads the disc image directly; only the few files the game
@@ -61,10 +62,18 @@ ARGS=("$GAMEDIR/disc/SLES_539.74" --iso="$ISO" --cd-root="$GAMEDIR/disc" --confi
 # renderer=gpu in dq8.conf (the menu's "Draw with") starts the build with the
 # GPU renderer instead. If it cannot start, back to the processor for good.
 if [ -f "$GAMEDIR/swap.sh" ]; then . "$GAMEDIR/swap.sh"; swap_on; fi
+# The buttons that end the game: dq8-quit does what gptokeyb does here for a
+# fraction of the processor's time.
+QUIT_PID=""
+if [ -x "$GAMEDIR/dq8-quit" ]; then
+  "$GAMEDIR/dq8-quit" dq8 dq8-gpu &
+  QUIT_PID=$!
+else
+  $GPTOKEYB "dq8" &
+fi
 RENDERER=cpu
 [ -n "$DQ8_GPU_BUILD" ] && grep -q '^renderer=gpu' "$GAMEDIR/dq8.conf" && RENDERER=gpu
 if [ "$RENDERER" = gpu ]; then
-  $GPTOKEYB "dq8-gpu" &
   pm_platform_helper "$GAMEDIR/dq8-gpu"
   START=$SECONDS
   # Short of memory, the system stops the game rather than locking up.
@@ -79,9 +88,9 @@ if [ "$RENDERER" = gpu ]; then
   fi
 fi
 if [ "$RENDERER" = cpu ]; then
-  $GPTOKEYB "dq8" &
   pm_platform_helper "$GAMEDIR/dq8"
   ./dq8 "${ARGS[@]}"
 fi
 [ -n "$SWAP_FILE" ] && swap_off
+[ -n "$QUIT_PID" ] && kill "$QUIT_PID" 2>/dev/null
 pm_finish
