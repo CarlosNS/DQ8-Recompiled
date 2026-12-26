@@ -98,6 +98,8 @@ public:
          std::function<void(int percent)> setScale)
         : m_runtime(runtime), m_config(config), m_slots(slots), m_screen(screen), m_sound(sound), m_atStart(atStart),
           m_setScale(std::move(setScale)) {
+        // The game's own Select opens a screen of its own.
+        ps2PadSetMenuButtons(kSelect, kTriangle | kSquare);
         buildRows();
         loadScript();
         for (Row &row : m_rows) {
