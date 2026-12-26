@@ -44,6 +44,8 @@ export PULSE_LATENCY_MSEC="${PULSE_LATENCY_MSEC:-88}"
 # And what the game has made and not played yet: 125 ms instead of 85, for the
 # moments when it falls behind.
 export PS2X_AUDIO_QUEUE_MS="${PS2X_AUDIO_QUEUE_MS:-125}"
+# A line in the log every ten seconds, with the cuts in the sound if there were any.
+export PS2X_AUDIO_STATS="${PS2X_AUDIO_STATS:-1}"
 # The window's own loop looks for a new picture every 3 ms instead of every 1:
 # 0.2 pictures a second more in a town.
 export DQ8_PRESENT_IDLE_US="${DQ8_PRESENT_IDLE_US:-3000}"
