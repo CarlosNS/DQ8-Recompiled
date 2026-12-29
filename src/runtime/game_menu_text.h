@@ -124,6 +124,7 @@ inline constexpr std::array<Text, 4> kPages{{
     {"Screen", "Écran", "Pantalla", "Bild", "Schermo"},
     {"Performance", "Performances", "Rendimiento", "Leistung", "Prestazioni"},
 }};
+inline constexpr Text kVersion{"Version", "Version", "Versión", "Version", "Versione"};
 inline constexpr Text kAtRestart{"Applied at the next start.", "Appliqué au prochain démarrage.",
                                  "Se aplica al reiniciar el juego.", "Gilt ab dem nächsten Start.",
                                  "Si applica al prossimo avvio."};

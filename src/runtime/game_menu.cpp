@@ -21,6 +21,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -90,6 +92,25 @@ constexpr float kArtUnit = 48.0f; // pixels of the sprites in a unit
 constexpr MenuBox kPageIcons[]{kArtQuill, kArtFlag, kArtSpyglass, kArtBoot};
 
 enum class Align { Left, Center, Right };
+
+// The package's number and commit, as "57 (5df48fd)", from the VERSION file that
+// comes beside the program: "todo-57 (5df48fd, ...)". Without one, the commit
+// the program was built from.
+std::string portVersion() {
+    std::error_code error;
+    const std::filesystem::path self = std::filesystem::read_symlink("/proc/self/exe", error);
+    std::ifstream file(self.parent_path() / "VERSION");
+    std::string name;
+    if (error || !(file >> name))
+        return DQ8_VERSION;
+    if (const size_t number = name.rfind("todo-"); number != std::string::npos)
+        name.erase(0u, number + 5u);
+    std::string rest;
+    std::getline(file, rest);
+    if (const size_t open = rest.find('('); open != std::string::npos)
+        name += " (" + rest.substr(open + 1u, rest.find_first_of(",)", open) - open - 1u) + ')';
+    return name;
+}
 } // namespace
 
 class GameMenu::Impl {
@@ -906,20 +927,24 @@ private:
         return words;
     }
 
+    // A player who reports a fault can read it off the screen.
+    std::string versionWords() const { return std::string(text(kVersion)) + ' ' + m_version; }
+
+    // Ink on the map, with light around it.
+    void glowing(const char *words, float x, float y, float size, Align align, float most) const {
+        for (int step = 0; step < 16; ++step) {
+            const float turn = static_cast<float>(step) * 0.7854f, away = step < 8 ? 0.09f : 0.2f;
+            write(words, x + std::cos(turn) * away, y + std::sin(turn) * away, size, MenuColor{236, 206, 148, 60}, align,
+                  most);
+        }
+        write(words, x, y, size, kInk, align, most);
+    }
     void paintMap() const { background(MenuArt::Map, 1280.0f, 960.0f); }
     void paintTitle(const char *title, const char *subtitle) const {
         const float x = m_wide ? 1.9f : 1.2f;
-        const auto glowing = [&](const char *words, float y, float size) {
-            for (int step = 0; step < 16; ++step) {
-                const float turn = static_cast<float>(step) * 0.7854f, away = step < 8 ? 0.09f : 0.2f;
-                write(words, x + std::cos(turn) * away, y + std::sin(turn) * away, size, MenuColor{236, 206, 148, 60},
-                      Align::Left, m_width - 2.0f * x);
-            }
-            write(words, x, y, size, kInk, Align::Left, m_width - 2.0f * x);
-        };
-        glowing(title, 2.0f, kTitleSize);
+        glowing(title, x, 2.0f, kTitleSize, Align::Left, m_width - 2.0f * x);
         if (subtitle)
-            glowing(subtitle, 3.85f, 1.05f);
+            glowing(subtitle, x, 3.85f, 1.05f, Align::Left, m_width - 2.0f * x);
     }
     // A saved game: its picture, when it was saved and how long it had run.
     void paintSaved(int slot, float x, float y, float width, float height) {
@@ -946,6 +971,7 @@ private:
         paintMap();
         paintTitle("Dragon Quest VIII", text(kSubtitle));
         const float side = m_wide ? 1.6f : 1.0f, top = 5.3f, foot = m_height - 2.9f, size = m_wide ? 1.12f : 1.0f;
+        glowing(versionWords().c_str(), m_width - side - 0.2f, 3.85f, 0.85f, Align::Right, 11.0f);
         const float rows = static_cast<float>(m_startRows.size());
         const float step = std::min(1.85f, (std::min(foot - top - 0.9f, 11.0f) - 1.0f) / rows);
         float widest = 0.0f;
@@ -1087,6 +1113,7 @@ private:
         m_screen.fill(sharp(x, bottom, inside, 0.05f), 0.0f, MenuColor{74, 40, 12, 140});
         const Hint act = selected.choices.empty() ? Hint{kArtInkBottom, &kAcceptHint} : Hint{kArtInkSides, &kChangeHint};
         paintHints({act, {kArtInkTop, &kBackHint}}, x + 0.1f, bottom + 0.72f, m_wide ? 0.9f : 0.85f, false);
+        write(versionWords().c_str(), x + inside - 0.1f, bottom + 0.72f, 0.8f, kInkSoft, Align::Right, 11.0f);
     }
 
     void paintRow(const Row &row, float x, float y, float width, float step, bool here) const {
@@ -1217,6 +1244,7 @@ private:
     std::function<void(int percent)> m_setScale; // none: at the next start
     std::vector<StartRow> m_startRows;
     std::vector<Row> m_rows;
+    const std::string m_version = portVersion();
     int m_language = kEnglish;
     View m_view = View::Closed;
     double m_shownAt = 0.0;

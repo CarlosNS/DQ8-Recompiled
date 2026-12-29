@@ -39,7 +39,8 @@ game runs, Select + Y or the menu key (F1 on a keyboard) pauses it and opens the
 settings, with a first page that saves and loads (below) and goes back to the
 start menu. The direction pad chooses and changes, the lower or the right button
 accepts, the upper one goes back, the left one erases a saved state and L1 and R1
-change the page. The settings are kept in `ports/dq8/dq8.conf`, which can also be edited by hand:
+change the page. Both menus show the version, read from `ports/dq8/VERSION`.
+The settings are kept in `ports/dq8/dq8.conf`, which can also be edited by hand:
 
 | Key | Values |
 | --- | --- |
