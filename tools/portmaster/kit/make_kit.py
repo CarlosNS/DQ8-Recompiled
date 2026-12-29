@@ -48,7 +48,8 @@ SCRIPTS = ("setup.py", f"config/{VERSION}", "config/common", "tools/mwo3",
 # Names and declarations of the game's functions, which config/ lists anyway.
 DECLARATIONS = {"ps2_recompiled_functions.h", "ps2_recompiled_stubs.h"}
 PROFILE = "-fprofile-instr-use="
-# llvm-mingw's clang for Windows was built to prefer LLVM's own libraries.
+# llvm-mingw's clang for Windows was built to prefer LLVM's own libraries. The
+# choice reaches the code too: with libgcc, clang turns function multiversioning off.
 LIBRARIES = ["-stdlib=libstdc++", "--rtlib=libgcc", "--unwindlib=libgcc"]
 # Of the toolchain, only what compiles C++ for the handheld.
 TOOLS = {"clang": "clang-18", "clang++": "clang-18", "ld.lld": "ld.lld", "llvm-strip": "llvm-strip"}
@@ -177,7 +178,7 @@ def compile_command(words: list[str]) -> tuple[list[str], str]:
         else:
             kept.append(word)
             at += 1
-    return [compiler, *(LIBRARIES[:1] if compiler == "{CLANG}" else []), *kept, "-w"], source
+    return [compiler, *(LIBRARIES[:2] if compiler == "{CLANG}" else []), *kept, "-w"], source
 
 
 def add_game_objects(kit: Kit, build: Build, manifest: dict, game: set[str]) -> None:
@@ -283,7 +284,7 @@ def add_target(kit: Kit, build: Build, first: Build, manifest: dict, game: set[s
             kit.carry(path)
 
     program = build.path / "src/runtime/dq8"
-    stripped = build.path / "src/runtime/dq8.kit-stripped"
+    stripped = kit.out / f"{build.name}.stripped"
     subprocess.run([str(Path(build.link[0]).with_name("llvm-strip")), "-o", str(stripped), str(program)], check=True)
     manifest["targets"].append({"name": build.name, "out": f"src/runtime/{build.name}", "link": link,
                                 "sha256": hashlib.sha256(stripped.read_bytes()).hexdigest()})

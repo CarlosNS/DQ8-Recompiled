@@ -345,7 +345,7 @@ def build(args: argparse.Namespace, manifest: dict, text: dict) -> None:
 
     show(f"4/4 {text['link']}")
     ports = out / "ports"
-    shutil.copytree(KIT / "port", ports, dirs_exist_ok=True)
+    shutil.copytree(KIT / "port", ports, dirs_exist_ok=True, copy_function=shutil.copy)
     settings = ports / "dq8/dq8.conf"
     if args.language in GAME_LANGUAGES:
         settings.write_text(re.sub("(?m)^language=.*$", f"language={args.language}", settings.read_text()), newline="\n")

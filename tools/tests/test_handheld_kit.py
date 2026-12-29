@@ -121,7 +121,7 @@ class MakeKitTest(unittest.TestCase):
         command, source = make_kit.compile_command(
             "/x/bin/clang++ -O2 -MD -MT a.o -MF a.o.d -o a.o -c /repo/a.cpp".split())
         self.assertEqual(source, "/repo/a.cpp")
-        self.assertEqual(command, ["{CLANG}", "-stdlib=libstdc++", "-O2", "-o", "{OUT}", "-c", "{SRC}", "-w"])
+        self.assertEqual(command, ["{CLANG}", "-stdlib=libstdc++", "--rtlib=libgcc", "-O2", "-o", "{OUT}", "-c", "{SRC}", "-w"])
 
     def test_gate_finds_a_copy_at_any_alignment(self):
         with tempfile.TemporaryDirectory() as name:
