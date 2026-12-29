@@ -1,5 +1,5 @@
 diff --git a/include/SDL3/SDL_gpu.h b/include/SDL3/SDL_gpu.h
-index b3e9a89..3238dee 100644
+index b3e9a89..f36fb84 100644
 --- a/include/SDL3/SDL_gpu.h
 +++ b/include/SDL3/SDL_gpu.h
 @@ -4629,6 +4629,22 @@ extern SDL_DECLSPEC void SDLCALL SDL_GDKResumeGPU(SDL_GPUDevice *device);
@@ -26,13 +26,14 @@ index b3e9a89..3238dee 100644
  }
  #endif /* __cplusplus */
 diff --git a/src/gpu/vulkan/SDL_gpu_vulkan.c b/src/gpu/vulkan/SDL_gpu_vulkan.c
-index f4da635..6ecd8e0 100644
+index f4da635..aa616db 100644
 --- a/src/gpu/vulkan/SDL_gpu_vulkan.c
 +++ b/src/gpu/vulkan/SDL_gpu_vulkan.c
-@@ -937,11 +937,30 @@ typedef struct VulkanFencePool
+@@ -937,11 +937,53 @@ typedef struct VulkanFencePool
      Uint32 availableFenceCapacity;
  } VulkanFencePool;
  
++#define DQ8_MOST_WAITING_BARRIERS 32
 +#define DQ8_MOST_TIMED_PASSES 100 // DQ8 port patch
 +
  typedef struct VulkanCommandBuffer
@@ -57,10 +58,32 @@ index f4da635..6ecd8e0 100644
 +    SDL_Rect nextRenderArea;
 +    bool hasNextRenderArea;
 +
++    // DQ8 port patch: barriers not recorded yet; see DQ8_FlushBarriers.
++    struct
++    {
++        VkPipelineStageFlags srcStages, dstStages;
++        VkImageMemoryBarrier barrier;
++    } dq8ImageBarriers[DQ8_MOST_WAITING_BARRIERS];
++    struct
++    {
++        VkPipelineStageFlags srcStages, dstStages;
++        VkBufferMemoryBarrier barrier;
++    } dq8BufferBarriers[DQ8_MOST_WAITING_BARRIERS];
++    Uint32 dq8ImageBarrierCount, dq8BufferBarrierCount;
++
++    // DQ8 port patch: texture uploads not recorded yet; see DQ8_FlushUploads.
++    struct
++    {
++        VkBuffer buffer;
++        struct VulkanTextureSubresource *subresource;
++        VkBufferImageCopy copy;
++    } dq8Uploads[DQ8_MOST_WAITING_BARRIERS];
++    Uint32 dq8UploadCount;
++
      VkCommandBuffer commandBuffer;
      VulkanCommandPool *commandPool;
  
-@@ -1121,6 +1140,7 @@ struct VulkanRenderer
+@@ -1121,6 +1163,7 @@ struct VulkanRenderer
      VkPhysicalDeviceProperties2KHR physicalDeviceProperties;
      VkPhysicalDeviceDriverPropertiesKHR physicalDeviceDriverProperties;
      VkDevice logicalDevice;
@@ -68,7 +91,7 @@ index f4da635..6ecd8e0 100644
      Uint8 integratedMemoryNotification;
      Uint8 outOfDeviceLocalMemoryWarning;
      Uint8 outofBARMemoryWarning;
-@@ -1150,6 +1170,9 @@ struct VulkanRenderer
+@@ -1150,6 +1193,9 @@ struct VulkanRenderer
  
      Uint32 queueFamilyIndex;
      VkQueue unifiedQueue;
@@ -78,7 +101,7 @@ index f4da635..6ecd8e0 100644
  
      VulkanCommandBuffer **submittedCommandBuffers;
      Uint32 submittedCommandBufferCount;
-@@ -1209,6 +1232,9 @@ struct VulkanRenderer
+@@ -1209,6 +1255,9 @@ struct VulkanRenderer
      SDL_Mutex *allocatorLock;
      SDL_Mutex *disposeLock;
      SDL_Mutex *submitLock;
@@ -88,7 +111,7 @@ index f4da635..6ecd8e0 100644
      SDL_Mutex *acquireCommandBufferLock;
      SDL_Mutex *acquireUniformBufferLock;
      SDL_Mutex *renderPassFetchLock;
-@@ -1366,6 +1392,21 @@ static void VULKAN_INTERNAL_MakeMemoryUnavailable(
+@@ -1366,6 +1415,21 @@ static void VULKAN_INTERNAL_MakeMemoryUnavailable(
      }
  }
  
@@ -110,7 +133,7 @@ index f4da635..6ecd8e0 100644
  static void VULKAN_INTERNAL_MarkAllocationsForDefrag(
      VulkanRenderer *renderer)
  {
-@@ -1377,7 +1418,8 @@ static void VULKAN_INTERNAL_MarkAllocationsForDefrag(
+@@ -1377,7 +1441,8 @@ static void VULKAN_INTERNAL_MarkAllocationsForDefrag(
  
          for (allocationIndex = 0; allocationIndex < currentAllocator->allocationCount; allocationIndex += 1) {
              if (currentAllocator->allocations[allocationIndex]->availableForAllocation == 1) {
@@ -120,7 +143,281 @@ index f4da635..6ecd8e0 100644
                      EXPAND_ARRAY_IF_NEEDED(
                          renderer->allocationsToDefrag,
                          VulkanMemoryAllocation *,
-@@ -3210,6 +3252,11 @@ static void VULKAN_INTERNAL_DestroyCommandPool(
+@@ -2633,6 +2698,153 @@ static void VULKAN_INTERNAL_SetMemoryBarrierFlags(
+     }
+ }
+ 
++// DQ8 port patch. SDL puts every resource back in its resting state after each
++// use, one vkCmdPipelineBarrier() at a time, and has textures wait for (and hold
++// up) the vertex shaders too. A tiled GPU takes that at its word: each render
++// pass waits for the one before it to be drawn before its geometry can start,
++// and the PowerVR's driver makes kernel fences for each wait. No vertex shader
++// here reads a texture, and barriers can wait until something is recorded that
++// they are for. SDL_DQ8_BARRIERS: 0 = as SDL has it, 1 = only without the
++// vertex shaders, 2 (default) = also gathered.
++static int DQ8_BarrierMode(void)
++{
++    static int mode = -1;
++    if (mode < 0) {
++        const char *value = SDL_getenv("SDL_DQ8_BARRIERS");
++        mode = value && *value ? SDL_atoi(value) : 2;
++    }
++    return mode;
++}
++
++static VkPipelineStageFlags DQ8_SampledStages(void)
++{
++    return DQ8_BarrierMode() == 0 ? VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT
++                                  : VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
++}
++
++static void DQ8_FlushUploads(VulkanRenderer *renderer, VulkanCommandBuffer *commandBuffer);
++
++// Records the waiting barriers that what comes next has to go after: all of
++// them, or before a copy only the ones for copies. Images and buffers apart, or
++// the vertices would wait for the pictures.
++static void DQ8_FlushBarriers(VulkanRenderer *renderer, VulkanCommandBuffer *commandBuffer, bool onlyForCopies)
++{
++    VkPipelineStageFlags srcStages = 0, dstStages = 0;
++    VkImageMemoryBarrier images[DQ8_MOST_WAITING_BARRIERS];
++    VkBufferMemoryBarrier buffers[DQ8_MOST_WAITING_BARRIERS];
++    Uint32 taken = 0, left = 0;
++
++    DQ8_FlushUploads(renderer, commandBuffer);
++
++    for (Uint32 i = 0; i < commandBuffer->dq8ImageBarrierCount; i += 1) {
++        if (onlyForCopies && !(commandBuffer->dq8ImageBarriers[i].dstStages & VK_PIPELINE_STAGE_TRANSFER_BIT)) {
++            commandBuffer->dq8ImageBarriers[left] = commandBuffer->dq8ImageBarriers[i];
++            left += 1;
++            continue;
++        }
++        srcStages |= commandBuffer->dq8ImageBarriers[i].srcStages;
++        dstStages |= commandBuffer->dq8ImageBarriers[i].dstStages;
++        images[taken] = commandBuffer->dq8ImageBarriers[i].barrier;
++        taken += 1;
++    }
++    commandBuffer->dq8ImageBarrierCount = left;
++    if (taken != 0) {
++        renderer->vkCmdPipelineBarrier(commandBuffer->commandBuffer, srcStages, dstStages, 0, 0, NULL, 0, NULL, taken, images);
++    }
++
++    srcStages = dstStages = 0;
++    taken = left = 0;
++    for (Uint32 i = 0; i < commandBuffer->dq8BufferBarrierCount; i += 1) {
++        if (onlyForCopies && !(commandBuffer->dq8BufferBarriers[i].dstStages & VK_PIPELINE_STAGE_TRANSFER_BIT)) {
++            commandBuffer->dq8BufferBarriers[left] = commandBuffer->dq8BufferBarriers[i];
++            left += 1;
++            continue;
++        }
++        srcStages |= commandBuffer->dq8BufferBarriers[i].srcStages;
++        dstStages |= commandBuffer->dq8BufferBarriers[i].dstStages;
++        buffers[taken] = commandBuffer->dq8BufferBarriers[i].barrier;
++        taken += 1;
++    }
++    commandBuffer->dq8BufferBarrierCount = left;
++    if (taken != 0) {
++        renderer->vkCmdPipelineBarrier(commandBuffer->commandBuffer, srcStages, dstStages, 0, 0, NULL, taken, buffers, 0, NULL);
++    }
++}
++
++static bool DQ8_UploadWaits(const VulkanCommandBuffer *commandBuffer, VkImage image)
++{
++    for (Uint32 i = 0; i < commandBuffer->dq8UploadCount; i += 1) {
++        if (commandBuffer->dq8Uploads[i].subresource->parent->image == image) {
++            return true;
++        }
++    }
++    return false;
++}
++
++// Two barriers with nothing in between are one, from the first's state to the
++// second's; a different part of the same image makes the ones before go first.
++static void DQ8_AddImageBarrier(
++    VulkanRenderer *renderer,
++    VulkanCommandBuffer *commandBuffer,
++    VkPipelineStageFlags srcStages,
++    VkPipelineStageFlags dstStages,
++    const VkImageMemoryBarrier *barrier)
++{
++    if (DQ8_UploadWaits(commandBuffer, barrier->image)) {
++        DQ8_FlushUploads(renderer, commandBuffer);
++    }
++    for (Uint32 i = 0; i < commandBuffer->dq8ImageBarrierCount; i += 1) {
++        VkImageMemoryBarrier *waiting = &commandBuffer->dq8ImageBarriers[i].barrier;
++        if (waiting->image != barrier->image) {
++            continue;
++        }
++        const VkImageSubresourceRange *a = &waiting->subresourceRange, *b = &barrier->subresourceRange;
++        if (waiting->newLayout == barrier->oldLayout && a->aspectMask == b->aspectMask &&
++            a->baseMipLevel == b->baseMipLevel && a->levelCount == b->levelCount &&
++            a->baseArrayLayer == b->baseArrayLayer && a->layerCount == b->layerCount) {
++            waiting->newLayout = barrier->newLayout;
++            waiting->dstAccessMask = barrier->dstAccessMask;
++            commandBuffer->dq8ImageBarriers[i].dstStages = dstStages;
++            return;
++        }
++        DQ8_FlushBarriers(renderer, commandBuffer, false);
++        break;
++    }
++    if (commandBuffer->dq8ImageBarrierCount == DQ8_MOST_WAITING_BARRIERS) {
++        DQ8_FlushBarriers(renderer, commandBuffer, false);
++    }
++    const Uint32 index = commandBuffer->dq8ImageBarrierCount;
++    commandBuffer->dq8ImageBarriers[index].srcStages = srcStages;
++    commandBuffer->dq8ImageBarriers[index].dstStages = dstStages;
++    commandBuffer->dq8ImageBarriers[index].barrier = *barrier;
++    commandBuffer->dq8ImageBarrierCount = index + 1;
++}
++
++static void DQ8_AddBufferBarrier(
++    VulkanRenderer *renderer,
++    VulkanCommandBuffer *commandBuffer,
++    VkPipelineStageFlags srcStages,
++    VkPipelineStageFlags dstStages,
++    const VkBufferMemoryBarrier *barrier)
++{
++    for (Uint32 i = 0; i < commandBuffer->dq8BufferBarrierCount; i += 1) {
++        VkBufferMemoryBarrier *waiting = &commandBuffer->dq8BufferBarriers[i].barrier;
++        if (waiting->buffer == barrier->buffer) { // always the whole of it
++            waiting->dstAccessMask = barrier->dstAccessMask;
++            commandBuffer->dq8BufferBarriers[i].dstStages = dstStages;
++            return;
++        }
++    }
++    if (commandBuffer->dq8BufferBarrierCount == DQ8_MOST_WAITING_BARRIERS) {
++        DQ8_FlushBarriers(renderer, commandBuffer, false);
++    }
++    const Uint32 index = commandBuffer->dq8BufferBarrierCount;
++    commandBuffer->dq8BufferBarriers[index].srcStages = srcStages;
++    commandBuffer->dq8BufferBarriers[index].dstStages = dstStages;
++    commandBuffer->dq8BufferBarriers[index].barrier = *barrier;
++    commandBuffer->dq8BufferBarrierCount = index + 1;
++}
++
+ static void VULKAN_INTERNAL_BufferMemoryBarrier(
+     VulkanRenderer *renderer,
+     VulkanCommandBuffer *commandBuffer,
+@@ -2664,6 +2876,12 @@ static void VULKAN_INTERNAL_BufferMemoryBarrier(
+         &dstStages,
+         &memoryBarrier.dstAccessMask);
+ 
++    if (DQ8_BarrierMode() >= 2) {
++        DQ8_AddBufferBarrier(renderer, commandBuffer, srcStages, dstStages, &memoryBarrier);
++        buffer->transitioned = true;
++        return;
++    }
++
+     renderer->vkCmdPipelineBarrier(
+         commandBuffer->commandBuffer,
+         srcStages,
+@@ -2722,11 +2940,11 @@ static void VULKAN_INTERNAL_TextureMemoryBarrier(
+         memoryBarrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+         memoryBarrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+     } else if (sourceUsageMode == VULKAN_TEXTURE_USAGE_MODE_SAMPLER) {
+-        srcStages = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
++        srcStages = DQ8_SampledStages();
+         memoryBarrier.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+         memoryBarrier.oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+     } else if (sourceUsageMode == VULKAN_TEXTURE_USAGE_MODE_GRAPHICS_STORAGE_READ) {
+-        srcStages = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
++        srcStages = DQ8_SampledStages();
+         memoryBarrier.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+         memoryBarrier.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+     } else if (sourceUsageMode == VULKAN_TEXTURE_USAGE_MODE_COMPUTE_STORAGE_READ) {
+@@ -2759,11 +2977,11 @@ static void VULKAN_INTERNAL_TextureMemoryBarrier(
+         memoryBarrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+         memoryBarrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+     } else if (destinationUsageMode == VULKAN_TEXTURE_USAGE_MODE_SAMPLER) {
+-        dstStages = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
++        dstStages = DQ8_SampledStages();
+         memoryBarrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+         memoryBarrier.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+     } else if (destinationUsageMode == VULKAN_TEXTURE_USAGE_MODE_GRAPHICS_STORAGE_READ) {
+-        dstStages = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
++        dstStages = DQ8_SampledStages();
+         memoryBarrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+         memoryBarrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+     } else if (destinationUsageMode == VULKAN_TEXTURE_USAGE_MODE_COMPUTE_STORAGE_READ) {
+@@ -2791,6 +3009,11 @@ static void VULKAN_INTERNAL_TextureMemoryBarrier(
+         return;
+     }
+ 
++    if (DQ8_BarrierMode() >= 2) {
++        DQ8_AddImageBarrier(renderer, commandBuffer, srcStages, dstStages, &memoryBarrier);
++        return;
++    }
++
+     renderer->vkCmdPipelineBarrier(
+         commandBuffer->commandBuffer,
+         srcStages,
+@@ -2998,6 +3221,66 @@ static void VULKAN_INTERNAL_TextureTransitionToDefaultUsage(
+         texture);
+ }
+ 
++// DQ8 port patch. The uploads of a copy pass go together: their barriers, all
++// the copies, and the textures back to rest. One by one, each is a job of its
++// own for the PowerVR's transfer queue, with its fences.
++static void DQ8_FlushUploads(VulkanRenderer *renderer, VulkanCommandBuffer *commandBuffer)
++{
++    const Uint32 count = commandBuffer->dq8UploadCount;
++    VkBufferImageCopy copies[DQ8_MOST_WAITING_BARRIERS];
++
++    if (count == 0) {
++        return;
++    }
++    commandBuffer->dq8UploadCount = 0;
++    DQ8_FlushBarriers(renderer, commandBuffer, true);
++    for (Uint32 i = 0; i < count;) {
++        const VkBuffer buffer = commandBuffer->dq8Uploads[i].buffer;
++        const VkImage image = commandBuffer->dq8Uploads[i].subresource->parent->image;
++        Uint32 together = 0;
++        while (i < count && commandBuffer->dq8Uploads[i].buffer == buffer &&
++               commandBuffer->dq8Uploads[i].subresource->parent->image == image) {
++            copies[together] = commandBuffer->dq8Uploads[i].copy;
++            together += 1;
++            i += 1;
++        }
++        renderer->vkCmdCopyBufferToImage(commandBuffer->commandBuffer, buffer, image,
++                                         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, together, copies);
++    }
++    for (Uint32 i = 0; i < count; i += 1) {
++        bool before = false;
++        for (Uint32 j = 0; j < i && !before; j += 1) {
++            before = commandBuffer->dq8Uploads[j].subresource == commandBuffer->dq8Uploads[i].subresource;
++        }
++        if (!before) {
++            VULKAN_INTERNAL_TextureSubresourceTransitionToDefaultUsage(
++                renderer, commandBuffer, VULKAN_TEXTURE_USAGE_MODE_COPY_DESTINATION,
++                commandBuffer->dq8Uploads[i].subresource);
++        }
++    }
++}
++
++// Whether an upload waits for this texture that a new one can go along with:
++// the same subresource, and no pixel in common.
++static bool DQ8_JoinsUpload(const VulkanCommandBuffer *commandBuffer, const VulkanTextureSubresource *subresource,
++                            const SDL_GPUTextureRegion *region)
++{
++    bool waits = false;
++    for (Uint32 i = 0; i < commandBuffer->dq8UploadCount; i += 1) {
++        const VkBufferImageCopy *copy = &commandBuffer->dq8Uploads[i].copy;
++        if (commandBuffer->dq8Uploads[i].subresource != subresource) {
++            continue;
++        }
++        const Uint32 x = (Uint32)copy->imageOffset.x, y = (Uint32)copy->imageOffset.y;
++        if (region->x < x + copy->imageExtent.width && x < region->x + region->w &&
++            region->y < y + copy->imageExtent.height && y < region->y + region->h) {
++            return false;
++        }
++        waits = true;
++    }
++    return waits;
++}
++
+ // Resource Disposal
+ 
+ static void VULKAN_INTERNAL_ReleaseFramebuffer(
+@@ -3210,6 +3493,11 @@ static void VULKAN_INTERNAL_DestroyCommandPool(
          SDL_free(commandBuffer->usedFramebuffers);
          SDL_free(commandBuffer->usedUniformBuffers);
  
@@ -132,7 +429,7 @@ index f4da635..6ecd8e0 100644
          SDL_free(commandBuffer);
      }
  
-@@ -4250,6 +4297,11 @@ static VulkanBuffer *VULKAN_INTERNAL_CreateBuffer(
+@@ -4250,6 +4538,11 @@ static VulkanBuffer *VULKAN_INTERNAL_CreateBuffer(
          vulkanUsageFlags |= VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
      }
  
@@ -144,7 +441,7 @@ index f4da635..6ecd8e0 100644
      buffer = SDL_calloc(1, sizeof(VulkanBuffer));
  
      buffer->size = size;
-@@ -4941,6 +4993,52 @@ static Uint32 VULKAN_INTERNAL_CreateSwapchain(
+@@ -4941,6 +5234,52 @@ static Uint32 VULKAN_INTERNAL_CreateSwapchain(
  
  // Command Buffers
  
@@ -197,7 +494,7 @@ index f4da635..6ecd8e0 100644
  static bool VULKAN_INTERNAL_BeginCommandBuffer(
      VulkanRenderer *renderer,
      VulkanCommandBuffer *commandBuffer)
-@@ -4960,6 +5058,12 @@ static bool VULKAN_INTERNAL_BeginCommandBuffer(
+@@ -4960,6 +5299,12 @@ static bool VULKAN_INTERNAL_BeginCommandBuffer(
  
      CHECK_VULKAN_ERROR_AND_RETURN(result, vkBeginCommandBuffer, false);
  
@@ -210,13 +507,14 @@ index f4da635..6ecd8e0 100644
      return true;
  }
  
-@@ -4967,7 +5071,13 @@ static bool VULKAN_INTERNAL_EndCommandBuffer(
+@@ -4967,7 +5312,14 @@ static bool VULKAN_INTERNAL_EndCommandBuffer(
      VulkanRenderer *renderer,
      VulkanCommandBuffer *commandBuffer)
  {
 -    VkResult result = renderer->vkEndCommandBuffer(
 +    VkResult result;
 +
++    DQ8_FlushBarriers(renderer, commandBuffer, false);
 +    if (commandBuffer->dq8Times != VK_NULL_HANDLE) {
 +        renderer->vkCmdWriteTimestamp(commandBuffer->commandBuffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, commandBuffer->dq8Times, 1);
 +    }
@@ -225,7 +523,7 @@ index f4da635..6ecd8e0 100644
          commandBuffer->commandBuffer);
  
      CHECK_VULKAN_ERROR_AND_RETURN(result, vkEndCommandBuffer, false);
-@@ -4975,6 +5085,78 @@ static bool VULKAN_INTERNAL_EndCommandBuffer(
+@@ -4975,6 +5327,78 @@ static bool VULKAN_INTERNAL_EndCommandBuffer(
      return true;
  }
  
@@ -304,7 +602,7 @@ index f4da635..6ecd8e0 100644
  static void VULKAN_DestroyDevice(
      SDL_GPUDevice *device)
  {
-@@ -4993,6 +5175,10 @@ static void VULKAN_DestroyDevice(
+@@ -4993,6 +5417,10 @@ static void VULKAN_DestroyDevice(
  
      SDL_free(renderer->submittedCommandBuffers);
  
@@ -315,7 +613,7 @@ index f4da635..6ecd8e0 100644
      for (Uint32 i = 0; i < renderer->uniformBufferPoolCount; i += 1) {
          VULKAN_INTERNAL_DestroyBuffer(
              renderer,
-@@ -5062,6 +5248,8 @@ static void VULKAN_DestroyDevice(
+@@ -5062,6 +5490,8 @@ static void VULKAN_DestroyDevice(
      SDL_DestroyMutex(renderer->allocatorLock);
      SDL_DestroyMutex(renderer->disposeLock);
      SDL_DestroyMutex(renderer->submitLock);
@@ -324,7 +622,7 @@ index f4da635..6ecd8e0 100644
      SDL_DestroyMutex(renderer->acquireCommandBufferLock);
      SDL_DestroyMutex(renderer->acquireUniformBufferLock);
      SDL_DestroyMutex(renderer->renderPassFetchLock);
-@@ -5482,6 +5670,10 @@ static void VULKAN_DrawIndexedPrimitives(
+@@ -5482,6 +5912,10 @@ static void VULKAN_DrawIndexedPrimitives(
  
      VULKAN_INTERNAL_BindGraphicsDescriptorSets(renderer, vulkanCommandBuffer);
  
@@ -335,7 +633,7 @@ index f4da635..6ecd8e0 100644
      renderer->vkCmdDrawIndexed(
          vulkanCommandBuffer->commandBuffer,
          numIndices,
-@@ -5503,6 +5695,10 @@ static void VULKAN_DrawPrimitives(
+@@ -5503,6 +5937,10 @@ static void VULKAN_DrawPrimitives(
  
      VULKAN_INTERNAL_BindGraphicsDescriptorSets(renderer, vulkanCommandBuffer);
  
@@ -346,7 +644,7 @@ index f4da635..6ecd8e0 100644
      renderer->vkCmdDraw(
          vulkanCommandBuffer->commandBuffer,
          numVertices,
-@@ -6614,10 +6810,9 @@ static SDL_GPUGraphicsPipeline *VULKAN_CreateGraphicsPipeline(
+@@ -6614,10 +7052,9 @@ static SDL_GPUGraphicsPipeline *VULKAN_CreateGraphicsPipeline(
      vkPipelineCreateInfo.basePipelineHandle = VK_NULL_HANDLE;
      vkPipelineCreateInfo.basePipelineIndex = 0;
  
@@ -358,10 +656,11 @@ index f4da635..6ecd8e0 100644
          1,
          &vkPipelineCreateInfo,
          NULL,
-@@ -8047,6 +8242,28 @@ static void VULKAN_BeginRenderPass(
+@@ -8047,7 +8484,30 @@ static void VULKAN_BeginRenderPass(
      renderPassBeginInfo.renderArea.extent.height = framebufferHeight;
      renderPassBeginInfo.renderArea.offset.x = 0;
      renderPassBeginInfo.renderArea.offset.y = 0;
+-
 +    if (vulkanCommandBuffer->hasNextRenderArea) {
 +        const SDL_Rect whole = { 0, 0, (int)framebufferWidth, (int)framebufferHeight };
 +        SDL_Rect area;
@@ -384,10 +683,12 @@ index f4da635..6ecd8e0 100644
 +        renderer->vkCmdWriteTimestamp(vulkanCommandBuffer->commandBuffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
 +                                      vulkanCommandBuffer->dq8Times, 2 + 2 * index);
 +    }
- 
++
++    DQ8_FlushBarriers(renderer, vulkanCommandBuffer, false);
      renderer->vkCmdBeginRenderPass(
          vulkanCommandBuffer->commandBuffer,
-@@ -8104,6 +8321,11 @@ static void VULKAN_BindGraphicsPipeline(
+         &renderPassBeginInfo,
+@@ -8104,6 +8564,11 @@ static void VULKAN_BindGraphicsPipeline(
          VK_PIPELINE_BIND_POINT_GRAPHICS,
          pipeline->pipeline);
  
@@ -399,7 +700,7 @@ index f4da635..6ecd8e0 100644
      vulkanCommandBuffer->currentGraphicsPipeline = pipeline;
  
      VULKAN_INTERNAL_TrackGraphicsPipeline(vulkanCommandBuffer, pipeline);
-@@ -8123,6 +8345,10 @@ static void VULKAN_BindGraphicsPipeline(
+@@ -8123,6 +8588,10 @@ static void VULKAN_BindGraphicsPipeline(
          }
      }
  
@@ -410,7 +711,7 @@ index f4da635..6ecd8e0 100644
      // Mark bindings as needed
      vulkanCommandBuffer->needNewVertexResourceDescriptorSet = true;
      vulkanCommandBuffer->needNewFragmentResourceDescriptorSet = true;
-@@ -8215,6 +8441,12 @@ static void VULKAN_EndRenderPass(
+@@ -8215,6 +8684,12 @@ static void VULKAN_EndRenderPass(
      renderer->vkCmdEndRenderPass(
          vulkanCommandBuffer->commandBuffer);
  
@@ -423,7 +724,131 @@ index f4da635..6ecd8e0 100644
      for (i = 0; i < vulkanCommandBuffer->colorAttachmentSubresourceCount; i += 1) {
          VULKAN_INTERNAL_TextureSubresourceTransitionToDefaultUsage(
              renderer,
-@@ -9428,9 +9660,24 @@ static bool VULKAN_INTERNAL_AllocateCommandBuffer(
+@@ -8726,6 +9201,7 @@ static void VULKAN_DispatchCompute(
+ 
+     VULKAN_INTERNAL_BindComputeDescriptorSets(renderer, vulkanCommandBuffer);
+ 
++    DQ8_FlushBarriers(renderer, vulkanCommandBuffer, false);
+     renderer->vkCmdDispatch(
+         vulkanCommandBuffer->commandBuffer,
+         groupcountX,
+@@ -8744,6 +9220,7 @@ static void VULKAN_DispatchComputeIndirect(
+ 
+     VULKAN_INTERNAL_BindComputeDescriptorSets(renderer, vulkanCommandBuffer);
+ 
++    DQ8_FlushBarriers(renderer, vulkanCommandBuffer, false);
+     renderer->vkCmdDispatchIndirect(
+         vulkanCommandBuffer->commandBuffer,
+         vulkanBuffer->buffer,
+@@ -8871,14 +9348,22 @@ static void VULKAN_UploadToTexture(
+     VkBufferImageCopy imageCopy;
+ 
+     // Note that the transfer buffer does not need a barrier, as it is synced by the client
+-    vulkanTextureSubresource = VULKAN_INTERNAL_PrepareTextureSubresourceForWrite(
+-        renderer,
+-        vulkanCommandBuffer,
++    vulkanTextureSubresource = VULKAN_INTERNAL_FetchTextureSubresource(
+         vulkanTextureContainer,
+         destination->layer,
+-        destination->mip_level,
+-        cycle,
+-        VULKAN_TEXTURE_USAGE_MODE_COPY_DESTINATION);
++        destination->mip_level);
++    // DQ8 port patch: see DQ8_FlushUploads.
++    const bool gather = DQ8_BarrierMode() >= 2 && vulkanTextureContainer->header.info.type == SDL_GPU_TEXTURETYPE_2D;
++    if (cycle || !gather || !DQ8_JoinsUpload(vulkanCommandBuffer, vulkanTextureSubresource, destination)) {
++        vulkanTextureSubresource = VULKAN_INTERNAL_PrepareTextureSubresourceForWrite(
++            renderer,
++            vulkanCommandBuffer,
++            vulkanTextureContainer,
++            destination->layer,
++            destination->mip_level,
++            cycle,
++            VULKAN_TEXTURE_USAGE_MODE_COPY_DESTINATION);
++    }
+ 
+     imageCopy.imageExtent.width = destination->w;
+     imageCopy.imageExtent.height = destination->h;
+@@ -8894,6 +9379,22 @@ static void VULKAN_UploadToTexture(
+     imageCopy.bufferRowLength = source->pixels_per_row;
+     imageCopy.bufferImageHeight = source->rows_per_layer;
+ 
++    if (gather) {
++        const Uint32 index = vulkanCommandBuffer->dq8UploadCount;
++        vulkanCommandBuffer->dq8Uploads[index].buffer = transferBufferContainer->activeBuffer->buffer;
++        vulkanCommandBuffer->dq8Uploads[index].subresource = vulkanTextureSubresource;
++        vulkanCommandBuffer->dq8Uploads[index].copy = imageCopy;
++        vulkanCommandBuffer->dq8UploadCount = index + 1;
++        VULKAN_INTERNAL_TrackBuffer(vulkanCommandBuffer, transferBufferContainer->activeBuffer);
++        VULKAN_INTERNAL_TrackTexture(vulkanCommandBuffer, vulkanTextureSubresource->parent);
++        VULKAN_INTERNAL_TrackTextureTransfer(vulkanCommandBuffer, vulkanTextureSubresource->parent);
++        if (vulkanCommandBuffer->dq8UploadCount == DQ8_MOST_WAITING_BARRIERS) {
++            DQ8_FlushUploads(renderer, vulkanCommandBuffer);
++        }
++        return;
++    }
++
++    DQ8_FlushBarriers(renderer, vulkanCommandBuffer, true);
+     renderer->vkCmdCopyBufferToImage(
+         vulkanCommandBuffer->commandBuffer,
+         transferBufferContainer->activeBuffer->buffer,
+@@ -8938,6 +9439,7 @@ static void VULKAN_UploadToBuffer(
+     bufferCopy.dstOffset = destination->offset;
+     bufferCopy.size = destination->size;
+ 
++    DQ8_FlushBarriers(renderer, vulkanCommandBuffer, true);
+     renderer->vkCmdCopyBuffer(
+         vulkanCommandBuffer->commandBuffer,
+         transferBufferContainer->activeBuffer->buffer,
+@@ -8997,6 +9499,7 @@ static void VULKAN_DownloadFromTexture(
+     imageCopy.bufferRowLength = destination->pixels_per_row;
+     imageCopy.bufferImageHeight = destination->rows_per_layer;
+ 
++    DQ8_FlushBarriers(renderer, vulkanCommandBuffer, true);
+     renderer->vkCmdCopyImageToBuffer(
+         vulkanCommandBuffer->commandBuffer,
+         vulkanTextureSubresource->parent->image,
+@@ -9038,6 +9541,7 @@ static void VULKAN_DownloadFromBuffer(
+     bufferCopy.dstOffset = destination->offset;
+     bufferCopy.size = source->size;
+ 
++    DQ8_FlushBarriers(renderer, vulkanCommandBuffer, true);
+     renderer->vkCmdCopyBuffer(
+         vulkanCommandBuffer->commandBuffer,
+         bufferContainer->activeBuffer->buffer,
+@@ -9109,6 +9613,7 @@ static void VULKAN_CopyTextureToTexture(
+     imageCopy.extent.height = h;
+     imageCopy.extent.depth = d;
+ 
++    DQ8_FlushBarriers(renderer, vulkanCommandBuffer, true);
+     renderer->vkCmdCopyImage(
+         vulkanCommandBuffer->commandBuffer,
+         srcSubresource->parent->image,
+@@ -9166,6 +9671,7 @@ static void VULKAN_CopyBufferToBuffer(
+     bufferCopy.dstOffset = destination->offset;
+     bufferCopy.size = size;
+ 
++    DQ8_FlushBarriers(renderer, vulkanCommandBuffer, true);
+     renderer->vkCmdCopyBuffer(
+         vulkanCommandBuffer->commandBuffer,
+         srcContainer->activeBuffer->buffer,
+@@ -9258,6 +9764,7 @@ static void VULKAN_GenerateMipmaps(
+             blit.dstSubresource.layerCount = 1;
+             blit.dstSubresource.mipLevel = level;
+ 
++            DQ8_FlushBarriers(renderer, vulkanCommandBuffer, true);
+             renderer->vkCmdBlitImage(
+                 vulkanCommandBuffer->commandBuffer,
+                 container->activeTexture->image,
+@@ -9386,6 +9893,7 @@ static void VULKAN_Blit(
+     region.dstOffsets[1].y = info->destination.y + info->destination.h;
+     region.dstOffsets[1].z = dstDepth + 1;
+ 
++    DQ8_FlushBarriers(renderer, vulkanCommandBuffer, true);
+     renderer->vkCmdBlitImage(
+         vulkanCommandBuffer->commandBuffer,
+         srcSubresource->parent->image,
+@@ -9428,9 +9936,24 @@ static bool VULKAN_INTERNAL_AllocateCommandBuffer(
          sizeof(VulkanCommandBuffer *) *
              vulkanCommandPool->inactiveCommandBufferCapacity);
  
@@ -449,7 +874,7 @@ index f4da635..6ecd8e0 100644
      allocateInfo.commandBufferCount = 1;
      allocateInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
  
-@@ -9444,6 +9691,20 @@ static bool VULKAN_INTERNAL_AllocateCommandBuffer(
+@@ -9444,6 +9967,20 @@ static bool VULKAN_INTERNAL_AllocateCommandBuffer(
      commandBuffer = SDL_malloc(sizeof(VulkanCommandBuffer));
      commandBuffer->renderer = renderer;
      commandBuffer->commandPool = vulkanCommandPool;
@@ -470,15 +895,18 @@ index f4da635..6ecd8e0 100644
      commandBuffer->commandBuffer = commandBufferHandle;
  
      commandBuffer->inFlightFence = VK_NULL_HANDLE;
-@@ -9663,6 +9924,7 @@ static SDL_GPUCommandBuffer *VULKAN_AcquireCommandBuffer(
+@@ -9663,6 +10200,10 @@ static SDL_GPUCommandBuffer *VULKAN_AcquireCommandBuffer(
      // Reset state
  
      commandBuffer->currentComputePipeline = NULL;
 +    commandBuffer->hasNextRenderArea = false;
++    commandBuffer->dq8ImageBarrierCount = 0;
++    commandBuffer->dq8BufferBarrierCount = 0;
++    commandBuffer->dq8UploadCount = 0;
      commandBuffer->currentGraphicsPipeline = NULL;
  
      SDL_zeroa(commandBuffer->colorAttachmentSubresources);
-@@ -10560,6 +10822,8 @@ static void VULKAN_INTERNAL_CleanCommandBuffer(
+@@ -10560,6 +11101,8 @@ static void VULKAN_INTERNAL_CleanCommandBuffer(
      VulkanCommandBuffer *commandBuffer,
      bool cancel)
  {
@@ -487,7 +915,7 @@ index f4da635..6ecd8e0 100644
      if (commandBuffer->autoReleaseFence) {
          VULKAN_ReleaseFence(
              (SDL_GPURenderer *)renderer,
-@@ -10696,7 +10960,11 @@ static bool VULKAN_WaitForFences(
+@@ -10696,7 +11239,11 @@ static bool VULKAN_WaitForFences(
  
      SDL_stack_free(vkFences);
  
@@ -500,7 +928,7 @@ index f4da635..6ecd8e0 100644
  
      for (Sint32 i = renderer->submittedCommandBufferCount - 1; i >= 0; i -= 1) {
          result = renderer->vkGetFenceStatus(
-@@ -10728,7 +10996,11 @@ static bool VULKAN_Wait(
+@@ -10728,7 +11275,11 @@ static bool VULKAN_Wait(
  
      SDL_LockMutex(renderer->submitLock);
  
@@ -512,7 +940,7 @@ index f4da635..6ecd8e0 100644
  
      if (result != VK_SUCCESS) {
          if (renderer->debugMode) {
-@@ -10795,6 +11067,14 @@ static bool VULKAN_Submit(
+@@ -10795,6 +11346,14 @@ static bool VULKAN_Submit(
          (renderer->claimedWindowCount > 0 && vulkanCommandBuffer->swapchainRequested) ||
          renderer->claimedWindowCount == 0;
  
@@ -527,7 +955,7 @@ index f4da635..6ecd8e0 100644
      SDL_LockMutex(renderer->submitLock);
  
      // FIXME: Can this just be permanent?
-@@ -10816,7 +11096,7 @@ static bool VULKAN_Submit(
+@@ -10816,7 +11375,7 @@ static bool VULKAN_Submit(
              swapchainTextureSubresource);
      }
  
@@ -536,7 +964,7 @@ index f4da635..6ecd8e0 100644
          renderer->allocationsToDefragCount > 0 &&
          !renderer->defragInProgress) {
          if (!VULKAN_INTERNAL_DefragmentMemory(renderer, vulkanCommandBuffer))
-@@ -10850,17 +11130,46 @@ static bool VULKAN_Submit(
+@@ -10850,17 +11409,46 @@ static bool VULKAN_Submit(
      submitInfo.pSignalSemaphores = vulkanCommandBuffer->signalSemaphores;
      submitInfo.signalSemaphoreCount = vulkanCommandBuffer->signalSemaphoreCount;
  
@@ -584,7 +1012,7 @@ index f4da635..6ecd8e0 100644
      // Present, if applicable
      for (Uint32 j = 0; j < vulkanCommandBuffer->presentDataCount; j += 1) {
          presentData = &vulkanCommandBuffer->presentDatas[j];
-@@ -10875,9 +11184,13 @@ static bool VULKAN_Submit(
+@@ -10875,9 +11463,13 @@ static bool VULKAN_Submit(
          presentInfo.pImageIndices = &presentData->swapchainImageIndex;
          presentInfo.pResults = NULL;
  
@@ -599,7 +1027,23 @@ index f4da635..6ecd8e0 100644
  
          if (presentResult == VK_SUCCESS || presentResult == VK_SUBOPTIMAL_KHR || presentResult == VK_ERROR_OUT_OF_DATE_KHR) {
              // If presenting, the swapchain is using the in-flight fence
-@@ -12473,7 +12786,8 @@ static Uint8 VULKAN_INTERNAL_CreateLogicalDevice(
+@@ -11054,6 +11646,7 @@ static bool VULKAN_INTERNAL_DefragmentMemory(
+                 bufferCopy.dstOffset = 0;
+                 bufferCopy.size = currentRegion->resourceSize;
+ 
++                DQ8_FlushBarriers(renderer, commandBuffer, true);
+                 renderer->vkCmdCopyBuffer(
+                     commandBuffer->commandBuffer,
+                     currentRegion->vulkanBuffer->buffer,
+@@ -11146,6 +11739,7 @@ static bool VULKAN_INTERNAL_DefragmentMemory(
+                 imageCopy.dstSubresource.layerCount = 1;
+                 imageCopy.dstSubresource.mipLevel = dstSubresource->level;
+ 
++                DQ8_FlushBarriers(renderer, commandBuffer, true);
+                 renderer->vkCmdCopyImage(
+                     commandBuffer->commandBuffer,
+                     currentRegion->vulkanTexture->image,
+@@ -12473,7 +13067,8 @@ static Uint8 VULKAN_INTERNAL_CreateLogicalDevice(
      Uint32 extensionCount, i;
  
      VkDeviceQueueCreateInfo queueCreateInfo;
@@ -609,7 +1053,7 @@ index f4da635..6ecd8e0 100644
  
      queueCreateInfo.sType =
          VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
-@@ -12481,7 +12795,29 @@ static Uint8 VULKAN_INTERNAL_CreateLogicalDevice(
+@@ -12481,7 +13076,29 @@ static Uint8 VULKAN_INTERNAL_CreateLogicalDevice(
      queueCreateInfo.flags = 0;
      queueCreateInfo.queueFamilyIndex = renderer->queueFamilyIndex;
      queueCreateInfo.queueCount = 1;
@@ -640,7 +1084,7 @@ index f4da635..6ecd8e0 100644
  
      // check feature support
  
-@@ -12632,6 +12968,15 @@ static Uint8 VULKAN_INTERNAL_CreateLogicalDevice(
+@@ -12632,6 +13249,15 @@ static Uint8 VULKAN_INTERNAL_CreateLogicalDevice(
          0,
          &renderer->unifiedQueue);
  
@@ -656,7 +1100,7 @@ index f4da635..6ecd8e0 100644
      return 1;
  }
  
-@@ -12903,6 +13248,8 @@ static SDL_GPUDevice *VULKAN_CreateDevice(bool debugMode, bool preferLowPower, S
+@@ -12903,6 +13529,8 @@ static SDL_GPUDevice *VULKAN_CreateDevice(bool debugMode, bool preferLowPower, S
       * Create initial swapchain array
       */
  
@@ -665,7 +1109,7 @@ index f4da635..6ecd8e0 100644
      renderer->claimedWindowCapacity = 1;
      renderer->claimedWindowCount = 0;
      renderer->claimedWindows = SDL_malloc(
-@@ -12913,6 +13260,8 @@ static SDL_GPUDevice *VULKAN_CreateDevice(bool debugMode, bool preferLowPower, S
+@@ -12913,6 +13541,8 @@ static SDL_GPUDevice *VULKAN_CreateDevice(bool debugMode, bool preferLowPower, S
      renderer->allocatorLock = SDL_CreateMutex();
      renderer->disposeLock = SDL_CreateMutex();
      renderer->submitLock = SDL_CreateMutex();
