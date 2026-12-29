@@ -24,6 +24,10 @@ mkdir -p "$WORK"
 # it (the PowerVR's display swapchain showed half-drawn frames). In the
 # Vulkan renderer it adds the SDL_DQ8_* functions and lets a command buffer be
 # submitted by another thread than the one that recorded it.
+# Its texture barriers leave the vertex shaders out (none of ours reads a
+# texture), and barriers and texture uploads are gathered and recorded
+# together: the PowerVR's driver pays for each one in kernel fences.
+# SDL_DQ8_BARRIERS=0 goes back to SDL's own, 1 only leaves the vertex shaders out.
 # Applied to clean copies of the files it touches, so a newer version of the
 # patch replaces an older one.
 git -C "$WORK/src" checkout -- include/SDL3/SDL_gpu.h src/video/offscreen src/gpu/vulkan
