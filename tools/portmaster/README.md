@@ -26,6 +26,35 @@ everyone builds it from their own disc.
 
        tools/portmaster/package.sh build/linux-arm64-portmaster out es
 
+## A kit for players (Windows and Linux PCs)
+
+The kit is what can be published: a compiler, the translator and the port's own
+code already compiled, without anything of the game. Each player drags their disc
+image onto it and gets the `ports` folder to copy.
+
+After the build above, with the same toolchain the kit will carry
+([llvm-mingw](https://github.com/mstorsjo/llvm-mingw) 20240619, LLVM 18.1.8, whose
+clang writes Linux aarch64 programs too: put its `bin` first in `PATH` for the build):
+
+    DQ8_PACKAGE_EMPTY=1 tools/portmaster/package.sh build/linux-arm64-portmaster empty en
+    python3 tools/portmaster/kit/make_kit.py \
+        --build build/linux-arm64-portmaster --name dq8 \
+        --sysroot $DQ8_SYSROOT --toolchain llvm-mingw-linux --recompiler ps2_recomp \
+        --recompiler-deps build/ps2recomp-standalone/_deps \
+        --license FFmpeg-LGPL-2.1.txt=$HOME/ffmpeg-src/COPYING.LGPLv2.1 \
+        --port empty/ports --disc extracted-disc --out dq8-kit-linux
+
+A kit for Windows takes the Windows llvm-mingw, a `ps2_recomp.exe` and, with
+`--python`, the `tools` folder of python.org's NuGet package. A second `--build`
+and `--name` adds another program made from the same translated files, such as
+`dq8-gpu`.
+
+`make_kit.py` reads ninja's record of what each object was compiled from. Those with
+anything from the disc in them are left for the player's PC, with their exact
+commands; the rest go in compiled. It stops if a piece of the disc's programs shows
+up in the kit. `kit.json` keeps the hash of the programs of the original build, so
+`build_game.py` can tell whether the player's came out the same.
+
 ## Install
 
 Copy `out/ports/*` into the handheld's `ports` folder and your PAL disc image
