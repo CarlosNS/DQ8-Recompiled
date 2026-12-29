@@ -130,6 +130,9 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
     set(DQ8_GENERATED_OPTFLAGS "/O2 /Zc:inline")
 endif()
 
+set(DQ8_GENERATED_BATCH 16 CACHE STRING
+    "Translated functions compiled together, several files in one; 1 compiles each alone.")
+
 # A profile of the game being played, from a build with -fprofile-instr-generate
 # merged by llvm-profdata. It says which of the corpus' code is worth keeping
 # together in the instruction cache. It describes the game's code: do not

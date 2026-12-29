@@ -68,6 +68,17 @@ if(DQ8_LINK_GENERATED)
     if(DQ8_SPLIT_GENERATED_ARCHIVE)
         set(DQ8_GENERATED_PART_SIZE 1500)
     endif()
+    # Reading the headers takes longer than most of these functions, so small
+    # ones are compiled several at a time; large ones alone, not to hold a job.
+    set(DQ8_GENERATED_LARGE_SOURCES)
+    foreach(source IN LISTS DQ8_GENERATED_SOURCES)
+        file(SIZE "${source}" size)
+        if(size GREATER 100000)
+            list(APPEND DQ8_GENERATED_LARGE_SOURCES "${source}")
+        endif()
+    endforeach()
+    set_source_files_properties(${DQ8_GENERATED_LARGE_SOURCES} PROPERTIES
+        SKIP_UNITY_BUILD_INCLUSION ON)
     set(DQ8_GENERATED_TARGETS)
     set(DQ8_GENERATED_PART_BEGIN 0)
     while(DQ8_GENERATED_PART_BEGIN LESS DQ8_GENERATED_SOURCE_COUNT)
@@ -79,6 +90,10 @@ if(DQ8_LINK_GENERATED)
         list(SUBLIST DQ8_GENERATED_SOURCES ${DQ8_GENERATED_PART_BEGIN} ${DQ8_GENERATED_PART_SIZE}
              DQ8_GENERATED_PART_SOURCES)
         add_library(${DQ8_GENERATED_TARGET} STATIC ${DQ8_GENERATED_PART_SOURCES})
+        if(DQ8_GENERATED_BATCH GREATER 1)
+            set_target_properties(${DQ8_GENERATED_TARGET} PROPERTIES
+                UNITY_BUILD ON UNITY_BUILD_BATCH_SIZE ${DQ8_GENERATED_BATCH})
+        endif()
         target_link_libraries(${DQ8_GENERATED_TARGET} PRIVATE dq8_host_simd)
         target_include_directories(${DQ8_GENERATED_TARGET} PRIVATE
             "${DQ8_GENERATED_DIR}"
