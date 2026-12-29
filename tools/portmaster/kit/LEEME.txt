@@ -1,0 +1,26 @@
+DRAGON QUEST VIII PARA CONSOLAS PORTÁTILES: GENÉRALO DESDE TU DISCO
+===================================================================
+
+Esta descarga no contiene nada del juego. La herramienta lee tu propia imagen
+del disco, genera en este PC el juego para tu consola y lo deja listo para
+copiar.
+
+Necesitas
+- Una imagen (.iso) de tu copia europea (SLES-53974), sin modificar.
+- Un PC de 64 bits con Windows 10 o posterior, o Linux con Python 3.
+- 3 GB libres y 4 GB de memoria o más.
+
+Pasos
+1. Descomprime todo en una carpeta.
+2. Windows: arrastra tu imagen del disco sobre "Build the game".
+   Linux: ./build.sh tu-juego.iso
+3. Espera. Te dirá cuánto queda. Si lo paras, la próxima vez sigue desde ahí.
+4. Copia lo que hay en result/ports a la carpeta "ports" de la consola, y tu
+   imagen del disco a ports/dq8/game/.
+
+El resultado contiene código del juego: guárdalo para ti y no lo compartas.
+Después puedes borrar las carpetas "work" y "source/build".
+
+Proyecto independiente, sin relación con Square Enix, Level-5 ni Sony. El port
+es software libre (GPL versión 3); su código está en
+https://github.com/CarlosNS/dq8-recompiled. Mira la carpeta licenses.
