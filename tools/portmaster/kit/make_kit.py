@@ -284,6 +284,13 @@ def add_target(kit: Kit, build: Build, first: Build, manifest: dict, game: set[s
             kit.carry(path)
 
     program = build.path / "src/runtime/dq8"
+    # An id made by the linker also covers symbol names that depend on the folder,
+    # which the stripped program does not have. Give the player's the same id.
+    notes = output_of(str(Path(build.link[0]).with_name("llvm-readelf")), "-n", str(program), cwd=build.path)
+    build_id = re.search(r"Build ID: ([0-9a-f]+)", notes)
+    if not build_id or "-Wl,--build-id" not in link:
+        raise SystemExit(f"{program} has no build id: link it with the linux-arm64-portmaster preset")
+    link[link.index("-Wl,--build-id")] = f"-Wl,--build-id=0x{build_id[1]}"
     stripped = kit.out / f"{build.name}.stripped"
     subprocess.run([str(Path(build.link[0]).with_name("llvm-strip")), "-o", str(stripped), str(program)], check=True)
     manifest["targets"].append({"name": build.name, "out": f"src/runtime/{build.name}", "link": link,
