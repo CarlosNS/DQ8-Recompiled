@@ -701,6 +701,11 @@ void reportInterval(double span, uint64_t vsyncs, uint64_t frames, const std::ma
     }
     s_geometry = geometry;
 
+    static uint64_t s_still = 0u;
+    if (const uint64_t still = ps2_vu_static::stillRuns(); still != s_still)
+        logLine("[perf]   VU1: %.0f runs/s were those of the picture before",
+                static_cast<double>(still - std::exchange(s_still, still)) / span);
+
     static Ps2GsQueueStats s_queue;
     const Ps2GsQueueStats queue = ps2GsQueueStats();
     if (queue.idleNanos > s_queue.idleNanos)

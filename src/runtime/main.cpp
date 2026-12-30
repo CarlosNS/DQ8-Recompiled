@@ -700,6 +700,8 @@ int main(int argc, char **argv)
     // scheduler starts executing.
     runtime.cpu().pc = entryPoint;
 
+    // DQ8's programs keep there the matrix that takes an object to the screen.
+    ps2_vu_static::setStillMatrix(68u);
     if (!std::getenv("DQ8_DISABLE_VU_BOUNDS_FIX") && !dq8::installVuBoundsComparisons(runtime))
         std::fprintf(stderr, "[dq8] VU bounds comparison repair could not be installed\n");
 
