@@ -152,29 +152,35 @@ void GsHeldWrites::add(const GSTransferCommand &command, Payload &&payload) {
     const Footprint &covered = footprint(command);
     write.blocks = static_cast<uint32_t>(covered.blocks.size());
     write.pages = covered.pages;
-    // Neighbours mostly belonged to the same write.
-    uint32_t lastId = 0u;
-    Write *older = nullptr;
-    for (const uint16_t block : covered.blocks) {
-        const uint32_t before = std::exchange(m_newest[block], write.id);
-        if (before != lastId) {
-            lastId = before;
-            older = find(before);
-        }
+    // Takes this many blocks from an older write.
+    const auto take = [&](uint32_t id, uint32_t blocks) {
+        Write *const older = blocks != 0u ? find(id) : nullptr;
         if (!older)
-            continue;
+            return;
         // One that only fills the high bytes leaves the rest of the older one.
         if (!allLanes && older->command.bitbltbuf.dpsm != GS_PSM_T8H) {
             older->highByteCovered = true;
-            continue;
+            return;
         }
-        if (--older->owned != 0u)
-            continue;
+        older->owned -= blocks;
+        if (older->owned != 0u)
+            return;
         ++m_stats.dropped;
         m_stats.droppedBytes += older->payload.size();
         remove(*older);
-        older = nullptr;
+    };
+    // Neighbours mostly belonged to the same write.
+    uint32_t lastId = 0u, blocks = 0u;
+    for (const uint16_t block : covered.blocks) {
+        const uint32_t before = std::exchange(m_newest[block], write.id);
+        if (before != lastId) {
+            take(lastId, blocks);
+            lastId = before;
+            blocks = 0u;
+        }
+        ++blocks;
     }
+    take(lastId, blocks);
     write.owned = write.blocks;
     compact();
     ++m_stats.held;

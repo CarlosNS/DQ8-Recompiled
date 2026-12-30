@@ -5,6 +5,7 @@
 #include "gfx/backends/sdlgpu/sdlgpu_simd.h"
 #include "gfx/backends/sdlgpu/sdlgpu_targets.h"
 #include "gfx/backends/sdlgpu/sdlgpu_textures.h"
+#include "gfx/backends/sdlgpu/sdlgpu_triangles.h"
 #include "gfx/gs/gs_held_writes.h"
 #include "gfx/gs/gs_state.h"
 #include "gfx/gs/gs_transfer.h"
@@ -488,9 +489,9 @@ bool replacesSurface(const GSPrimitiveBatch &batch, const GsSurface &surface, co
     return (read & surface.pages).none();
 }
 
-bool samplesFitSurface(const GSPrimitiveBatch &batch, const GsSurface &surface,
+template <typename Primitive>
+bool samplesFitSurface(const Primitive &batch, const GSDrawState &state, const GsSurface &surface,
                        GsRegion *coverage = nullptr, double *lastRowWeight = nullptr) {
-    const auto &state = batch.state;
     if (!coverage && state.textureWidth <= surface.width && state.textureHeight <= surface.height)
         return true;
     if (!state.prim.fst)
@@ -602,6 +603,11 @@ bool samplesFitSurface(const GSPrimitiveBatch &batch, const GsSurface &surface,
     if (lastRowWeight)
         *lastRowWeight = state.linearFilter && scale == 1.0 ? (maxV - 0.5) - std::floor(maxV - 0.5) : 1.0;
     return fitsU && fitsV;
+}
+
+bool samplesFitSurface(const GSPrimitiveBatch &batch, const GsSurface &surface,
+                       GsRegion *coverage = nullptr, double *lastRowWeight = nullptr) {
+    return samplesFitSurface(batch, batch.state, surface, coverage, lastRowWeight);
 }
 
 // The pixels a draw can write: exact for a sprite up to scale 1, where the vertex
@@ -2406,6 +2412,13 @@ struct SdlGpuBackend::Impl {
         bool line = false;
         float thickness = 1.0f;     // of the lines
         bool pieceOf2d = false; // see followPicture
+        // The live target they sample, nullptr for a texture of the cache, and
+        // whether it is all of it that any of them may read.
+        const GsSurface *source = nullptr;
+        bool readsWhole = false;
+        // Sprites that leave nothing of what is under them: one that covers all
+        // of the target takes it over, see replacesSurface().
+        const GsSurface *plainOver = nullptr;
         GsScale scale;
         float offsetX = 0.0f, offsetY = 0.0f, depthScale = 0.0f;
         float sampleScale = 0.0f; // for missesPixels(), 0: not known
@@ -2422,20 +2435,38 @@ struct SdlGpuBackend::Impl {
         static const bool off = std::getenv("DQ8_GFX_NO_REPEATS") != nullptr;
         const GSDrawState &state = batch.state;
         const bool triangle = batch.vertexCount == 3u && state.prim.type >= GS_PRIM_TRIANGLE && state.prim.type <= GS_PRIM_TRIFAN;
-        // The text: blended sprites of a texture, so none replaces what was there.
-        const bool sprite = batch.vertexCount == 2u && state.prim.type == GS_PRIM_SPRITE && state.prim.tme && state.prim.abe;
+        // The text, copies of the screen a strip at a time, and plain rectangles.
+        const bool sprite = batch.vertexCount == 2u && state.prim.type == GS_PRIM_SPRITE;
+        // These could replace what was there, which matters while something of
+        // it has yet to come.
+        const bool plain = sprite && !(state.prim.tme && state.prim.abe);
         // The black outlines of the characters.
         const bool line = batch.vertexCount == 2u && (state.prim.type == GS_PRIM_LINE || state.prim.type == GS_PRIM_LINESTRIP);
         if (off || (!triangle && !sprite && !line) ||
-            otherTexture || draw.source || draw.snapshotOf || batches.empty() || (draw.color->base & 31u) != 0u)
+            (otherTexture && !draw.source) || draw.snapshotOf || batches.empty() || (draw.color->base & 31u) != 0u ||
+            (plain && (!draw.color->needsUpload.empty() || draw.overwrites)))
             return;
         repeat.sourcePages.reset();
         if (state.prim.tme) {
             repeat.sourcePages = textures->sourcePagesFor(state);
-            // The next one has to wait for what is queued.
-            if (pendingDrawsTouch(repeat.sourcePages))
-                return;
+            if (draw.source) {
+                // The next one reads it as it is too, whatever its vertices:
+                // queued draws into it come before, those into others do not
+                // reach it.
+                const GSTex0Reg &tex0 = state.context.tex0;
+                static const bool alone = std::getenv("DQ8_GFX_SOURCES_ALONE") != nullptr;
+                if (alone || draw.source == draw.color || gsIsIndexedPsm(tex0.psm) ||
+                    targets->sampleCandidate(tex0.tbp0, tex0.psm, tex0.tbw) != draw.source ||
+                    !draw.source->currentIn(repeat.sourcePages) ||
+                    pendingDrawsTouchOthers(repeat.sourcePages, draw.source))
+                    return;
+            } else if (pendingDrawsTouch(repeat.sourcePages)) {
+                return; // The next one has to wait for what is queued.
+            }
         }
+        repeat.source = draw.source;
+        repeat.readsWhole = draw.source && !state.prim.fst;
+        repeat.plainOver = plain ? draw.color : nullptr;
         repeat.page = gsPageExtent(draw.color->psm);
         if (!repeat.page.valid())
             return;
@@ -2495,13 +2526,21 @@ struct SdlGpuBackend::Impl {
             (repeat.fixedAlpha != kAlphaUnused &&
              constantAlpha(triangle, repeat.state.prim) != repeat.fixedAlpha) ||
             (repeat.rowsSent != 0u &&
-             samplesFirstRows(triangle, repeat.state, repeat.rowsSent) != repeat.rowsSuffice))
+             samplesFirstRows(triangle, repeat.state, repeat.rowsSent) != repeat.rowsSuffice) ||
+            (repeat.plainOver && written.contains(repeat.plainOver->wholeRegion())))
             return false;
+        GsRegion reads;
+        if (repeat.source && !repeat.readsWhole) {
+            if (!samplesFitSurface(triangle, repeat.state, *repeat.source))
+                return false;
+            if (!samplesFitSurface(triangle, repeat.state, *repeat.source, &reads) || reads.empty())
+                reads = repeat.source->wholeRegion();
+        }
         ++stats.primitivesSubmitted;
         ++primitivesSubmitted;
         ++stats.primitivesDrawn;
         const uint32_t added = repeat.corners == 2u ? 6u : 3u;
-        stats.trianglesDrawn += added / 3u;
+        stats.trianglesDrawn += repeat.corners == 2u ? 2u : 1u;
         if (repeat.state.prim.tme)
             ++stats.texturedPrimitives;
         if (repeat.pieceOf2d)
@@ -2535,10 +2574,12 @@ struct SdlGpuBackend::Impl {
         last.indexCount += added;
         last.vertexAlpha.merge(alpha);
         last.written.merge(written);
+        last.sourceReads.merge(reads);
         if (first) {
             first->indexCount += added;
             first->vertexAlpha.merge(alpha);
             first->written.merge(written);
+            first->sourceReads.merge(reads);
         }
         markDrawnPages(last, first, written.x0 / repeat.page.width, (written.x1 - 1u) / repeat.page.width,
                        written.y0 / repeat.page.height, (written.y1 - 1u) / repeat.page.height);
@@ -2726,11 +2767,10 @@ struct SdlGpuBackend::Impl {
 
         // makeVertex() of a corner that place() has seen.
         const bool texels = state.prim.fst;
-        const __m128d depthScale = _mm_set_sd(static_cast<double>(repeat.depthScale));
-        const auto convert = [&](GsGpuVertex &out, const GSVertex &vertex, __m128 corner) {
-            _mm_storel_epi64(reinterpret_cast<__m128i *>(&out.x), _mm_castps_si128(corner));
-            const __m128 depth = _mm_cvtsd_ss(_mm_setzero_ps(), _mm_mul_sd(_mm_load_sd(&vertex.z), depthScale));
-            _mm_store_ss(&out.z, _mm_min_ss(_mm_max_ss(depth, _mm_setzero_ps()), _mm_set_ss(1.0f)));
+        const double depthScale = static_cast<double>(repeat.depthScale);
+        const auto convertRest = [&](GsGpuVertex &out, const GSVertex &vertex) {
+            const float depth = static_cast<float>(vertex.z * depthScale);
+            out.z = depth < 1.0f ? (depth > 0.0f ? depth : 0.0f) : 1.0f;
             out.q = vertex.q;
             if (texels) {
                 out.s = static_cast<float>(vertex.u) / 16.0f;
@@ -2741,6 +2781,10 @@ struct SdlGpuBackend::Impl {
             std::memcpy(&out.r, &vertex.r, 4u);
             const uint32_t fog = vertex.fog; // and nothing in the unused ones
             std::memcpy(&out.fog, &fog, sizeof(fog));
+        };
+        const auto convert = [&](GsGpuVertex &out, const GSVertex &vertex, __m128 corner) {
+            _mm_storel_epi64(reinterpret_cast<__m128i *>(&out.x), _mm_castps_si128(corner));
+            convertRest(out, vertex);
         };
         GsGpuVertex *const made = vertices.data();
         uint32_t *const madeIndices = indices.data();
@@ -2765,6 +2809,228 @@ struct SdlGpuBackend::Impl {
             kept[0] = goesOn ? kept[1] : kNotKept;
             kept[1] = kNotKept;
         };
+        // Four triangles at a time while there is nothing odd about them: most
+        // of a crowded picture is so far away that a third of it falls between
+        // the pixels, and asking that of one after the other was a branch the
+        // processor could not guess. Whatever is odd stops here and is left to
+        // the loop below.
+        static const bool oneByOne = std::getenv("DQ8_GFX_TRIANGLE_LOOP") != nullptr; // to compare
+        bool regular = skipsMissed && !oneByOne;
+        constexpr size_t kTogether = GsTrianglePlaces::kTriangles;
+        constexpr uint32_t kTogetherVertices = GsTrianglePlaces::kVertices;
+        const float sides[4] = {static_cast<float>(context.scissor.x0), static_cast<float>(context.scissor.y0),
+                                static_cast<float>(endX), static_cast<float>(endY)};
+        // leastEnds and mostEnds again.
+        const float leastX = -static_cast<float>(endsFrom(endX, repeat.neededWidth)), mostX = -static_cast<float>(endsTo(endX, repeat.neededWidth));
+        const float leastY = -static_cast<float>(endsFrom(endY, repeat.neededHeight)), mostY = -static_cast<float>(endsTo(endY, repeat.neededHeight));
+        const bool sameEnds = leastX == 0.0f && leastY == 0.0f && mostX == -sides[2] && mostY == -sides[3];
+        // The pages marked since the start, a bit for each column by row, and the
+        // first and last column and row of those in `marked`. Triangles here and
+        // there would mark the same ones again and again.
+        uint32_t markedRows[64] = {};
+        uint32_t markedPages[4] = {~0u, 0u, ~0u, 0u};
+        const auto columnBits = [](uint32_t first, uint32_t last) { return (2u << last) - (1u << first); };
+        const auto rowsHave = [&](uint32_t firstRow, uint32_t lastRow, uint32_t columns) {
+            uint32_t all = columns;
+            for (uint32_t row = firstRow; row <= lastRow; ++row)
+                all &= markedRows[row];
+            return all == columns;
+        };
+        const auto markPagesOf = [&](__m128 region) {
+            const GsRegion bounds = regionOf(region);
+            uint32_t pageX0 = bounds.x0 >> pageShiftX, pageX1 = (bounds.x1 - 1u) >> pageShiftX;
+            uint32_t pageY0 = bounds.y0 >> pageShiftY, pageY1 = (bounds.y1 - 1u) >> pageShiftY;
+            if (pageX1 < 31u && pageY1 < 64u) {
+                const uint32_t columns = columnBits(pageX0, pageX1);
+                if (rowsHave(pageY0, pageY1, columns))
+                    return;
+                for (uint32_t row = pageY0; row <= pageY1; ++row)
+                    markedRows[row] |= columns;
+                markDrawnPages(last, pair, pageX0, pageX1, pageY0, pageY1);
+                // Together with those before, if the ones in between are marked.
+                const uint32_t allX0 = std::min(pageX0, markedPages[0]), allX1 = std::max(pageX1, markedPages[1]);
+                const uint32_t allY0 = std::min(pageY0, markedPages[2]), allY1 = std::max(pageY1, markedPages[3]);
+                if (rowsHave(allY0, allY1, columnBits(allX0, allX1))) {
+                    pageX0 = allX0;
+                    pageX1 = allX1;
+                    pageY0 = allY0;
+                    pageY1 = allY1;
+                }
+                markedPages[0] = pageX0;
+                markedPages[1] = pageX1;
+                markedPages[2] = pageY0;
+                markedPages[3] = pageY1;
+            } else {
+                markDrawnPages(last, pair, pageX0, pageX1, pageY0, pageY1);
+            }
+            marked = reach(pageX0 * pageWidth, pageY0 * pageHeight, (pageX1 + 1u) * pageWidth, (pageY1 + 1u) * pageHeight);
+        };
+        // By side, x0, y0 and the negatives of x1 and y1.
+        const __m128 farthest = _mm_set1_ps(std::numeric_limits<float>::max());
+        __m128 leastSides[4] = {farthest, farthest, farthest, farthest};
+        constexpr uint32_t kNoPlace = 0x80000000u;
+        GsTrianglePlaces places;
+        // Of the colours of the vertices made; the alpha is the last byte.
+        __m128i leastColor = _mm_set1_epi8(-1), mostColor = _mm_setzero_si128();
+        const auto noteColor = [&](const GSVertex &vertex) {
+            const __m128i color = _mm_loadu_si32(&vertex.r);
+            leastColor = _mm_min_epu8(leastColor, color);
+            mostColor = _mm_max_epu8(mostColor, color);
+        };
+        while (regular && i < primitives.count && repeat.valid && used != room) {
+            // As many as fit. Each comes after the one before.
+            const uint32_t *const firsts = primitives.firsts + i;
+            const uint32_t from = firsts[0];
+            size_t many = std::min({primitives.count - i, (room - used) / 3u, size_t(kTogether)});
+            while (firsts[many - 1u] - from > kTogetherVertices - 3u)
+                --many;
+            const uint32_t spanned = firsts[many - 1u] - from + 3u;
+            if (!places.take(all + from, spanned, offsetX, offsetY))
+                break; // something is not a number
+            std::fill_n(places.made, spanned, kNotKept);
+            // The places of the one before and, if it was drawn, of it again.
+            uint32_t previous = i != 0u ? firsts[-1] - from : kNoPlace;
+            uint32_t beforeHere = beforeAt != kNotKept ? previous : kNoPlace;
+            if (i != 0u && previous == ~0u) {
+                places.made[0] = kept[0];
+                places.made[1] = kept[1];
+            }
+            size_t next = 0u;
+            while (next < many && regular && repeat.valid) {
+                const size_t lanes = std::min<size_t>(many - next, 4u);
+                uint32_t at[4];
+                if (lanes == 4u) {
+                    _mm_storeu_si128(reinterpret_cast<__m128i *>(at),
+                                     _mm_sub_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i *>(firsts + next)),
+                                                   _mm_set1_epi32(static_cast<int32_t>(from))));
+                } else {
+                    for (size_t lane = 0u; lane < 4u; ++lane)
+                        at[lane] = firsts[next + std::min(lane, lanes - 1u)] - from;
+                }
+                __m128 x[3], y[3];
+                places.corners(at, x, y);
+                const __m128 left = _mm_min_ps(_mm_min_ps(x[0], x[1]), x[2]), right = _mm_max_ps(_mm_max_ps(x[0], x[1]), x[2]);
+                const __m128 top = _mm_min_ps(_mm_min_ps(y[0], y[1]), y[2]), bottom = _mm_max_ps(_mm_max_ps(y[0], y[1]), y[2]);
+                // The region of each, as below: the ends are negatives.
+                const auto side = [&](__m128 value, float least, float greatest) {
+                    return _mm_min_ps(_mm_max_ps(_mm_sub_ps(_mm_floor_ps(value), one), _mm_set1_ps(least)), _mm_set1_ps(greatest));
+                };
+                const __m128 minus = _mm_set1_ps(-0.0f);
+                const __m128 x0 = side(left, sides[0], sides[2]), x1 = side(_mm_xor_ps(right, minus), -sides[2], -sides[0]);
+                const __m128 y0 = side(top, sides[1], sides[3]), y1 = side(_mm_xor_ps(bottom, minus), -sides[3], -sides[1]);
+                const __m128 inside = _mm_and_ps(_mm_cmplt_ps(_mm_add_ps(x0, x1), _mm_setzero_ps()),
+                                                 _mm_cmplt_ps(_mm_add_ps(y0, y1), _mm_setzero_ps()));
+                __m128 drawn = _mm_andnot_ps(missPixels(x, y, left, right, top, bottom, sampleScale), inside);
+                uint32_t bits = simdLanes(drawn) & ((1u << lanes) - 1u);
+                if (bits == 0u) {
+                    next += lanes;
+                    previous = at[3];
+                    continue;
+                }
+                if (!sameEnds) {
+                    const __m128 fits = _mm_and_ps(_mm_and_ps(_mm_cmple_ps(x1, _mm_set1_ps(leastX)), _mm_cmpge_ps(x1, _mm_set1_ps(mostX))),
+                                                   _mm_and_ps(_mm_cmple_ps(y1, _mm_set1_ps(leastY)), _mm_cmpge_ps(y1, _mm_set1_ps(mostY))));
+                    if ((bits & ~simdLanes(fits)) != 0u) {
+                        regular = false;
+                        break;
+                    }
+                }
+                const __m128 within = _mm_and_ps(
+                    _mm_and_ps(_mm_cmpge_ps(x0, _mm_shuffle_ps(marked, marked, _MM_SHUFFLE(0, 0, 0, 0))),
+                               _mm_cmpge_ps(y0, _mm_shuffle_ps(marked, marked, _MM_SHUFFLE(1, 1, 1, 1)))),
+                    _mm_and_ps(_mm_cmpge_ps(x1, _mm_shuffle_ps(marked, marked, _MM_SHUFFLE(2, 2, 2, 2))),
+                               _mm_cmpge_ps(y1, _mm_shuffle_ps(marked, marked, _MM_SHUFFLE(3, 3, 3, 3)))));
+                const uint32_t toMark = simdAll(within) ? 0u : ~simdLanes(within);
+                size_t end4 = lanes; // those done
+                do {
+                    const uint32_t lane = static_cast<uint32_t>(std::countr_zero(bits));
+                    const uint32_t place = at[lane];
+                    if (lane != 0u)
+                        previous = at[lane - 1u];
+                    const GSVertex *const v = all + from + place;
+                    if (checksAlpha || checksRows) {
+                        const RunPrimitive triangle{{v, 3u}, 3u};
+                        if ((checksAlpha && constantAlpha(triangle, state.prim) != repeat.fixedAlpha) ||
+                            (checksRows && samplesFirstRows(triangle, state, wrap, repeat.rowsSent) != repeat.rowsSuffice)) {
+                            regular = false;
+                            end4 = lane;
+                            break;
+                        }
+                    }
+                    uint32_t *const out = madeIndices + used;
+                    uint32_t *const known = places.made + place;
+                    // Loose ones, as VU1 clips them, repeat two of the one before.
+                    if (place != previous + 1u && previous == beforeHere && previous != kNoPlace) {
+                        const GSVertex *const other = v - (place - previous);
+                        for (uint32_t corner = 0u; corner < 3u; ++corner)
+                            for (uint32_t same = 0u; same < 3u; ++same)
+                                if (sameVertex(v[corner], other[same])) {
+                                    known[corner] = out[int(same) - 3];
+                                    break;
+                                }
+                    }
+                    beforeHere = place;
+                    if (used == before)
+                        for (uint32_t corner = 0u; corner < 3u; ++corner)
+                            noteColor(v[corner]);
+                    for (uint32_t corner = 0u; corner < 3u; ++corner) {
+                        uint32_t index = known[corner];
+                        if (index == kNotKept) {
+                            GsGpuVertex &vertex = made[end];
+                            vertex.x = places.x[place + corner];
+                            vertex.y = places.y[place + corner];
+                            convertRest(vertex, v[corner]);
+                            noteColor(v[corner]);
+                            index = static_cast<uint32_t>(end++);
+                            known[corner] = index;
+                        }
+                        out[corner] = index;
+                    }
+                    used += 3u;
+                    if ((toMark >> lane & 1u) != 0u) {
+                        alignas(16) float side4[4][4];
+                        _mm_store_ps(side4[0], x0);
+                        _mm_store_ps(side4[1], y0);
+                        _mm_store_ps(side4[2], x1);
+                        _mm_store_ps(side4[3], y1);
+                        markPagesOf(_mm_setr_ps(side4[0][lane], side4[1][lane], side4[2][lane], side4[3][lane]));
+                        if (!repeat.valid) {
+                            end4 = lane + 1u;
+                            break;
+                        }
+                    }
+                    bits &= bits - 1u;
+                } while (bits != 0u);
+                if (end4 != lanes) {
+                    const __m128 lane = _mm_setr_ps(0.0f, 1.0f, 2.0f, 3.0f);
+                    drawn = _mm_and_ps(drawn, _mm_cmplt_ps(lane, _mm_set1_ps(static_cast<float>(end4))));
+                }
+                // Of those drawn alone, the least of each side.
+                const auto least = [&](__m128 &side, __m128 values) {
+                    side = _mm_min_ps(side, _mm_or_ps(_mm_and_ps(drawn, values), _mm_andnot_ps(drawn, farthest)));
+                };
+                least(leastSides[0], x0);
+                least(leastSides[1], y0);
+                least(leastSides[2], x1);
+                least(leastSides[3], y1);
+                next += end4;
+                if (end4 != 0u)
+                    previous = at[end4 - 1u];
+            }
+            if (next != 0u) {
+                const uint32_t last = firsts[next - 1u] - from;
+                kept[0] = places.made[last + 1u];
+                kept[1] = places.made[last + 2u];
+                i += next;
+                beforeAt = beforeHere == last ? from + last : kNotKept;
+            }
+        }
+        _MM_TRANSPOSE4_PS(leastSides[0], leastSides[1], leastSides[2], leastSides[3]);
+        for (const __m128 region : leastSides)
+            written = _mm_min_ps(written, region);
+        if (used != before)
+            alpha.merge({static_cast<uint8_t>(static_cast<uint32_t>(_mm_cvtsi128_si32(leastColor)) >> 24u),
+                         static_cast<uint8_t>(static_cast<uint32_t>(_mm_cvtsi128_si32(mostColor)) >> 24u)});
         for (; i < primitives.count && repeat.valid && used != room; ++i) {
             const uint32_t first = primitives.firsts[i];
             const GSVertex *const v = all + first;
@@ -2838,11 +3104,7 @@ struct SdlGpuBackend::Impl {
 
             if (simdAll(_mm_cmpge_ps(region, marked)))
                 continue;
-            const GsRegion bounds = regionOf(region);
-            const uint32_t pageX0 = bounds.x0 >> pageShiftX, pageX1 = (bounds.x1 - 1u) >> pageShiftX;
-            const uint32_t pageY0 = bounds.y0 >> pageShiftY, pageY1 = (bounds.y1 - 1u) >> pageShiftY;
-            markDrawnPages(last, pair, pageX0, pageX1, pageY0, pageY1);
-            marked = reach(pageX0 * pageWidth, pageY0 * pageHeight, (pageX1 + 1u) * pageWidth, (pageY1 + 1u) * pageHeight);
+            markPagesOf(region);
         }
         if (!counts.open)
             indices.resize(used);
@@ -2869,6 +3131,132 @@ struct SdlGpuBackend::Impl {
         return i;
     }
 
+    // submitRepeat() for the lines of a run from `i` on, for those that have no
+    // texture: the ink around DQ8's characters is thousands of them. Returns the
+    // first one that has to go the long way or that comes after the repeats ended.
+    size_t submitLines(const GSRunPrimitives &primitives, size_t i) {
+        const GSDrawState &state = repeat.state;
+        const GSContext &context = state.context;
+        const uint32_t endX = context.scissor.x1 + 1u, endY = context.scissor.y1 + 1u;
+        const uint32_t pageWidth = repeat.page.width, pageHeight = repeat.page.height;
+        DrawBatch &last = batches.back();
+        DrawBatch *const pair = repeat.pair ? &last - 1 : nullptr;
+        // Regions are x0, y0 and the negatives of x1, y1, as in submitTriangles().
+        const auto reach = [](uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1) {
+            return _mm_setr_ps(static_cast<float>(x0), static_cast<float>(y0), -static_cast<float>(x1), -static_cast<float>(y1));
+        };
+        const auto regionOf = [](__m128 region) {
+            alignas(16) int32_t side[4];
+            _mm_store_si128(reinterpret_cast<__m128i *>(side), _mm_cvttps_epi32(region));
+            return GsRegion{static_cast<uint32_t>(side[0]), static_cast<uint32_t>(side[1]),
+                            static_cast<uint32_t>(-side[2]), static_cast<uint32_t>(-side[3])};
+        };
+        const __m128 widest = reach(context.scissor.x0, context.scissor.y0, endX, endY);
+        const __m128 narrowest = reach(endX, endY, context.scissor.x0, context.scissor.y0);
+        const bool sameEnds = neededEnd(endX, 0u) == neededEnd(endX, endX) && neededEnd(endY, 0u) == neededEnd(endY, endY);
+        const __m128 offset = _mm_setr_ps(repeat.offsetX, repeat.offsetY, repeat.offsetX, repeat.offsetY);
+        const __m128 ends = _mm_setr_ps(0.0f, 0.0f, -0.0f, -0.0f), one = _mm_set1_ps(1.0f);
+        const float thickness = repeat.thickness;
+        const double depthScale = static_cast<double>(repeat.depthScale);
+        __m128 written = narrowest, marked = _mm_set1_ps(std::numeric_limits<float>::max());
+        uint32_t leastAlpha = 255u, mostAlpha = 0u;
+
+        const size_t start = i, before = indices.size(), firstVertex = vertices.size();
+        vertices.resize(firstVertex + (primitives.count - i) * 4u);
+        indices.resize(before + (primitives.count - i) * 6u);
+        GsGpuVertex *out = vertices.data() + firstVertex;
+        uint32_t *index = indices.data() + before;
+        uint32_t at = static_cast<uint32_t>(firstVertex);
+        for (; i < primitives.count && repeat.valid; ++i) {
+            const GSVertex *const v = primitives.vertices + primitives.firsts[i];
+            _mm_prefetch(reinterpret_cast<const char *>(v + 8), _MM_HINT_T0);
+            const __m128 places =
+                _mm_sub_ps(_mm_castpd_ps(_mm_loadh_pd(_mm_castsi128_pd(_mm_loadl_epi64(reinterpret_cast<const __m128i *>(&v[0].x))),
+                                                      reinterpret_cast<const double *>(&v[1].x))), offset);
+            if (!simdAll(_mm_cmpeq_ps(_mm_sub_ps(places, places), _mm_setzero_ps())))
+                break; // something is not a number
+            const __m128 swapped = _mm_shuffle_ps(places, places, _MM_SHUFFLE(1, 0, 3, 2));
+            const __m128 low = _mm_min_ps(places, swapped), high = _mm_max_ps(places, swapped);
+            __m128 region = _mm_floor_ps(_mm_xor_ps(_mm_movelh_ps(low, high), ends));
+            region = _mm_min_ps(_mm_max_ps(_mm_sub_ps(region, one), widest), narrowest);
+            const __m128 sizes = _mm_add_ps(region, _mm_shuffle_ps(region, region, _MM_SHUFFLE(1, 0, 3, 2)));
+            if (!simdAll(_mm_cmplt_ps(sizes, _mm_setzero_ps())))
+                continue; // off the screen
+            if (!sameEnds) {
+                const GsRegion bounds = regionOf(region);
+                if (neededEnd(endX, bounds.x1) != repeat.neededWidth || neededEnd(endY, bounds.y1) != repeat.neededHeight)
+                    break;
+            }
+            alignas(16) float place[4];
+            _mm_store_ps(place, places);
+            const float dx = place[2] - place[0], dy = place[3] - place[1];
+            const float length = std::sqrt(dx * dx + dy * dy);
+            if (length < 1.0e-6f)
+                break; // a point
+            const RunPrimitive line{{v, 2u}, 2u};
+            if (repeat.fixedAlpha != kAlphaUnused && constantAlpha(line, state.prim) != repeat.fixedAlpha)
+                break;
+            // As appendLine() does.
+            const float nx = -dy / length * 0.5f * thickness;
+            const float ny = dx / length * 0.5f * thickness;
+            for (uint32_t corner = 0u; corner < 2u; ++corner) {
+                GsGpuVertex vertex = makeVertex(v[corner], state, 0.0f, 0.0f, 0.0f);
+                const float depth = static_cast<float>(v[corner].z * depthScale);
+                vertex.z = depth < 1.0f ? (depth > 0.0f ? depth : 0.0f) : 1.0f;
+                const float x = place[corner * 2u], y = place[corner * 2u + 1u];
+                vertex.x = corner == 0u ? x + nx : x - nx;
+                vertex.y = corner == 0u ? y + ny : y - ny;
+                out[corner * 2u] = vertex;
+                vertex.x = corner == 0u ? x - nx : x + nx;
+                vertex.y = corner == 0u ? y - ny : y + ny;
+                out[corner * 2u + 1u] = vertex;
+                leastAlpha = std::min<uint32_t>(leastAlpha, v[corner].a);
+                mostAlpha = std::max<uint32_t>(mostAlpha, v[corner].a);
+            }
+            out += 4;
+            index[0] = at;
+            index[1] = at + 1u;
+            index[2] = at + 2u;
+            index[3] = at;
+            index[4] = at + 2u;
+            index[5] = at + 3u;
+            index += 6;
+            at += 4u;
+            written = _mm_min_ps(written, region);
+            if (simdAll(_mm_cmpge_ps(region, marked)))
+                continue;
+            const GsRegion bounds = regionOf(region);
+            const uint32_t pageX0 = bounds.x0 / pageWidth, pageX1 = (bounds.x1 - 1u) / pageWidth;
+            const uint32_t pageY0 = bounds.y0 / pageHeight, pageY1 = (bounds.y1 - 1u) / pageHeight;
+            markDrawnPages(last, pair, pageX0, pageX1, pageY0, pageY1);
+            marked = reach(pageX0 * pageWidth, pageY0 * pageHeight, (pageX1 + 1u) * pageWidth, (pageY1 + 1u) * pageHeight);
+        }
+        const uint32_t lines = (at - static_cast<uint32_t>(firstVertex)) / 4u, added = lines * 6u;
+        vertices.resize(at);
+        indices.resize(before + added);
+        stats.primitivesSubmitted += i - start;
+        primitivesSubmitted += i - start;
+        stats.primitivesDrawn += lines;
+        stats.trianglesDrawn += lines * 2u;
+        if (repeat.pieceOf2d)
+            frameNow.pieces += lines;
+        for (DrawBatch *batch : {&last, pair}) {
+            if (!batch || added == 0u)
+                continue;
+            batch->indexCount += added;
+            batch->vertexAlpha.merge({static_cast<uint8_t>(leastAlpha), static_cast<uint8_t>(mostAlpha)});
+            batch->written.merge(regionOf(written));
+        }
+        return i;
+    }
+
+    // For submitLines(). DQ8_GFX_LINE_LOOP=1: one by one, to compare.
+    bool plainLines() const {
+        static const bool off = std::getenv("DQ8_GFX_LINE_LOOP") != nullptr;
+        return repeat.valid && repeat.line && !counts.open && !repeat.state.prim.tme && !repeat.source &&
+               repeat.rowsSent == 0u && !repeat.plainOver && !off;
+    }
+
     bool countsFull() const {
         return counts.open && batches[batches.size() - 2u + counts.current].indexCount == kMaxRun;
     }
@@ -2886,7 +3274,7 @@ struct SdlGpuBackend::Impl {
         bool known = repeats(state) || (triangles && swapCounts(state));
         bool copied = false;
         for (size_t i = 0u; i < primitives.count; ++i) {
-            if (triangles && known && repeat.valid && repeat.corners == 3u) {
+            if (triangles && known && repeat.valid && repeat.corners == 3u && (!repeat.source || repeat.readsWhole)) {
                 i = submitTriangles(primitives, i);
                 while (i < primitives.count && repeat.valid && countsFull()) {
                     openCounts();
@@ -2895,10 +3283,23 @@ struct SdlGpuBackend::Impl {
                 if (i == primitives.count)
                     break;
             }
+            if (corners == 2u && known && plainLines()) {
+                i = submitLines(primitives, i);
+                if (i == primitives.count)
+                    break;
+            }
             const uint32_t first = primitives.firsts[i];
             const bool goesOn = i != 0u && corners == 3u && first == primitives.firsts[i - 1u] + 1u;
             if (known && submitRepeat(RunPrimitive{{all + first, corners}, static_cast<uint8_t>(corners)}, goesOn))
                 continue;
+            // Off the screen, while none before it has been drawn: the first one
+            // has done all that is left to do with such a state.
+            if (triangles && copied && !repeat.valid &&
+                primitiveBounds(RunPrimitive{{all + first, corners}, static_cast<uint8_t>(corners)}, state.context).empty()) {
+                ++stats.primitivesSubmitted;
+                ++primitivesSubmitted;
+                continue;
+            }
             std::copy_n(all + first, corners, runBatch.vertices.begin());
             runBatch.vertexCount = static_cast<uint8_t>(corners);
             if (!std::exchange(copied, true))

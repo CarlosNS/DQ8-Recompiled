@@ -3,6 +3,8 @@
 #include "gfx/gs/gs_held_writes.h"
 
 #include "runtime/gs/gs_upload.h"
+#include "runtime/gs/ps2_gs_psmct32.h"
+#include "runtime/gs/ps2_gs_psmt8.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -87,6 +89,28 @@ void GsTransferEngine::begin(const GSTransferCommand &command) {
         performLocalToHost();
 }
 
+// The copies DQ8 makes a few of in each picture, for the faces of its
+// characters: 8-bit indices into the high bytes of others, which the loop for
+// any format took a hundred instructions a pixel for.
+bool GsTransferEngine::indicesToHighBytes() {
+    const GSBitBltBuf &blt = m_command.bitbltbuf;
+    if (blt.spsm != GS_PSM_T8 || blt.dpsm != GS_PSM_T8H || m_command.trxpos.dir != 0u || m_vram.size() != kGsVramBytes ||
+        (blt.sbw & 1u) != 0u || blt.sbw == 0u || blt.dbw == 0u)
+        return false;
+    uint8_t *const memory = m_vram.data();
+    const uint32_t width = m_command.trxreg.rrw, height = m_command.trxreg.rrh;
+    const uint32_t fromX = m_command.trxpos.ssax, toX = m_command.trxpos.dsax;
+    for (uint32_t row = 0u; row < height; ++row) {
+        const uint32_t fromY = m_command.trxpos.ssay + row, toY = m_command.trxpos.dsay + row;
+        for (uint32_t x = 0u; x < width; ++x) {
+            const uint32_t from = GSPSMT8::addrPSMT8(blt.sbp, blt.sbw, fromX + x, fromY);
+            const uint32_t to = GSPSMCT32::addrPSMCT32(blt.dbp, blt.dbw, toX + x, toY) + 3u;
+            memory[to % kGsVramBytes] = memory[from % kGsVramBytes];
+        }
+    }
+    return true;
+}
+
 void GsTransferEngine::performLocalToLocal() {
     const uint32_t rrw = m_command.trxreg.rrw;
     const uint32_t rrh = m_command.trxreg.rrh;
@@ -115,6 +139,13 @@ void GsTransferEngine::performLocalToLocal() {
 
     const uint32_t sbw = std::max<uint32_t>(m_command.bitbltbuf.sbw, 1u);
     const uint32_t dbw = std::max<uint32_t>(m_command.bitbltbuf.dbw, 1u);
+    if (indicesToHighBytes()) {
+        m_state.copiedPixels = total;
+        m_state.direction = kTransferIdle;
+        if (m_invalidate)
+            m_invalidate(destinationPages());
+        return;
+    }
     for (uint32_t pixel = 0u; pixel < total; ++pixel) {
         uint32_t x = pixel % rrw;
         uint32_t y = pixel / rrw;

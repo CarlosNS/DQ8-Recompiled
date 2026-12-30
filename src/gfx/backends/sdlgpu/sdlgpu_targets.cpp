@@ -483,16 +483,35 @@ GsSurface *GsTargetCache::findSampleSource(uint32_t base, uint32_t psm,
 // never under-covers one.
 GsRegion GsTargetCache::regionForPages(const GsSurface &surface,
                                        const GsPageSet &pages) const {
-    GsRegion region{};
     const GsPageExtent extent = gsPageExtent(surface.psm);
     if (!extent.valid())
         return surface.wholeRegion();
+    GsRegion region{};
 
     const uint32_t pixelsPerRow = std::max<uint32_t>(surface.bufferWidth, 1u) * 64u;
     const uint32_t pagesPerRow = std::max<uint32_t>(pixelsPerRow / extent.width, 1u);
     const uint32_t basePage = surface.base >> 5u;
     const uint32_t pageRows = (surface.height + extent.height - 1u) / extent.height;
 
+    // The same with only those that are set: a few of the hundred of a target.
+    if (pageRows * pagesPerRow <= kGsPageCount) {
+        uint32_t firstRow = ~0u, lastRow = 0u, firstColumn = ~0u, lastColumn = 0u;
+        gsEachPage(pages, [&](uint32_t page) {
+            const uint32_t place = (page - basePage) % kGsPageCount, row = place / pagesPerRow;
+            const uint32_t column = place - row * pagesPerRow;
+            if (row >= pageRows || column * extent.width >= surface.width)
+                return;
+            firstRow = std::min(firstRow, row);
+            lastRow = std::max(lastRow, row);
+            firstColumn = std::min(firstColumn, column);
+            lastColumn = std::max(lastColumn, column);
+        });
+        if (firstRow == ~0u)
+            return region;
+        return {firstColumn * extent.width, firstRow * extent.height,
+                std::min((lastColumn + 1u) * extent.width, surface.width),
+                std::min((lastRow + 1u) * extent.height, surface.height)};
+    }
     for (uint32_t row = 0u; row < pageRows; ++row) {
         for (uint32_t column = 0u; column < pagesPerRow; ++column) {
             const uint32_t page = (basePage + row * pagesPerRow + column) % kGsPageCount;

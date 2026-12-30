@@ -57,6 +57,7 @@ private:
     void settleSource();
     void settleDestination();
     void performLocalToLocal();
+    bool indicesToHighBytes();
     void performLocalToHost();
     GsPageSet destinationPages() const;
     GsPageSet sourcePages() const;
